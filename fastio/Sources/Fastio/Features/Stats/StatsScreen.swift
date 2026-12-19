@@ -59,6 +59,7 @@ struct StatsScreen: View {
             .artContext(false)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
+            .navigationDestination(for: TasteMode.self) { TasteDestination(initial: $0) }
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
         .onChange(of: period) { _, _ in selected = nil }
@@ -73,6 +74,20 @@ struct StatsScreen: View {
     // MARK: Header
 
     private func header(_ stats: ViewingStats?) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            periodHeader
+            if width < 960 { tasteLinks }
+        }
+    }
+
+    private var tasteLinks: some View {
+        HStack(spacing: 8) {
+            PillButton(title: "Your taste", height: 36) { path.append(TasteMode.overview) }
+            PillButton(title: "Fastio Wrapped", height: 36) { path.append(TasteMode.wrapped) }
+        }
+    }
+
+    private var periodHeader: some View {
         HStack(alignment: .center, spacing: 16) {
             Text(period.title(calendar))
                 .jbs(34, .bold).tracking(-0.9)
@@ -86,6 +101,7 @@ struct StatsScreen: View {
                     .disabled(period.interval(calendar).end > Date())
             }
             Spacer(minLength: 16)
+            if width >= 960 { tasteLinks }
             TextTabs(items: [(false, "Month"), (true, "Year")], selection: Binding(
                 get: { if case .year = period { true } else { false } },
                 set: { yearly in

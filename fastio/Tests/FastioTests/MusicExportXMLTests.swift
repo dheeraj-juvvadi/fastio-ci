@@ -130,6 +130,7 @@ struct MusicExportXMLTests {
         "<key>Podcast</key><integer>1</integer>",
         "<key>Album</key><string>file:///Users/person/private.m4a</string>",
         "<key>Composer</key><string>/Users/person/private.m4a</string>",
+        "<key>Album</key><string>Copy /Volumes/Disk/source.m4a</string>",
         "<key>Composer</key><string>https://example.invalid/music</string>",
         "<key>Release Date</key><date>2026-02-31T00:00:00Z</date>",
         "<key>Play Date UTC</key><string>2026-01-01T00:00:00Z</string>",

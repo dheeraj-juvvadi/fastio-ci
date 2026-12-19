@@ -10,20 +10,39 @@ import time
 QUIET_LIMIT = 180
 
 
+def test_processes(owner):
+    # SwiftPM creates a separate process group for xctest. Follow only the
+    # descendants of the process we launched, even across group changes.
+    rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,comm="], text=True)
+    parents, programs = {}, {}
+    for line in rows.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            pid = int(fields[0])
+            parents[pid] = int(fields[1])
+            programs[pid] = Path(fields[2]).name
+    for pid, program in programs.items():
+        if program not in ("xctest", "fastioPackageTests", "swift-testing-helper"):
+            continue
+        parent = pid
+        seen = set()
+        while parent in parents and parent not in seen:
+            seen.add(parent)
+            parent = parents[parent]
+            if parent == owner:
+                yield pid
+                break
+
+
 def sample_tests(owner, temporary):
     """Only inspect the runner's own test executable. Do not emit an environment dump."""
-    for line in subprocess.check_output(["ps", "-axo", "pid,pgid,comm"], text=True).splitlines()[1:]:
-        fields = line.split(None, 2)
-        if len(fields) != 3 or fields[1] != str(owner):
-            continue
-        if Path(fields[2]).name not in ("xctest", "fastioPackageTests", "swift-testing-helper"):
-            continue
-        trace = temporary / ("sample-" + fields[0] + ".txt")
+    for pid in test_processes(owner):
+        trace = temporary / ("sample-" + str(pid) + ".txt")
         try:
-            subprocess.run(["/usr/bin/sample", fields[0], "1", "10", "-file", str(trace)],
+            subprocess.run(["/usr/bin/sample", str(pid), "1", "10", "-file", str(trace)],
                            check=True, timeout=12, capture_output=True)
             lines = trace.read_text(errors="replace").partition("Call graph:")[2].splitlines()
-            for entry in lines[:100]:
+            for entry in lines[:135]:
                 print(entry[:320])
         except (OSError, subprocess.SubprocessError):
             print("Could not sample the stalled test process.")
@@ -52,6 +71,11 @@ def run(suite, args):
                 else:
                     print("::error::No test output for three minutes in " + suite, flush=True)
                     sample_tests(child.pid, temporary)
+                    for pid in test_processes(child.pid):
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
                     return 124
         finally:
             if child.poll() is None:

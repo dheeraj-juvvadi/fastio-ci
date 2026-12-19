@@ -19,6 +19,7 @@ struct SnapshotHarnessRouteTests {
                      "profiles-compact", "profiles-short", "profiles-six", "settings-connection",
                      "settings-connection-empty", "settings-connection-measuring", "settings-connection-offline",
                      "settings-integrations-letterboxd", "settings-integrations-moctale",
+                     "stats-taste", "stats-wrapped", "stats-taste-empty",
                      "cloud", "cloud-active", "cloud-doctor", "cloud-tidy", "cloud-send", "cloud-empty"]
         let parsed = try configuration(names.joined(separator: ","))
         #expect(parsed.names == names)
@@ -46,6 +47,11 @@ struct SnapshotHarnessRouteTests {
         let parsed = try configuration("live-tv,live-tv-narrow,live-tv-error,live-tv-guide-error,settings-overview")
         #expect(parsed.names == ["live-tv", "live-tv-narrow", "live-tv-error", "live-tv-guide-error", "settings-overview"])
         #expect(throws: SnapshotHarness.Failure.self) { try configuration("live-tv-unknown") }
+    }
+
+    @Test func confirmationSheetsAreCapturableOffline() throws {
+        let routes = try configuration("cloud-pixeldrain,music-export")
+        #expect(routes.names == ["cloud-pixeldrain", "music-export"])
     }
 
     @Test func `only the narrow route changes the window size`() {

@@ -50,6 +50,29 @@ struct MusicExportSessionTests {
         #expect(fixture.permissions == 0)
     }
 
+    @Test func confirmingAfterTheSyntheticFileIsRemovedStillUsesThePreview() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanup() }
+        let folder = fixture.database.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let chosen = folder.appendingPathComponent("private-library.xml", isDirectory: false)
+        let song = MusicExportFixture.song(51, plays: 8, extra: """
+            <key>Name</key><string>Discarded title</string>
+            <key>Location</key><string>file:///synthetic/never-open.m4a</string>
+            """)
+        try MusicExportFixture.library(song).write(to: chosen)
+        let connection = fixture.connection()
+        let session = MusicExportSession(current: { fixture.owner })
+        #expect(session.begin(profile: fixture.profile, connection: connection))
+        await session.prepare(chosen, connection: connection)
+        guard case .review = session.phase else { Issue.record("Missing local file preview"); return }
+        #expect(!FileManager.default.fileExists(atPath: fixture.database.path))
+        try FileManager.default.removeItem(at: chosen)
+        #expect(await session.confirm(connection: connection) == 1)
+        #expect(try await fixture.saved() == [MusicSignal(artist: "Artist 51", plays: 8)])
+        #expect(fixture.permissions == 0)
+    }
+
     @Test func failedRefreshPreservesPreviousMusicAndForgetRemainsIndependent() async throws {
         let fixture = Fixture()
         defer { fixture.cleanup() }
@@ -219,10 +242,12 @@ struct MusicExportSessionTests {
             }, didChange: { self.changes += 1 })
         }
 
+        var owner: MusicExportOwner? {
+            MusicExportOwner(owner: StremioImportOwner(id: profile, generation: generation), auth: auth)
+        }
+
         func session() -> MusicExportSession {
-            MusicExportSession(current: {
-                MusicExportOwner(owner: StremioImportOwner(id: self.profile, generation: self.generation), auth: self.auth)
-            }, read: { _ in
+            MusicExportSession(current: { self.owner }, read: { _ in
                 self.reads += 1
                 let result = try MusicExportFixture.preview(self.song)
                 try await self.onRead()

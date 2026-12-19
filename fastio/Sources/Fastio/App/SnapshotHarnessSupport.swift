@@ -166,7 +166,8 @@ private enum SnapshotCloudData {
     static func job(_ id: Int, _ title: String, _ status: String, _ size: Int64,
                     age: TimeInterval, ready: Bool = false) -> LibraryCloudItem {
         let file = LibraryCloudFile(providerID: "0", name: title + ".mkv", size: size, mime: nil)
-        let activity = CloudActivity(active: !ready, bytes: size, created: now.addingTimeInterval(-age),
+        let activity = CloudActivity(active: !ready, present: ready, finished: ready,
+                                     bytes: size, created: now.addingTimeInterval(-age),
                                      cached: ready ? now.addingTimeInterval(-age + 120) : nil, tags: [])
         return LibraryCloudItem(kind: .torrent, providerID: String(id), name: title, status: status, ready: ready,
                                 files: ready ? [file] : [], hash: "fixture-\(id)", activity: activity)
@@ -197,6 +198,11 @@ enum SnapshotCloud {
         let model = CloudWorkspace(scope: scope, settings: settings, live: false, initial: board)
         if !empty { model.pick(name == "cloud-active" ? active.id : film.id) }
         switch name {
+        case "cloud-pixeldrain":
+            if let file = film.files.first, let target = CloudPixeldrainTarget(scope: scope, item: film, file: file) {
+                model.pixeldrain = target
+                return AnyView(CloudPixeldrainSheet(model: model, target: target))
+            }
         case "cloud-doctor": model.panel(.doctor)
         case "cloud-send": model.panel(.send)
         case "cloud-tidy": model.panel(.tidy)

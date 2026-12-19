@@ -5,7 +5,7 @@ extension CloudWorkspace {
     static var dropTypes: [UTType] { [.fileURL, .url, .utf8PlainText, .plainText] }
 
     func accept(_ providers: [NSItemProvider]) -> Bool {
-        guard scopeMatches, torbox, busy == nil, !providers.isEmpty else { return false }
+        guard scopeMatches, torbox, busy == nil, pixeldrain == nil, !providers.isEmpty else { return false }
         guard providers.count <= CloudImport.maxEntries else {
             var batch = review ?? CloudImportBatch()
             batch.report(.tooMany)

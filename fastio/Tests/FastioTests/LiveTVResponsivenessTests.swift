@@ -26,6 +26,16 @@ import XCTest
         var presentation = 0
         var ticks = 0
         var playerPublishes = 0
+        private let trace = ProcessInfo.processInfo.environment["FASTIO_LIVE_TV_TRACE"] == "1"
+
+        func evaluate(_ stage: Int) {
+            bodies += 1
+            presentation = stage
+            if trace && (bodies <= 12 || bodies == 100) {
+                print("Live TV body \(bodies), stage \(stage)")
+                fflush(stdout)
+            }
+        }
     }
 
     private struct Root: View {
@@ -41,10 +51,7 @@ import XCTest
             var screen = ProfileLiveTV(profile: profile, active: visibility.active, store: store,
                                        playback: playback, filters: filters)
             screen.playbackActivity = activity.$state
-            screen.probe = LiveTVRenderProbe(evaluated: { stage in
-                                                counts.bodies += 1
-                                                counts.presentation = stage
-                                            },
+            screen.probe = LiveTVRenderProbe(evaluated: counts.evaluate,
                                             refreshed: { counts.ticks += 1 }, guideInterval: visibility.guideInterval)
             return screen
         }
@@ -149,8 +156,16 @@ import XCTest
         let window = HiddenWindow(contentRect: .init(x: -30_000, y: -30_000, width: 1_340, height: 900),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: Root(visibility: visibility, profile: profile, store: store,
-             playback: playback, activity: activity, filters: filters, counts: counts).frame(width: 1_340, height: 900))
+        // The real window owns its viewport. Don't let a transient document
+        // height feed back into AppKit's fitting-size negotiation on mount.
+        let size = NSSize(width: 1_340, height: 900)
+        let host = NSHostingView(rootView: Root(visibility: visibility, profile: profile, store: store,
+             playback: playback, activity: activity, filters: filters, counts: counts)
+            .frame(width: size.width, height: size.height))
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: size)
+        window.contentView = host
+        window.setContentSize(size)
         defer { window.orderOut(nil); window.close() }
         guard !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }) else {
             XCTFail("The fixture window must stay off every display.")
@@ -166,6 +181,7 @@ import XCTest
         XCTAssertGreaterThan(open.bodies, 0)
         XCTAssertGreaterThan(open.ticks, 0)
         XCTAssertLessThan(open.ticks, 100, "Guide work is limited to the viewport")
+        XCTAssertEqual(host.bounds.size, size)
 
         let idle = await measure("idle", seconds: 5, counts: counts)
         XCTAssertLessThanOrEqual(idle.bodies, 2)

@@ -77,7 +77,9 @@ enum SnapshotHarness {
             "settings-connection", "settings-connection-empty", "settings-connection-measuring", "settings-connection-offline",
             "settings-integrations-letterboxd", "settings-integrations-moctale",
             "onboard-1", "onboard-2", "onboard-3", "onboard-4",
-            "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty"
+            "stats-taste", "stats-wrapped", "stats-taste-empty",
+            "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty",
+            "cloud-pixeldrain", "music-export"
         ] + liveTVRoutes
 
         /// Guide A fixture states (`LiveTVPreviewFixture`) plus two failure
@@ -746,12 +748,12 @@ extension SnapshotHarness {
         case "search", "search-query": return .search
         case "movies": return .movies
         case "series": return .series
-        case "library", "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty": return .library
+        case "library", "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty", "cloud-pixeldrain": return .library
         case "downloads": return .downloads
-        case "stats", "stats-year", "stats-empty": return .stats
+        case "stats", "stats-year", "stats-empty", "stats-taste", "stats-wrapped", "stats-taste-empty": return .stats
         case "party", "party-entry": return .party
         case "stream-list": return .home
-        case "account": return .settings
+        case "account", "music-export": return .settings
         case let route where Configuration.liveTVRoutes.contains(route): return .liveTV
         default: return nil
         }
@@ -768,6 +770,8 @@ extension SnapshotHarness {
             }
             return AnyView(AppShell(snapshotRecommendations: page ?? forYouFixture))
         case "home-rail-raised": return AnyView(AppShell().environment(\.railForcedTab, .party))
+        case "stats-taste", "stats-wrapped", "stats-taste-empty":
+            return AnyView(SnapshotTaste(route: name))
         case "stats", "stats-year":
             ViewingLedger.shared.adopt(viewingFixture())
             return AnyView(StatsScreen(period: name == "stats" ? .month(year: 2026, month: 11) : .year(2026), selected: name == "stats" ? "2026-11-21" : nil))
@@ -797,7 +801,16 @@ extension SnapshotHarness {
         case "onboard-2": return AnyView(OnboardingSnapshot(step: .profile))
         case "onboard-3": return AnyView(OnboardingSnapshot(step: .sources))
         case "onboard-4": return AnyView(OnboardingSnapshot(step: .tracking))
-        case "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty":
+        case "music-export":
+            let tracks: [String: [String: Any]] = [
+                "1": ["Artist": "Ensemble", "Play Count": 10],
+                "2": ["Composer": "Quartet", "Play Count": 5]
+            ]
+            let xml = try PropertyListSerialization.data(fromPropertyList: ["Tracks": tracks], format: .xml, options: 0)
+            let preview = try MusicExportXML.decode(xml)
+            return AnyView(MusicExportReviewPanel(preview: preview, replacing: true, cancel: {}, confirm: {})
+                .frame(width: 412).padding(24).background(Theme.surface, in: RoundedRectangle(cornerRadius: 16)))
+        case "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty", "cloud-pixeldrain":
             return SnapshotCloud.root(name)
         case "profiles", "profiles-compact", "profiles-short", "profiles-six":
             return AnyView(ProfilesScreen(onSelect: {}))

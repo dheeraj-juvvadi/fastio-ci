@@ -26,7 +26,7 @@ enum MusicExportFile {
 
     static func accepts(_ url: URL) -> Bool {
         guard url.isFileURL, url.baseURL == nil, url.absoluteString.hasPrefix("file:///"),
-              url.host?.isEmpty != false,
+              !url.absoluteString.hasPrefix("file:////"), url.host?.isEmpty != false,
               url.user == nil, url.password == nil, url.port == nil,
               url.query == nil, url.fragment == nil, !url.hasDirectoryPath,
               url.pathExtension.lowercased() == "xml" else { return false }

@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// The closed control is a normal keyboard-accessible button. AppKit only
-/// creates menu items when a user opens it. This avoids building two complete
-/// pop-up menus, including their key equivalents, during the first layout.
+/// The closed control only needs a label and a chevron. Avoid instantiating
+/// NSButtonCell and resolving symbol catalog variants for either menu.
 struct LiveTVSourceMenu: NSViewRepresentable {
     struct Entry {
         let title: String
@@ -16,30 +15,83 @@ struct LiveTVSourceMenu: NSViewRepresentable {
     let entries: @MainActor () -> [Entry]
 
     func makeNSView(context: Context) -> MenuButton {
-        let button = MenuButton()
-        button.isBordered = false
-        button.font = .systemFont(ofSize: 13)
-        button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
-        button.imagePosition = .imageTrailing
-        button.contentTintColor = NSColor(Theme.ink)
-        button.setAccessibilityRole(.menuButton)
-        button.target = button
-        button.action = #selector(MenuButton.showMenu)
-        return button
+        MenuButton(frame: .zero)
     }
 
     func updateNSView(_ button: MenuButton, context: Context) {
-        if button.title != title {
-            button.title = title
-            button.setAccessibilityLabel(title)
-        }
+        if button.title != title { button.title = title }
         button.isEnabled = context.environment.isEnabled
         button.entries = entries
     }
 
-    final class MenuButton: NSButton {
+    final class MenuButton: NSView {
         var entries: @MainActor () -> [Entry] = { [] }
+        private static let font = NSFont.systemFont(ofSize: 13)
+        private static let ink = NSColor(Theme.ink)
+        private var label = ""
+        private var labelWidth: CGFloat = 0
+        var title = "" {
+            didSet {
+                // Retain the full name for VoiceOver, the menu and the tooltip.
+                label = String(title.prefix(80))
+                let size = (label as NSString).size(withAttributes: [.font: Self.font])
+                labelWidth = min(176, ceil(size.width))
+                setAccessibilityLabel(title)
+                toolTip = size.width > labelWidth || label != title ? title : nil
+                invalidateIntrinsicContentSize()
+                needsDisplay = true
+            }
+        }
+        var isEnabled = true {
+            didSet {
+                guard oldValue != isEnabled else { return }
+                setAccessibilityEnabled(isEnabled)
+                needsDisplay = true
+            }
+        }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setAccessibilityElement(true)
+            setAccessibilityRole(.menuButton)
+            setAccessibilityEnabled(true)
+            focusRingType = .exterior
+        }
+
+        required init?(coder: NSCoder) { nil }
+        override var acceptsFirstResponder: Bool { isEnabled }
+        override var isFlipped: Bool { true }
+        override var intrinsicContentSize: NSSize { NSSize(width: labelWidth + 22, height: 28) }
+        override var focusRingMaskBounds: NSRect { bounds }
+        override func drawFocusRingMask() {
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            let ink = isEnabled ? Self.ink : Self.ink.withAlphaComponent(0.4)
+            let rect = NSRect(x: 2, y: bounds.midY - 8, width: max(0, bounds.width - 22), height: 17)
+            (label as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                     attributes: [.font: Self.font, .foregroundColor: ink])
+            let chevron = NSBezierPath()
+            chevron.move(to: NSPoint(x: bounds.maxX - 12, y: bounds.midY - 2))
+            chevron.line(to: NSPoint(x: bounds.maxX - 8, y: bounds.midY + 2))
+            chevron.line(to: NSPoint(x: bounds.maxX - 4, y: bounds.midY - 2))
+            chevron.lineWidth = 1.5
+            chevron.lineJoinStyle = .round
+            chevron.lineCapStyle = .round
+            ink.setStroke()
+            chevron.stroke()
+        }
+
+        override func mouseDown(with event: NSEvent) { showMenu() }
+
+        override func keyDown(with event: NSEvent) {
+            // Return, keypad Enter, Space and the vertical arrows open a menu.
+            switch event.keyCode {
+            case 36, 76, 49, 125, 126: showMenu()
+            default: super.keyDown(with: event)
+            }
+        }
 
         func makeMenu() -> NSMenu {
             let menu = NSMenu(title: title)
@@ -55,11 +107,13 @@ struct LiveTVSourceMenu: NSViewRepresentable {
             return menu
         }
 
-        @objc func showMenu() {
+        private func showMenu() {
             guard isEnabled else { return }
-            let point = NSPoint(x: bounds.minX, y: isFlipped ? bounds.maxY + 4 : bounds.minY - 4)
+            let point = NSPoint(x: bounds.minX, y: bounds.maxY + 4)
             makeMenu().popUp(positioning: nil, at: point, in: self)
         }
+
+        override func accessibilityPerformPress() -> Bool { accessibilityPerformShowMenu() }
 
         override func accessibilityPerformShowMenu() -> Bool {
             guard isEnabled else { return false }

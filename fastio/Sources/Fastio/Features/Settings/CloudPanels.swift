@@ -238,6 +238,9 @@ struct CloudSendView: View {
             }.padding(12).cloudPanel()
             transfers
         }
+        .sheet(item: $model.pixeldrain) { target in
+            CloudPixeldrainSheet(model: model, target: target)
+        }
     }
 
     @ViewBuilder private func chooser(_ job: CloudJob) -> some View {
@@ -253,15 +256,17 @@ struct CloudSendView: View {
             Spacer(minLength: 0)
         }.padding(.bottom, 7)
         if job.item.files.count > 1 { CloudFileChooser(model: model, job: job).id(job.id).padding(.bottom, 6) }
+        let pixeldrainReason = CloudPixeldrainTarget.unavailableReason(item: job.item, file: model.selectedFile)
         ForEach(CloudDestination.allCases, id: \.self) { host in
-            let reason = host.unavailableReason(file: model.selectedFile)
+            let reason = host == .pixeldrain ? pixeldrainReason : host.unavailableReason(file: model.selectedFile)
             let selected = host == destination && reason == nil
+            let hint = host == .pixeldrain ? "API key required" : (host == .onefichier ? "Under 2 GiB" : "Public link")
             Button { if destination != host { destination = host } } label: {
                 HStack(spacing: 8) {
                     Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                     Text(host.title).lineLimit(1)
                     Spacer(minLength: 0)
-                    Text(reason ?? (host == .onefichier ? "Under 2 GiB" : "Public link"))
+                    Text(reason ?? hint)
                         .font(CloudStyle.small).foregroundStyle(CloudStyle.secondary).lineLimit(1)
                 }
                 .padding(.horizontal, 7).frame(height: 34)
@@ -272,11 +277,14 @@ struct CloudSendView: View {
             .disabled(reason != nil)
             .accessibilityAddTraits(selected ? .isSelected : [])
         }
+        let blocked = destination == .pixeldrain ? pixeldrainReason : destination.unavailableReason(file: model.selectedFile)
         HStack {
             Spacer()
-            CloudButton(title: "Send to \(destination.title)", icon: "square.and.arrow.up", style: .primary) {
-                model.requestSend(destination)
-            }.disabled(!model.mayWrite || !job.isMutable || destination.unavailableReason(file: model.selectedFile) != nil)
+            CloudButton(title: "Send to \(destination.title)" + (destination == .pixeldrain ? "…" : ""),
+                        icon: "square.and.arrow.up", style: .primary) {
+                if destination == .pixeldrain { model.requestPixeldrain() }
+                else { model.requestSend(destination) }
+            }.disabled(!model.mayWrite || !job.isMutable || blocked != nil)
         }.padding(.top, 8)
     }
 

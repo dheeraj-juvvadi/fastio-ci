@@ -115,13 +115,17 @@ final class WalkAwayTests: XCTestCase {
         pause.setEnabled(true)
         for event in [WalkAwaySignal.lock, .lock, .sleep, .unlock, .sleep, .wake, .wake, .unlock] {
             events.send(event)
+            XCTAssertEqual(player.commands.count, 1, "Only the initial lock should pause playback. Received \(event).")
         }
         XCTAssertEqual(player.commands.count, 1)
-        for event in [WalkAwaySignal.sleep, .lock, .wake, .lock, .unlock] { events.send(event) }
+        for event in [WalkAwaySignal.sleep, .lock, .wake, .lock, .unlock] {
+            events.send(event)
+            XCTAssertEqual(player.commands.count, 2, "Only the initial display sleep should pause playback. Received \(event).")
+        }
         XCTAssertEqual(player.commands.count, 2)
         for (command, target) in player.commands {
             XCTAssertEqual(command, PlaybackControlCommand(paused: true))
-            XCTAssertEqual(command.mpvCommands, [["set_property", "pause", "yes"]])
+            XCTAssertEqual(command.mpvCommands, [["set", "pause", "yes"]])
             XCTAssertEqual(target, player.session)
         }
         pause.stop()

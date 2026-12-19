@@ -23,6 +23,13 @@ struct DetailEpisodeRow: View {
     private var title: String { video.title ?? "Episode" }
     private var watchAction: String { isWatched ? "Mark unwatched" : "Mark watched" }
 
+    private var episodeFacts: String {
+        let date: String? = DetailFormatting.releaseDate(video.released)
+        let minutes: Int? = duration.flatMap { Int(exactly: ($0 / 60).rounded()) }
+        let runtime: String? = DetailFormatting.episodeRuntime(minutes)
+        return [date, runtime].compactMap { $0 }.joined(separator: " · ")
+    }
+
     var body: some View {
         ViewThatFits(in: .horizontal) {
             row(stillWidth: 176, statusWidth: 102, minimumCopy: 152)
@@ -44,83 +51,103 @@ struct DetailEpisodeRow: View {
 
     private func row(stillWidth: CGFloat, statusWidth: CGFloat, minimumCopy: CGFloat) -> some View {
         HStack(spacing: 10) {
-            Button(action: onSelect) {
-                HStack(spacing: stillWidth == 176 ? 18 : 10) {
-                    still(width: stillWidth)
-                    HStack(alignment: .top, spacing: 9) {
-                        Text(video.episode.map(String.init) ?? "–")
-                            .font(.system(size: 14, design: .monospaced))
-                            .foregroundStyle(DetailPalette.muted)
-                            .frame(minWidth: 16, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(title).font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(DetailPalette.ink).lineLimit(2)
-                            let facts = [DetailFormatting.releaseDate(video.released),
-                                         duration.flatMap { DetailFormatting.episodeRuntime(Int(($0 / 60).rounded())) }]
-                                .compactMap { $0 }.joined(separator: " · ")
-                            if !facts.isEmpty {
-                                Text(facts).font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(DetailPalette.secondary).lineLimit(1)
-                            }
-                            if let overview = video.overview, !overview.isEmpty {
-                                Text(overview).font(.system(size: 13))
-                                    .foregroundStyle(DetailPalette.secondary).lineLimit(2)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(minWidth: minimumCopy, maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+            selectButton(stillWidth: stillWidth, minimumCopy: minimumCopy)
+            controls(statusWidth: statusWidth)
+                .frame(width: statusWidth, alignment: .trailing)
+        }
+    }
+
+    private var episodeLabel: String {
+        let code = DetailFormatting.episodeCode(season: video.season, episode: video.episode)
+        return [code, title].compactMap { $0 }.joined(separator: " ")
+    }
+
+    private var episodeSummary: some View {
+        let facts = episodeFacts
+        let synopsis = video.overview ?? ""
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(DetailPalette.ink).lineLimit(2)
+            if !facts.isEmpty {
+                Text(facts).font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(DetailPalette.secondary).lineLimit(1)
             }
-            .buttonStyle(.plain)
-            .focused($rowFocused)
-            .focusEffectDisabled()
-            .fFocusRing(RoundedRectangle(cornerRadius: 12), isFocused: rowFocused)
-            .accessibilityLabel([DetailFormatting.episodeCode(season: video.season, episode: video.episode), title]
-                .compactMap { $0 }.joined(separator: " "))
-            .accessibilityHint("Choose a source for this episode")
-            .accessibilityValue(isWatched ? "Watched" : (statusLabel ?? "Unwatched"))
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityAction(named: "Choose source", onSelect)
-            .accessibilityAction(named: "Play", onPlay)
-            .onKeyPress(.return) { onSelect(); return .handled }
-            .accessibilityAction(named: Text(watchAction), onToggleWatched)
-            .onKeyPress(.space) { onToggleWatched(); return .handled }
-            .contextMenu { menuItems }
-            Group {
-                if active {
-                    HStack(spacing: 0) {
-                        iconButton("checkmark", label: watchAction, size: statusWidth / 3, action: onToggleWatched)
-                            .focused($actionFocus, equals: .watched)
-                        iconButton("play.fill", label: "Play", size: statusWidth / 3, action: onPlay)
-                            .focused($actionFocus, equals: .play)
-                        menu(size: statusWidth / 3)
-                    }
-                } else {
-                    HStack(spacing: 5) {
-                        if isWatched {
-                            Image(systemName: "checkmark").font(.system(size: 11))
-                        }
-                        if let statusLabel { Text(statusLabel).font(.system(size: 12)).monospacedDigit() }
-                        if selected {
-                            Image(systemName: "sidebar.right").foregroundStyle(DetailPalette.ink)
-                        }
-                    }
-                    .foregroundStyle(DetailPalette.secondary)
-                    .lineLimit(1)
-                    .accessibilityHidden(true)
-                }
+            if !synopsis.isEmpty {
+                Text(synopsis).font(.system(size: 13))
+                    .foregroundStyle(DetailPalette.secondary).lineLimit(2)
             }
-            .frame(width: statusWidth, alignment: .trailing)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func rowContent(stillWidth: CGFloat, minimumCopy: CGFloat) -> some View {
+        let number = video.episode.map { String($0) } ?? "–"
+        return HStack(spacing: stillWidth == 176 ? 18 : 10) {
+            still(width: stillWidth)
+            HStack(alignment: .top, spacing: 9) {
+                Text(number)
+                    .font(.system(size: 14, design: .monospaced))
+                    .foregroundStyle(DetailPalette.muted)
+                    .frame(minWidth: 16, alignment: .leading)
+                episodeSummary
+            }
+            .frame(minWidth: minimumCopy, maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private func selectButton(stillWidth: CGFloat, minimumCopy: CGFloat) -> some View {
+        Button(action: onSelect) {
+            rowContent(stillWidth: stillWidth, minimumCopy: minimumCopy)
+        }
+        .buttonStyle(.plain)
+        .focused($rowFocused)
+        .focusEffectDisabled()
+        .fFocusRing(RoundedRectangle(cornerRadius: 12), isFocused: rowFocused)
+        .accessibilityLabel(episodeLabel)
+        .accessibilityHint("Choose a source for this episode")
+        .accessibilityValue(isWatched ? "Watched" : (statusLabel ?? "Unwatched"))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAction(named: "Choose source", onSelect)
+        .accessibilityAction(named: "Play", onPlay)
+        .onKeyPress(.return) { onSelect(); return .handled }
+        .accessibilityAction(named: Text(watchAction), onToggleWatched)
+        .onKeyPress(.space) { onToggleWatched(); return .handled }
+        .contextMenu { menuItems }
+    }
+
+    private func controls(statusWidth: CGFloat) -> some View {
+        Group {
+            if active {
+                HStack(spacing: 0) {
+                    iconButton("checkmark", label: watchAction, size: statusWidth / 3, action: onToggleWatched)
+                        .focused($actionFocus, equals: .watched)
+                    iconButton("play.fill", label: "Play", size: statusWidth / 3, action: onPlay)
+                        .focused($actionFocus, equals: .play)
+                    menu(size: statusWidth / 3)
+                }
+            } else {
+                HStack(spacing: 5) {
+                    if isWatched {
+                        Image(systemName: "checkmark").font(.system(size: 11))
+                    }
+                    if let statusLabel { Text(statusLabel).font(.system(size: 12)).monospacedDigit() }
+                    if selected {
+                        Image(systemName: "sidebar.right").foregroundStyle(DetailPalette.ink)
+                    }
+                }
+                .foregroundStyle(DetailPalette.secondary)
+                .lineLimit(1)
+                .accessibilityHidden(true)
+            }
         }
     }
 
     private var statusLabel: String? {
         if isWatched { return "Watched" }
         guard progress > 0, let remaining,
-              let time = DetailFormatting.episodeRuntime(Int(ceil(remaining / 60))) else { return nil }
+              let time = DetailFormatting.episodeRuntime(Int(exactly: ceil(remaining / 60))) else { return nil }
         return "\(time) left"
     }
 

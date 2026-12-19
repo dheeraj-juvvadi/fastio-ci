@@ -165,7 +165,7 @@ struct TorBoxRegionClient: Sendable {
 
 /// User settings contain private data. Use an ephemeral connection with no
 /// cache, cookies, credentials or redirects, sharing Fastio's TorBox budget.
-private final class TorBoxRegionTransport: NSObject, URLSessionTaskDelegate, Sendable {
+final class TorBoxRegionTransport: NSObject, URLSessionTaskDelegate, Sendable {
     private static let delegate = TorBoxRegionTransport()
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral

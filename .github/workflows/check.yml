@@ -92,7 +92,7 @@ jobs:
           NSUnbufferedIO: 'YES'
         run: |
           set -euo pipefail
-          focus='BrowseRowPerformance|CloudV2|DetailsCodex|EpisodeAutomation|ForYouSpotlight|ForYouAvailability|GalleryTrack|HomeHeroStyle|HomeSettingsIntegration|LibraryPosterWall|LiveTVStartup|ProfilePicker|RecsCodex|ScrobbleCodex|SeekAudio|SpotlightBridgeIntegration|ConnectionLedger|ExactMirrorHandover|Integrations|MusicLibrary|Onboarding|PhoneRemote|PlaybackSpeed|ResumeMatch|WalkAway|SnapshotHarnessRoute|SettingsLedger|SettingsPrivacySearch|Theater|RegionChoice|MusicExport'
+          focus='BrowseRowPerformance|CloudV2|DetailsCodex|EpisodeAutomation|ForYouSpotlight|ForYouAvailability|GalleryTrack|HomeHeroStyle|HomeSettingsIntegration|LibraryPosterWall|LiveTVStartup|ProfilePicker|RecsCodex|ScrobbleCodex|SeekAudio|SpotlightBridgeIntegration|ConnectionLedger|ExactMirrorHandover|Integrations|MusicLibrary|Onboarding|PhoneRemote|PlaybackSpeed|ResumeMatch|WalkAway|SnapshotHarnessRoute|SettingsLedger|SettingsPrivacySearch|Theater|RegionChoice|MusicExport|TasteStats|CloudPixeldrain'
           echo "FOCUS=$focus" >> "$GITHUB_ENV"
           screens='InstantSearchTests|LibraryStoreSaveTests|LiveTVPlaybackTests|LiveTVResponsivenessTests|LiveTVPlayerRetirementTests|LiveTVLineupRefreshTests|LiveTVTests|SourcePanelPerformanceTests'
           echo "SCREENS=$screens" >> "$GITHUB_ENV"
@@ -102,6 +102,7 @@ jobs:
         timeout-minutes: 8
         env:
           NSUnbufferedIO: 'YES'
+          FASTIO_LIVE_TV_TRACE: '1'
         run: python3 -I .github/scripts/check_mac.py screens --filter "$SCREENS" --skip "$FOCUS"
       - name: Run the remaining macOS tests
         if: always() && !cancelled() && steps.features.outcome != 'skipped'

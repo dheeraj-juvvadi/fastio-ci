@@ -185,6 +185,7 @@ struct CloudAccount: Equatable, Sendable, Decodable {
 
 enum CloudDestination: String, CaseIterable, Sendable {
     case gofile, pixeldrain, onefichier = "1fichier", googledrive, onedrive
+    static let pixeldrainLimit: Int64 = 107_374_182_400
     var title: String {
         switch self {
         case .gofile: return "GoFile"
@@ -209,7 +210,7 @@ enum CloudDestination: String, CaseIterable, Sendable {
         switch self {
         case .googledrive, .onedrive: return "Sign-in unavailable"
         case .pixeldrain:
-            if let bytes = file?.size, bytes >= 107_374_182_400 { return "File too big" }
+            if let bytes = file?.size, bytes >= Self.pixeldrainLimit { return "File too big" }
             return "API key required"
         case .gofile, .onefichier: break
         }
@@ -259,18 +260,30 @@ struct CloudTransfer: Identifiable, Equatable, Sendable, Decodable {
         let zip = try value.decodeIfPresent(Bool.self, forKey: .zip) ?? false
         fileID = zip ? nil : try value.decodeIfPresent(CloudWireID.self, forKey: .file_id)?.value
         name = try value.decodeIfPresent(String.self, forKey: .file_name)
-        status = try value.decode(String.self, forKey: .status).lowercased()
+        let state = try value.decode(String.self, forKey: .status).lowercased()
+        status = destination == .pixeldrain && !["pending", "preparing", "uploading", "completed", "failed"].contains(state)
+            ? "unknown" : state
         progress = CloudActivity.progress(try value.decodeIfPresent(Double.self, forKey: .progress))
         updated = CloudActivity.date(try value.decodeIfPresent(String.self, forKey: .updated_at))
         let raw = try value.decodeIfPresent(String.self, forKey: .download_url)
         if status == "completed", let destination, let raw, let url = URL(string: raw),
            let domain = url.host?.lowercased(), url.scheme?.lowercased() == "https",
            url.user == nil, url.password == nil, url.port == nil || url.port == 443,
-           destination.allowedHosts.contains(where: { domain == $0 || domain.hasSuffix("." + $0) }) {
+           destination.allowedHosts.contains(where: { domain == $0 || domain.hasSuffix("." + $0) }),
+           destination != .pixeldrain || Self.pixeldrainLink(raw) {
             link = url
         } else {
             link = nil
         }
+    }
+
+    // The documented result is a public file page. Never copy or open
+    // provider-supplied query strings, subdomains or additional path segments.
+    private static func pixeldrainLink(_ raw: String) -> Bool {
+        let prefix = "https://pixeldrain.com/u/"
+        guard raw.hasPrefix(prefix) else { return false }
+        let id = raw.dropFirst(prefix.count)
+        return (1...32).contains(id.utf8.count) && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
     }
 
     func matches(_ item: LibraryCloudItem, file: LibraryCloudFile) -> Bool {

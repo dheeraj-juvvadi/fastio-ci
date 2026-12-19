@@ -230,6 +230,10 @@ struct TMDBKeySheet: View {
 
 private struct LetterboxdUsernameField: View {
     let profile: UUID?
+    #if DEBUG
+    var isolatedEditor: LetterboxdIsolatedEditor? = nil
+    #endif
+    @Environment(\.integrationsFixture) private var fixture
     @Environment(\.settingsRowTarget) private var rowTarget
     @Environment(\.settingsContentWidth) private var width
     @Environment(\.integrationsInitialPanel) private var initialPanel
@@ -238,7 +242,16 @@ private struct LetterboxdUsernameField: View {
     @FocusState private var focused: Bool
 
     private var valid: Bool { LetterboxdUsernameDraft.accepts(draft.text) }
-    private var username: String { Settings.shared.letterboxdUsername }
+    private var username: String { destination?.letterboxdUsername ?? "" }
+
+    private var destination: Settings? {
+        guard fixture == nil else { return nil }
+        #if DEBUG
+        if let isolatedEditor { return isolatedEditor.destination(for: profile) }
+        #endif
+        guard !IntegrationsAccess.isPreview, let profile, Settings.shared.activeProfileID == profile else { return nil }
+        return .shared
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -266,7 +279,7 @@ private struct LetterboxdUsernameField: View {
                 || (SnapshotHarness.isActive && initialPanel == .letterboxd) { begin() }
         }
         .onDisappear {
-            if editing, valid { commit() }
+            if !IntegrationsAccess.isPreview, editing, valid { commit() }
         }
     }
 
@@ -296,20 +309,20 @@ private struct LetterboxdUsernameField: View {
                    ? "Clear" : "Save", action: commit)
                 .controlSize(.small).buttonStyle(.borderedProminent).tint(SettingsLedgerStyle.ink)
                 .foregroundStyle(SettingsLedgerStyle.canvas)
-                .disabled(!valid || profile == nil || IntegrationsAccess.isPreview)
+                .disabled(!valid || destination == nil)
         }
     }
 
     private func begin() {
         guard !editing else { return }
-        draft = LetterboxdUsernameDraft(settings: .shared)
+        draft = LetterboxdUsernameDraft(settings: destination)
         editing = true
     }
 
     private func commit() {
-        guard editing, valid, !IntegrationsAccess.isPreview,
-              let profile, Settings.shared.activeProfileID == profile else { return }
-        draft.commit(to: .shared)
+        guard editing, valid, let destination, let profile,
+              destination.activeProfileID == profile else { return }
+        draft.commit(to: destination)
         editing = false
     }
 }

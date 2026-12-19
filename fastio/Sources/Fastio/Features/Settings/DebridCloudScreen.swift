@@ -38,7 +38,7 @@ struct CloudBrowser: View {
     }
 
     private var shortcuts: Bool {
-        active && !searchFocused && model.review == nil && model.confirmation == nil && model.enabled
+        active && !searchFocused && model.review == nil && model.confirmation == nil && model.pixeldrain == nil && model.enabled
     }
 
     var body: some View {
@@ -53,7 +53,7 @@ struct CloudBrowser: View {
             .onExitCommand(perform: exit)
             .onMoveCommand(perform: shortcuts && model.selection.panel == .item ? move : nil)
             .onDeleteCommand(perform: shortcuts && model.selection.panel == .item ? removeSelected : nil)
-            .onDrop(of: model.torbox ? CloudWorkspace.dropTypes : [], isTargeted: $dropping) { model.accept($0) }
+            .onDrop(of: model.torbox && model.pixeldrain == nil ? CloudWorkspace.dropTypes : [], isTargeted: $dropping) { model.accept($0) }
             .onPasteCommand(of: shortcuts && model.torbox ? CloudWorkspace.dropTypes : []) { providers in
                 _ = model.accept(providers)
             }

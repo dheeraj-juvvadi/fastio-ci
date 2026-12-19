@@ -20,6 +20,7 @@ struct LiveTVScreen: View {
     private struct Playback {
         let player: AVPlayer
         let channel: IPTVChannel
+        var ready = false
         var failed = false
     }
 
@@ -27,6 +28,7 @@ struct LiveTVScreen: View {
     var player: AVPlayer? { playback?.player }
     var channel: IPTVChannel? { playback?.channel }
     var failed: Bool { playback?.failed ?? false }
+    var ready: Bool { playback?.ready ?? false }
     /// The channel watched before the current one, for "Previous".
     private(set) var previous: IPTVChannel?
 
@@ -42,8 +44,8 @@ struct LiveTVScreen: View {
         let player = AVPlayer(playerItem: item)
         playback = Playback(player: player, channel: channel)
         observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-            if item.status == .failed {
-                Task { @MainActor [weak self] in self?.markFailed(item) }
+            if item.status != .unknown {
+                Task { @MainActor [weak self] in self?.itemStatusChanged(item) }
             }
         }
         failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
@@ -59,7 +61,7 @@ struct LiveTVScreen: View {
     func showPreview(_ channel: IPTVChannel, previous: IPTVChannel? = nil) {
         releasePlayer()
         self.previous = previous
-        playback = Playback(player: AVPlayer(), channel: channel)
+        playback = Playback(player: AVPlayer(), channel: channel, ready: true)
     }
 
     func stop(retiringPlayer: Bool = false) {
@@ -82,6 +84,15 @@ struct LiveTVScreen: View {
     private func markFailed(_ item: AVPlayerItem) {
         guard var current = playback, current.player.currentItem === item, !current.failed else { return }
         current.failed = true
+        current.ready = false
+        playback = current
+    }
+
+    private func itemStatusChanged(_ item: AVPlayerItem) {
+        if item.status == .failed { markFailed(item); return }
+        guard item.status == .readyToPlay, var current = playback, current.player.currentItem === item,
+              !current.ready, !current.failed else { return }
+        current.ready = true
         playback = current
     }
 
@@ -491,9 +502,16 @@ private struct LiveTVHero: View {
                             .font(FFont.caption).foregroundStyle(Theme.ink2).multilineTextAlignment(.center)
                     }.padding(24)
                 }
-            } else {
+            } else if playback.ready {
                 NativeAVPlayerSurface(player: player, label: channel.name)
                     .background(Color.black).clipShape(shape)
+            } else {
+                // Playback starts immediately. While the item is resolving,
+                // there's no frame or playable timeline for AVKit to host.
+                shape.fill(Color.black).overlay {
+                    Text(verbatim: String(localized: "Connecting…")).font(FFont.body)
+                        .foregroundStyle(Theme.ink2)
+                }
             }
         } else {
             shape.fill(Theme.surface)

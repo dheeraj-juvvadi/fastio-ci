@@ -22,6 +22,7 @@ import AppKit
     @Published var busy: String?
     @Published var notice: String?
     @Published var confirmation: CloudConfirmation?
+    @Published var pixeldrain: CloudPixeldrainTarget?
     @Published var review: CloudImportBatch?
     @Published var range = CloudRange.recent
     struct Reveal: Equatable {
@@ -75,7 +76,7 @@ import AppKit
     }
 
     var mayWrite: Bool {
-        guard torbox, busy == nil, !loading, !filtering, confirmation == nil else { return false }
+        guard torbox, busy == nil, !loading, !filtering, confirmation == nil, pixeldrain == nil else { return false }
         if case .available = board.extras.account { return true }
         return false
     }
@@ -106,6 +107,7 @@ import AppKit
             if filtering { filtering = false }
             if busy != nil { busy = nil }
             if confirmation != nil { confirmation = nil }
+            if pixeldrain != nil { pixeldrain = nil }
         }
     }
 
@@ -118,6 +120,7 @@ import AppKit
 
     func unmount() {
         setVisible(false)
+        if pixeldrain != nil { pixeldrain = nil }
         actionTask?.cancel()
         actionTask = nil
         if review != nil { review = nil }
@@ -131,7 +134,7 @@ import AppKit
     }
 
     func refresh(fresh: Bool = true) {
-        guard visible, enabled, !fixedBoard, !loading, busy == nil, !live || current else { return }
+        guard visible, enabled, !fixedBoard, !loading, busy == nil, pixeldrain == nil, !live || current else { return }
         refreshTask?.cancel()
         let token = UUID()
         revision = token
@@ -147,7 +150,7 @@ import AppKit
                 let delay = self.board.liveIDs.isEmpty && self.board.activeTransferIDs.isEmpty ? 60 : 20
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 guard self.current, self.revision == token else { return }
-                if self.busy != nil || self.confirmation != nil || self.review != nil { continue }
+                if self.busy != nil || self.confirmation != nil || self.review != nil || self.pixeldrain != nil { continue }
                 do { try await self.poll(token: token) }
                 catch {
                     guard !Task.isCancelled, self.current, self.revision == token else { return }
