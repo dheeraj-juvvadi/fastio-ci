@@ -1,0 +1,512 @@
+import Foundation
+
+// Proactive link renewal and measured server recovery for a playing TorBox
+// file. TorBox links last about 3 h; the embedded player used to keep reading
+// a dead link until mpv gave up. The renewer mints the SAME torrent file with
+// the SAME account again, checks the profile and account before minting and
+// again before handing the link to nvp, and never touches any other link.
+//
+// Quiet by design: no player text, no state change on the player. The only
+// network it spends is the TorBox mint itself (one per ~2 h 15 m, plus at most
+// one extra mint when the answer measured slow, plus at most two measured
+// server switches per session). Health samples come from the local daemon.
+
+/// Why a renewal runs.
+enum LinkRenewalReason: String, Sendable, Equatable {
+    /// The link is old but still valid: renew gently, bodies keep streaming.
+    case expiring
+    /// The daemon saw an expiry status (401/403/404/410) on this link.
+    case expired
+    /// Measured: this server cannot carry the stream and the buffer is draining.
+    case degraded
+    /// The server stopped answering (origin_down, not a placeholder).
+    case outage
+
+    var avoidsCurrentHost: Bool { self == .degraded || self == .outage }
+    var keepsStreamingBodies: Bool { self == .expiring }
+    /// A dead or failing link is needed even while the viewer seeks.
+    var urgent: Bool { self != .expiring && self != .degraded }
+}
+
+/// What the player is doing, as the owning session reports it.
+struct LinkRenewalActivity: Equatable, Sendable {
+    /// First frame shown, not switching sources, no terminal failure.
+    var ready = false
+    var paused = false
+    var seeking = false
+    var buffering = false
+
+    var playing: Bool { ready && !paused && !seeking }
+}
+
+/// Timing, backoff and churn limits. Pure, so tests drive it with a fake clock.
+struct LinkRenewalPolicy: Sendable, Equatable {
+    /// Same threshold as nvp's `link::REFRESH_AGE` and DebridLinkCache reuse.
+    static let renewAge: TimeInterval = 2 * 3600 + 15 * 60
+    static let minGap: TimeInterval = 45
+    static let maxBackoff: TimeInterval = 300
+    /// Measured server switches (degraded + outage) per session.
+    static let maxHostSwitches = 2
+
+    private(set) var lastAttempt: Date?
+    private(set) var failures = 0
+    private(set) var blockedUntil = Date.distantPast
+    private(set) var hostSwitches = 0
+
+    static func ageDue(mintedAt: Date, now: Date) -> Bool {
+        now.timeIntervalSince(mintedAt) >= renewAge
+    }
+
+    var gap: TimeInterval {
+        failures == 0 ? Self.minGap : min(Self.maxBackoff, Self.minGap * pow(2, Double(failures)))
+    }
+
+    func allows(_ reason: LinkRenewalReason, now: Date) -> Bool {
+        guard now >= blockedUntil else { return false }
+        if let lastAttempt, now.timeIntervalSince(lastAttempt) < gap { return false }
+        return !reason.avoidsCurrentHost || hostSwitches < Self.maxHostSwitches
+    }
+
+    mutating func began(_ reason: LinkRenewalReason, now: Date) {
+        lastAttempt = now
+        if reason.avoidsCurrentHost { hostSwitches += 1 }
+    }
+
+    mutating func succeeded() { failures = 0 }
+
+    mutating func failed(now: Date, retryAfter: TimeInterval? = nil) {
+        failures = min(failures + 1, 8)
+        if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
+            blockedUntil = max(blockedUntil, now.addingTimeInterval(min(retryAfter, 3600)))
+        }
+    }
+}
+
+/// The file a session plays and the account and profile it belongs to.
+struct LinkRenewalTarget: Sendable, Equatable {
+    /// The daemon cache key (compared case-insensitively; nvp lowercases it).
+    var cacheKey: String
+    let torrentID: String
+    let fileID: Int?
+    /// `DownloadItem.identity(for: torboxKey)` of the key that minted the link.
+    let account: String
+    let profile: UUID?
+    /// DebridLinkCache key, so the next play of this file reuses the fresh link.
+    let resolveKey: String?
+    let playbackKey: String
+    /// The provider's size of the file, stored with each renewed link.
+    var sizeBytes: Int64? = nil
+
+    /// Only TorBox media links with a known torrent file qualify. Anything
+    /// else (addon redirects, other providers, local files) is never renewed.
+    static func make(identity: PlaybackIdentity, cacheKey: String, url: URL, profile: UUID?,
+                     resolveKey: String? = nil, sizeBytes: Int64? = nil) -> LinkRenewalTarget? {
+        guard let file = identity.cloudCaptions, !file.torrentID.isEmpty, !file.account.isEmpty,
+              !cacheKey.isEmpty, url.scheme == "https" || url.scheme == "http",
+              CDNRegion.isTorBoxMediaHost(url.host) else { return nil }
+        return LinkRenewalTarget(cacheKey: cacheKey, torrentID: file.torrentID, fileID: file.videoID,
+                                 account: file.account, profile: profile, resolveKey: resolveKey,
+                                 playbackKey: identity.key, sizeBytes: sizeBytes.flatMap { $0 > 0 ? $0 : nil })
+    }
+
+    /// For sessions that hold the torrent file and key directly.
+    static func make(torrentID: String?, fileID: Int?, torboxKey: String, providerID: String,
+                     cacheKey: String, url: URL, profile: UUID?, playbackKey: String,
+                     resolveKey: String? = nil, sizeBytes: Int64? = nil) -> LinkRenewalTarget? {
+        guard providerID.lowercased() == "torbox", let torrentID, !torrentID.isEmpty, !cacheKey.isEmpty,
+              let account = DownloadItem.identity(for: torboxKey),
+              url.scheme == "https" || url.scheme == "http", CDNRegion.isTorBoxMediaHost(url.host) else { return nil }
+        return LinkRenewalTarget(cacheKey: cacheKey, torrentID: torrentID, fileID: fileID, account: account,
+                                 profile: profile, resolveKey: resolveKey, playbackKey: playbackKey,
+                                 sizeBytes: sizeBytes.flatMap { $0 > 0 ? $0 : nil })
+    }
+}
+
+/// Outcome of the most recent renewal attempt (hosts never; links never).
+enum LinkRenewalOutcome: Equatable, Sendable {
+    case renewed(LinkRenewalReason)
+    case sameServer(LinkRenewalReason)
+    case refused(LinkRenewalReason)
+    case failed(LinkRenewalReason)
+    case disabled
+}
+
+/// Everything the renewer touches outside itself. `live` is production; tests
+/// pass fakes and never reach TorBox or the daemon.
+struct LinkRenewalEnvironment {
+    /// Mint the same torrent file again. `avoidHost` makes the client skip a
+    /// cached answer on that host.
+    var mint: @Sendable (_ torrentID: String, _ fileID: Int?, _ avoidHost: String?) async throws -> URL
+    /// Account fingerprint of the TorBox key the user has NOW (nil: none, or not TorBox).
+    var currentAccount: @MainActor () -> String?
+    var currentProfile: @MainActor () -> UUID?
+    /// Gentle renewal (bodies on the old link keep streaming).
+    var renew: @Sendable (_ key: String, _ url: String) async -> Bool
+    /// Full swap (used when the current link or server is failing).
+    var swap: @Sendable (_ key: String, _ url: String) async -> Bool
+    var remember: @Sendable (_ target: LinkRenewalTarget, _ url: URL, _ mintedAt: Date) async -> Void
+    var stats: @Sendable () async -> NvpOriginHealth?
+    var events: @Sendable () async -> AsyncStream<NvpDaemonEvent>
+    var now: @Sendable () -> Date = { Date() }
+    var uptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+
+    /// Production wiring: TorBox for the mint (forced, so a cached answer on a
+    /// dying host is never reused), nvp for the swap, DebridLinkCache to remember.
+    /// `account` pins the mint to the account that minted the playing link: a
+    /// key that belongs to anyone else is never used, even for a moment.
+    @MainActor
+    static func live(account: String? = nil) -> LinkRenewalEnvironment {
+        LinkRenewalEnvironment(
+            mint: { torrentID, fileID, avoidHost in
+                let key = await MainActor.run { Settings.shared.debrid.torboxAPIKey }
+                guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DebridError.torboxKeyRemoved }
+                if let account, DownloadItem.identity(for: key) != account { throw DebridError.torboxKeyRemoved }
+                return try await TorBoxClient(apiKey: key).requestDownloadURL(
+                    torrentID: torrentID, fileID: fileID, failedHost: avoidHost, forceRefresh: true)
+            },
+            currentAccount: {
+                guard Settings.shared.debrid.providerID.lowercased() == "torbox" else { return nil }
+                return DownloadItem.identity(for: Settings.shared.debrid.torboxAPIKey)
+            },
+            currentProfile: { Settings.shared.activeProfileID },
+            renew: { key, url in await NvpDaemonClient.shared.renewURL(key: key, url: url) },
+            swap: { key, url in await NvpDaemonClient.shared.swapURL(key: key, url: url) },
+            remember: { target, url, mintedAt in
+                guard let resolveKey = target.resolveKey else { return }
+                await DebridLinkCache.shared.storeRenewed(DebridLinkEntry(torrentID: target.torrentID,
+                    fileID: target.fileID, url: url.absoluteString, mintedAt: mintedAt,
+                    playbackKey: target.playbackKey, sizeBytes: target.sizeBytes), for: resolveKey)
+            },
+            stats: { await NvpDaemonClient.shared.playbackStats().health },
+            events: { await NvpDaemonClient.shared.eventStream() })
+    }
+
+    /// When the link in use was minted, or nil when nothing dates this exact
+    /// link. A cached start link can already be up to 2 h 15 m old, and
+    /// DebridLinkCache can date a link by when it was stored rather than when
+    /// TorBox minted it (a non-forced resolve may return a link from
+    /// ResponseCache). The TorBox response cache stores the real mint time,
+    /// so the earliest date that matches this exact URL wins.
+    static func mintedAt(of url: URL, playbackKey: String, torboxKey: String,
+                         resolveKey: String? = nil, torrentID: String? = nil, fileID: Int? = nil) async -> Date? {
+        await mintedAt(of: url, playbackKey: playbackKey, cacheAccount: DebridResolveKey.account(torboxKey),
+                       resolveKey: resolveKey, torrentID: torrentID, fileID: fileID)
+    }
+
+    /// `cacheAccount` is `DebridResolveKey.account(key)` of the key that minted the link.
+    static func mintedAt(of url: URL, playbackKey: String, cacheAccount account: String,
+                         resolveKey: String? = nil, torrentID: String? = nil, fileID: Int? = nil) async -> Date? {
+        var dates: [Date] = []
+        if let resolveKey, let entry = await DebridLinkCache.shared.entry(for: resolveKey),
+           entry.url == url.absoluteString { dates.append(entry.mintedAt) }
+        if let entry = await DebridLinkCache.shared.entry(forPlaybackKey: playbackKey, account: account),
+           entry.url == url.absoluteString { dates.append(entry.mintedAt) }
+        if let torrentID, let key = torboxResponseKey(account: account, torrentID: torrentID, fileID: fileID),
+           let cached = await ResponseCache.shared.lookup(key),
+           String(data: cached.data, encoding: .utf8) == url.absoluteString { dates.append(cached.fetchedAt) }
+        return earliestMint(dates)
+    }
+
+    /// Pure: the oldest candidate date (a younger guess renews too late).
+    static func earliestMint(_ dates: [Date]) -> Date? { dates.min() }
+
+    /// Same key TorBoxClient.requestDownloadURL caches its answer under.
+    static func torboxResponseKey(account: String, torrentID: String, fileID: Int?,
+                                  base: URL = TorBoxClient.defaultBaseURL) -> String? {
+        guard !account.isEmpty, !torrentID.isEmpty else { return nil }
+        return "torbox:requestdl:\(account):\(base.absoluteString):\(torrentID):\(fileID.map(String.init) ?? "all")"
+    }
+}
+
+@MainActor
+final class PlaybackLinkRenewer {
+    /// How often a playing session samples the daemon's counters (local IPC).
+    static let sampleInterval: TimeInterval = 5
+
+    private(set) var target: LinkRenewalTarget
+    private var url: URL
+    private(set) var mintedAt: Date
+    private(set) var activity = LinkRenewalActivity()
+    private(set) var policy = LinkRenewalPolicy()
+    private(set) var pending: LinkRenewalReason?
+    private(set) var lastOutcome: LinkRenewalOutcome?
+    private(set) var renewals = 0
+    private(set) var mints = 0
+    /// Embedded sessions let the renewer handle outages; the daemon session
+    /// keeps its own recovery for them.
+    let handlesOutage: Bool
+    /// Told about each link the renewer installed (sessions keep their URL in step).
+    var onRenewed: (@MainActor (URL) -> Void)?
+
+    private let environment: LinkRenewalEnvironment
+    private let measurements: CDNHostMeasurements
+    private var meter = CDNThroughputMeter()
+    private var detector = CDNDegradationDetector()
+    private var bitrateMbps: Double?
+    private var task: Task<Void, Never>?
+    private var eventsTask: Task<Void, Never>?
+    private var clockTask: Task<Void, Never>?
+    private var generation = 0
+    private var stopped = false
+    private var disabled = false
+
+    init(target: LinkRenewalTarget, url: URL, mintedAt: Date, handlesOutage: Bool = true,
+         environment: LinkRenewalEnvironment, measurements: CDNHostMeasurements? = nil) {
+        self.target = target
+        self.url = url
+        self.mintedAt = mintedAt
+        self.handlesOutage = handlesOutage
+        self.environment = environment
+        self.measurements = measurements ?? .shared
+    }
+
+    var currentHost: String? { CDNRegion.normalized(url.host) }
+    var renewing: Bool { task != nil }
+
+    // MARK: Lifecycle
+
+    /// Starts listening for daemon events and the slow sampling clock.
+    /// `ownEvents: false` when the owner already forwards events via `handle`.
+    func start(ownEvents: Bool = true) {
+        guard !stopped, clockTask == nil else { return }
+        if ownEvents {
+            let environment = environment
+            eventsTask = Task { [weak self] in
+                let events = await environment.events()
+                for await event in events {
+                    guard !Task.isCancelled, let self, !self.stopped else { return }
+                    self.handle(event)
+                }
+            }
+        }
+        let environment = environment
+        clockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await environment.sleep(Self.sampleInterval) } catch { return }
+                guard let self, !self.stopped else { return }
+                await self.tick()
+            }
+        }
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        generation &+= 1
+        task?.cancel(); task = nil
+        eventsTask?.cancel(); eventsTask = nil
+        clockTask?.cancel(); clockTask = nil
+        pending = nil
+    }
+
+    /// The owner took over the link (a full recovery): drop any renewal in
+    /// flight so its answer is never installed over the owner's. What is
+    /// pending stays, and waits until the owner reports ready again.
+    func cancelInFlight() {
+        guard task != nil else { return }
+        generation &+= 1
+        task?.cancel(); task = nil
+    }
+
+    /// The session switched to another file (quick-start upgrade) or the
+    /// owner re-resolved the link itself: follow it, or stop if it no longer
+    /// qualifies. An in-flight renewal for the old link is dropped.
+    func adopt(target newTarget: LinkRenewalTarget?, url newURL: URL, mintedAt newMintedAt: Date) {
+        generation &+= 1
+        task?.cancel(); task = nil
+        guard let newTarget, CDNRegion.isTorBoxMediaHost(newURL.host) else { stop(); return }
+        if newTarget.torrentID != target.torrentID || newTarget.fileID != target.fileID {
+            policy = LinkRenewalPolicy()
+        }
+        target = newTarget
+        url = newURL
+        mintedAt = newMintedAt
+        pending = nil
+        meter.reset()
+        detector.clearWindows()
+    }
+
+    // MARK: Inputs
+
+    func update(_ next: LinkRenewalActivity) {
+        guard next != activity else { return }
+        let wasPlaying = activity.playing
+        activity = next
+        if !next.playing { meter.reset() }
+        if next.playing, !wasPlaying { evaluate() }
+        else if pending?.urgent == true { evaluate() }
+    }
+
+    func handle(_ event: NvpDaemonEvent) {
+        guard !stopped, !disabled, sameKey(event.key) else { return }
+        switch event.kind {
+        case .linkExpiring:
+            request(event.reason == "status" ? .expired : .expiring)
+        case .originDown:
+            guard handlesOutage, ProviderSourceIssue(reason: event.reason) != .placeholder else { return }
+            request(.outage)
+        default: break
+        }
+    }
+
+    /// One daemon stats sample. Records passive throughput for the host in
+    /// use and runs the slow-server detector.
+    func observe(_ health: NvpOriginHealth, now: TimeInterval) {
+        guard !stopped, !disabled, sameKey(health.key) else { return }
+        let active = activity.playing && !renewing
+        let mbps = meter.observe(bytes: health.fetchedBytes, connections: health.connections,
+                                 aheadSeconds: health.aheadSeconds, targetAheadSeconds: health.targetAheadSeconds,
+                                 at: now, active: active)
+        if let bitrate = health.bitrateBps, bitrate > 0 { bitrateMbps = bitrate / 1_000_000 }
+        if let mbps { measurements.record(host: currentHost, mbps: mbps) }
+        let excused = !active || (health.budgetWaitSeconds ?? 0) > 0 || (health.throttleSeconds ?? 0) > 0 || health.down
+        if detector.observe(mbps: mbps, bitrateMbps: bitrateMbps, aheadSeconds: health.aheadSeconds,
+                            now: now, excused: excused) {
+            request(.degraded)
+        }
+    }
+
+    /// Clock: sample while playing, then check whether the link is due.
+    func tick() async {
+        guard !stopped, !disabled else { return }
+        if activity.playing, !renewing {
+            let generation = generation
+            if let health = await environment.stats(), !stopped, generation == self.generation {
+                observe(health, now: environment.uptime())
+            }
+        }
+        evaluate()
+    }
+
+    // MARK: Decisions
+
+    private func sameKey(_ key: String?) -> Bool {
+        key == nil || key?.lowercased() == target.cacheKey.lowercased()
+    }
+
+    private func rank(_ reason: LinkRenewalReason) -> Int {
+        switch reason {
+        case .expired: 3
+        case .outage: 2
+        case .degraded: 1
+        case .expiring: 0
+        }
+    }
+
+    private func request(_ reason: LinkRenewalReason) {
+        if let pending, rank(pending) >= rank(reason) { evaluate(); return }
+        pending = reason
+        evaluate()
+    }
+
+    func evaluate() {
+        guard !stopped, !disabled, task == nil else { return }
+        if pending == nil, LinkRenewalPolicy.ageDue(mintedAt: mintedAt, now: environment.now()) { pending = .expiring }
+        guard let reason = pending else { return }
+        // Expiring and degraded wait for clean playback (no renewal during a
+        // seek or pause). A dead link is needed even mid-seek, never while paused.
+        let eligible = reason.urgent ? activity.ready && !activity.paused : activity.playing
+        guard eligible else { return }
+        let now = environment.now()
+        guard policy.allows(reason, now: now) else {
+            // Out of measured switches: drop the wish instead of retrying forever.
+            if reason.avoidsCurrentHost, policy.hostSwitches >= LinkRenewalPolicy.maxHostSwitches { pending = nil }
+            return
+        }
+        guard sessionMatches() else { return }
+        policy.began(reason, now: now)
+        generation &+= 1
+        let generation = generation
+        let avoid = reason.avoidsCurrentHost ? currentHost : nil
+        task = Task { [weak self] in await self?.perform(reason, avoid: avoid, generation: generation) }
+    }
+
+    private func sessionMatches() -> Bool {
+        environment.currentProfile() == target.profile && environment.currentAccount() == target.account
+    }
+
+    private func current(_ generation: Int) -> Bool {
+        !stopped && !Task.isCancelled && generation == self.generation && sessionMatches()
+    }
+
+    private func mintOnce(avoid: String?) async throws -> URL {
+        mints += 1
+        let fresh = try await environment.mint(target.torrentID, target.fileID, avoid)
+        guard fresh.scheme == "https" || fresh.scheme == "http", CDNRegion.isTorBoxMediaHost(fresh.host) else {
+            throw DebridError.unexpectedShape("renewal returned a non-media link")
+        }
+        return fresh
+    }
+
+    private func perform(_ reason: LinkRenewalReason, avoid: String?, generation: Int) async {
+        defer { if generation == self.generation { task = nil } }
+        do {
+            // The link's clock starts when its mint was REQUESTED: the earliest
+            // moment TorBox can have minted it. Dating it from the install would
+            // make the next renewal late by the mint and swap time.
+            var requestedAt = environment.now()
+            var fresh = try await mintOnce(avoid: avoid)
+            guard current(generation) else { return }
+            let host = CDNRegion.normalized(fresh.host)
+            let measuredOK = CDNHostChoice.accept(fresh: host, current: currentHost,
+                                                  bitrateMbps: bitrateMbps, measurements: measurements)
+            if (avoid != nil && host == avoid) || !measuredOK {
+                // One more mint, steering away from the server just judged.
+                requestedAt = environment.now()
+                fresh = try await mintOnce(avoid: host)
+                guard current(generation) else { return }
+            }
+            if let avoid, CDNRegion.normalized(fresh.host) == avoid {
+                finish(.sameServer(reason), ok: false)
+                return
+            }
+            let key = target.cacheKey
+            let installed = reason.keepsStreamingBodies
+                ? await environment.renew(key, fresh.absoluteString)
+                : await environment.swap(key, fresh.absoluteString)
+            guard !stopped, generation == self.generation else { return }
+            guard installed else { finish(.refused(reason), ok: false); return }
+            url = fresh
+            mintedAt = requestedAt
+            renewals += 1
+            meter.reset()
+            detector.clearWindows()
+            finish(.renewed(reason), ok: true)
+            onRenewed?(fresh)
+            let target = target, minted = mintedAt
+            await environment.remember(target, fresh, minted)
+        } catch is CancellationError {
+            return
+        } catch DebridError.rateLimited(let wait) {
+            guard generation == self.generation else { return }
+            policy.failed(now: environment.now(), retryAfter: wait)
+            lastOutcome = .failed(reason)
+        } catch DebridError.torboxKeyRemoved {
+            guard generation == self.generation else { return }
+            disable()
+        } catch {
+            guard generation == self.generation else { return }
+            finish(.failed(reason), ok: false)
+        }
+    }
+
+    private func finish(_ outcome: LinkRenewalOutcome, ok: Bool) {
+        lastOutcome = outcome
+        if ok {
+            policy.succeeded()
+            pending = nil
+        } else {
+            policy.failed(now: environment.now())
+            // A measured switch that did not happen is not retried: TorBox
+            // keeps handing out the same server, so churn would only burn mints.
+            if let pending, pending.avoidsCurrentHost { self.pending = nil }
+        }
+    }
+
+    private func disable() {
+        disabled = true
+        pending = nil
+        lastOutcome = .disabled
+    }
+}

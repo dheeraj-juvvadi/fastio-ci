@@ -1,0 +1,31 @@
+[package]
+name = "nvp"
+version = "0.1.0"
+edition = "2021"
+description = "nuvio player - a tiny HDR/Dolby Vision aware playback core"
+license = "MIT"
+default-run = "nvp"
+
+[[bin]]
+name = "nvp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Origin transport: rustls TLS by default, SOCKS proxy support for NVP_ORIGIN_PROXY.
+ureq = { version = "3", features = ["socks-proxy"] }
+libc = "0.2"
+
+[features]
+# Native GPU render path (libplacebo: DV P5/P8, HDR10+, dynamic tone mapping).
+# Off by default so the crate builds and the probe/plan brain runs anywhere.
+placebo = []
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

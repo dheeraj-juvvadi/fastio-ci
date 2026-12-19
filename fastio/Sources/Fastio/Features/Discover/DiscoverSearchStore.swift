@@ -1,0 +1,246 @@
+import Foundation
+import Combine
+
+@MainActor
+final class DiscoverSearchStore: ObservableObject {
+    @Published private(set) var sections: [DiscoverSearchSection] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var emptyReason: SearchEmptyReason?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var failures: [SearchGroupFailure] = []
+    @Published private(set) var loadingGroups: Set<String> = []
+    @Published private(set) var nextOffsets: [String: Int] = [:]
+    /// The answer so far: known titles the moment a key is pressed, then what
+    /// the addons add. Rows are only ever appended, so nothing moves under the
+    /// pointer, except that a closer title may become the top hit.
+    @Published private(set) var best: [MediaItem] = []
+    /// A query is typed but its requests have not started yet.
+    @Published private(set) var isPending = false
+    static let bestLimit = 18
+    /// Long enough to skip the middle of a word, short enough not to be felt.
+    static let typingPause: Duration = .milliseconds(160)
+    @Published var selectedType: String?
+    @Published var selectedAddon: UUID?
+    @Published var combined = false {
+        didSet { UserDefaults.standard.set(combined, forKey: preferenceKey) }
+    }
+    typealias FetchPage = @Sendable (SearchCatalogRequest, String, Int) async -> SearchPageResult
+    private let fetchPage: FetchPage
+    private var duplicatePages: [String: Int] = [:]
+    var sessionID: UUID { generation }
+    private var requests: [SearchCatalogRequest] = []
+    private var query = ""
+    private var generation = UUID()
+    private var searchTask: Task<Void, Never>?
+    private var pageTasks: [String: Task<Void, Never>] = [:]
+    private var preferenceKey: String {
+        "fastio.search.combined.\(Settings.shared.activeProfileID?.uuidString ?? "guest")"
+    }
+
+    private let index: TitleIndex
+    var own: @MainActor () -> [MediaItem] = DiscoverSearchStore.ownTitles
+
+    init(index: TitleIndex = .shared,
+         fetchPage: @escaping FetchPage = { request, query, skip in
+        await request.fetch(query: query, skip: skip)
+    }) {
+        self.index = index
+        self.fetchPage = fetchPage
+        combined = UserDefaults.standard.bool(forKey: preferenceKey)
+    }
+
+    func gridTarget(for section: DiscoverSearchSection) -> DiscoverGridTarget {
+        DiscoverGridTarget(id: "grid:\(section.id)", title: section.title,
+                           subtitle: section.addonName, items: [],
+                           searchSectionID: section.id, searchSessionID: generation)
+    }
+
+    var addonFilters: [SearchAddonFilter] {
+        var seen = Set<UUID>()
+        return requests.compactMap {
+            seen.insert($0.addon.id).inserted ? SearchAddonFilter(id: $0.addon.id, name: $0.addon.name) : nil
+        }
+    }
+
+    var visibleSections: [DiscoverSearchSection] {
+        sections.filter { section in
+            (selectedType == nil || section.type == selectedType) &&
+            (selectedAddon == nil || requests.first { $0.id == section.id }?.addon.id == selectedAddon)
+        }
+    }
+
+    /// This profile's library and history, which need no addon to be found.
+    static func ownTitles() -> [MediaItem] {
+        LibraryStore.shared.savedItems.map(\.mediaItem) + WatchHistory.shared.continueWatching.map(\.mediaItem)
+    }
+
+    /// An addon filter means "what that addon returned", which is only known
+    /// from its own rows.
+    var visibleBest: [MediaItem] {
+        guard selectedAddon == nil else { return [] }
+        return selectedType.map { type in best.filter { $0.type.rawValue == type } } ?? best
+    }
+
+    /// What is on screen, in order, once each: the keyboard walks this.
+    var displayItems: [MediaItem] {
+        var seen = Set<String>()
+        let rows = visibleBest + (combined ? combinedItems : visibleSections.flatMap(\.items))
+        return rows.filter { seen.insert("\($0.type.rawValue):\($0.id)").inserted }
+    }
+
+    var combinedItems: [MediaItem] {
+        var seen = Set<String>()
+        let unique = visibleSections.flatMap(\.items).filter {
+            seen.insert("\($0.type.rawValue):\($0.id)").inserted
+        }
+        let value = query.lowercased()
+        func rank(_ item: MediaItem) -> Int {
+            let name = item.name.lowercased()
+            return name == value ? 0 : (name.hasPrefix(value) ? 1 : 2)
+        }
+        return unique.enumerated().sorted {
+            rank($0.element) == rank($1.element) ? $0.offset < $1.offset : rank($0.element) < rank($1.element)
+        }.map(\.element)
+    }
+
+    func clear() {
+        generation = UUID()
+        searchTask?.cancel()
+        pageTasks.values.forEach { $0.cancel() }
+        pageTasks = [:]
+        requests = []; query = ""; duplicatePages = [:]
+        sections = []; failures = []; nextOffsets = [:]; loadingGroups = []
+        isLoading = false; emptyReason = nil; errorMessage = nil
+        best = []; isPending = false
+    }
+
+    /// Called on every keystroke. Answers from what is known, at once.
+    func preview(query text: String, addons: [InstalledAddon]) {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        clear()
+        guard !value.isEmpty else { return }
+        query = value
+        best = known(value, addons: addons)
+        isPending = true
+    }
+
+    private func known(_ value: String, addons: [InstalledAddon]) -> [MediaItem] {
+        let sources = Set(addons.filter { $0.enabled && $0.manifest != nil }.compactMap {
+            AddonClient(urlString: $0.manifestURL).map { TitleIndex.source($0.manifestURL.absoluteString) }
+        })
+        return index.matches(value, sources: sources, own: own(), limit: Self.bestLimit)
+    }
+
+    private func extendBest(_ items: [MediaItem]) {
+        let wanted = TitleMatcher.Query(query)
+        func score(_ item: MediaItem) -> Int {
+            let key = TitleMatcher.fold(item.name)
+            return TitleMatcher.score(wanted, key: key, start: TitleMatcher.start(of: key)) ?? 9
+        }
+        var seen = Set(best.map { "\($0.type.rawValue):\($0.id)" })
+        let fresh = items.map { ($0, score($0)) }
+            .filter { $0.1 < 9 && seen.insert("\($0.0.type.rawValue):\($0.0.id)").inserted }
+            .enumerated().sorted { ($0.element.1, $0.offset) < ($1.element.1, $1.offset) }.map(\.element)
+        guard !fresh.isEmpty else { return }
+        var next = best
+        if let first = fresh.first, let top = next.first, first.1 < score(top), first.1 <= 1 {
+            next.insert(first.0, at: 0)
+            next.append(contentsOf: fresh.dropFirst().map(\.0))
+        } else {
+            next.append(contentsOf: fresh.map(\.0))
+        }
+        best = Array(next.prefix(Self.bestLimit))
+    }
+
+    func search(query: String, addons: [InstalledAddon]) {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kept = isPending && value == self.query ? best : nil
+        clear()
+        self.query = value
+        guard !self.query.isEmpty else { return }
+        best = kept ?? known(value, addons: addons)
+        let active = addons.filter { $0.enabled && $0.manifest != nil }
+        var seenRequests = Set<String>()
+        requests = active.flatMap { addon in
+            (addon.manifest?.catalogs ?? []).filter(\.canSearch).map {
+                SearchCatalogRequest(addon: addon, catalog: $0)
+            }
+        }.filter { seenRequests.insert($0.id).inserted }
+        if let selectedAddon, !requests.contains(where: { $0.addon.id == selectedAddon }) { self.selectedAddon = nil }
+        if let selectedType, !requests.contains(where: { $0.catalog.type == selectedType }) { self.selectedType = nil }
+        guard !requests.isEmpty else {
+            emptyReason = active.isEmpty ? .noActiveAddons : .noSearchCatalogs
+            return
+        }
+        isLoading = true
+        let run = generation, pending = requests, fetch = fetchPage
+        searchTask = Task { [weak self] in
+            await withTaskGroup(of: (String, SearchPageResult).self) { group in
+                var iterator = pending.makeIterator()
+                for _ in 0..<8 {
+                    if let request = iterator.next() {
+                        group.addTask { (request.id, await fetch(request, value, 0)) }
+                    }
+                }
+                for await (id, result) in group {
+                    guard !Task.isCancelled, let self, self.generation == run else { group.cancelAll(); break }
+                    self.apply(result, id: id, offset: 0)
+                    if let request = iterator.next() {
+                        group.addTask { (request.id, await fetch(request, value, 0)) }
+                    }
+                }
+            }
+            guard let self, !Task.isCancelled, self.generation == run else { return }
+            self.isLoading = false
+            self.updateEmptyState()
+        }
+    }
+}
+
+extension DiscoverSearchStore {
+    func loadMore(_ id: String, retry: Bool = false) {
+        guard !isLoading, !loadingGroups.contains(id),
+              let request = requests.first(where: { $0.id == id }),
+              (retry && failures.contains { $0.id == id }) || nextOffsets[id] != nil else { return }
+        let offset = nextOffsets[id] ?? 0, run = generation, value = query, fetch = fetchPage
+        loadingGroups.insert(id)
+        failures.removeAll { $0.id == id }
+        pageTasks[id] = Task { [weak self] in
+            let result = await fetch(request, value, offset)
+            guard let self, !Task.isCancelled, self.generation == run else { return }
+            self.apply(result, id: id, offset: offset)
+            self.loadingGroups.remove(id)
+            self.pageTasks[id] = nil
+            self.updateEmptyState()
+        }
+    }
+
+    private func apply(_ result: SearchPageResult, id: String, offset: Int) {
+        guard let request = requests.first(where: { $0.id == id }) else { return }
+        failures.removeAll { $0.id == id }
+        if let message = result.error {
+            failures.append(SearchGroupFailure(id: id, title: "\(request.addon.name) · \(request.title)", message: message))
+            return
+        }
+        let previous = offset == 0 ? [] : (sections.first { $0.id == id }?.items ?? [])
+        var seen = Set(previous.map { "\($0.type.rawValue):\($0.id)" })
+        let fresh = result.items.filter { seen.insert("\($0.type.rawValue):\($0.id)").inserted }
+        let merged = previous + fresh
+        let place = sections.firstIndex { $0.id == id }
+        sections.removeAll { $0.id == id }
+        // A finished group keeps its place; a new one goes below what is shown.
+        if !merged.isEmpty {
+            if let place { sections.insert(request.section(items: merged), at: min(place, sections.count)) }
+            else { sections.append(request.section(items: merged)) }
+        }
+        if offset == 0 { extendBest(merged) }
+        duplicatePages[id] = fresh.isEmpty ? (duplicatePages[id] ?? 0) + 1 : 0
+        nextOffsets[id] = request.catalog.canPaginate && !result.items.isEmpty && duplicatePages[id, default: 0] < 3
+            ? offset + result.items.count : nil
+    }
+
+    private func updateEmptyState() {
+        emptyReason = sections.isEmpty && best.isEmpty ? (failures.count == requests.count ? .requestFailed : .noResults) : nil
+        errorMessage = failures.isEmpty ? nil : "Some addons could not return results. Retry them below."
+    }
+}

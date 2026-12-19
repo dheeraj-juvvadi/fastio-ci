@@ -1,0 +1,252 @@
+import Foundation
+import CryptoKit
+import zlib
+
+enum IPTVKind: String, CaseIterable, Codable { case playlist = "M3U playlist", xtream = "Xtream" }
+
+struct IPTVSource: Codable, Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    var kind: IPTVKind
+}
+
+/// Stored only in the current profile's credential vault.
+struct IPTVConnection: Codable, Equatable, Sendable {
+    var address = ""
+    var username = ""
+    var password = ""
+    var guide = ""
+
+    static func webURL(_ raw: String, relativeTo base: URL? = nil) -> URL? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let url = URL(string: text, relativeTo: base)?.absoluteURL,
+              let host = url.host, !host.isEmpty, ["http","https"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    func validate(for kind: IPTVKind) throws -> URL {
+        guard let url = Self.webURL(address) else { throw IPTVError.address }
+        guard guide.isEmpty || Self.webURL(guide) != nil else { throw IPTVError.guideAddress }
+        if kind == .xtream {
+            guard url.query == nil, url.fragment == nil, !username.isEmpty, !password.isEmpty,
+                  !username.contains(where: \.isNewline), !password.contains(where: \.isNewline) else { throw IPTVError.account }
+        }
+        return url
+    }
+
+    func xtreamURL(_ base: URL, path: String, action: String? = nil) throws -> URL {
+        guard var parts = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false) else { throw IPTVError.address }
+        parts.queryItems = [.init(name: "username", value: username), .init(name: "password", value: password)]
+        if let action { parts.queryItems?.append(.init(name: "action", value: action)) }
+        // Panels parse queries as application/x-www-form-urlencoded.
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let result = parts.url else { throw IPTVError.address }
+        return result
+    }
+
+    func liveURL(_ base: URL, id: String) -> URL? {
+        let safe = CharacterSet.alphanumerics.union(.init(charactersIn: "-._~"))
+        guard let user = username.addingPercentEncoding(withAllowedCharacters: safe),
+              let pass = password.addingPercentEncoding(withAllowedCharacters: safe),
+              ![".",".."].contains(username), ![".",".."].contains(password),
+              !id.isEmpty, id.allSatisfy({ $0.isASCII && $0.isNumber }),
+              var c = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        c.percentEncodedPath = c.percentEncodedPath.trimmingTrailingSlash + "/live/\(user)/\(pass)/\(id).m3u8"
+        return c.url
+    }
+}
+
+private extension String {
+    var trimmingTrailingSlash: String {
+        var result = self
+        while result.hasSuffix("/") { result.removeLast() }
+        return result
+    }
+}
+
+struct IPTVChannel: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let group: String
+    let guideID: String
+    let url: URL
+}
+
+struct IPTVLineup {
+    var channels: [IPTVChannel]
+    var guideURL: URL?
+    var skipped = 0
+}
+
+enum IPTVError: LocalizedError {
+    case address, guideAddress, account, rejected, busy, response, tooLarge, archive, owner, storage
+    var errorDescription: String? {
+        switch self {
+        case .address: return "Enter an HTTP or HTTPS provider address."
+        case .guideAddress: return "Enter a valid XMLTV guide address or leave it blank."
+        case .account: return "Enter the Xtream server base address, username and password."
+        case .rejected: return "The provider rejected these connection details."
+        case .busy: return "The provider is rate limiting requests. Try again later."
+        case .response: return "The provider returned an invalid playlist or guide. Check the connection details."
+        case .tooLarge: return "This feed exceeds the supported size limit."
+        case .archive: return "The compressed feed could not be opened."
+        case .owner: return "The active profile changed. Reopen Live TV."
+        case .storage: return "The source could not be saved on this Mac."
+        }
+    }
+}
+
+struct IPTVProvider: Sendable {
+    private let session: URLSession
+    init(session: URLSession? = nil) {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 35
+        self.session = session ?? URLSession(configuration: config, delegate: SourceRedirectPolicy(), delegateQueue: nil)
+    }
+
+    func lineup(_ source: IPTVSource, connection: IPTVConnection) async throws -> IPTVLineup {
+        let base = try connection.validate(for: source.kind)
+        if source.kind == .playlist {
+            let data = try await fetch(base)
+            return try Self.parseM3U(data, base: base, guideOverride: IPTVConnection.webURL(connection.guide))
+        }
+        async let categories = fetch(connection.xtreamURL(base, path: "player_api.php", action: "get_live_categories"))
+        async let streams = fetch(connection.xtreamURL(base, path: "player_api.php", action: "get_live_streams"))
+        let (groupData, streamData) = try await (categories, streams)
+        func rows(in data: Data) throws -> [[String: Any]] {
+            let value = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
+            if let list = value as? [[String: Any]] { return list }
+            if value is NSNull || (value as? [String: Any])?.isEmpty == true { return [] }
+            throw IPTVError.response
+        }
+        let groups = try rows(in: groupData), rows = try rows(in: streamData)
+        func stringID(_ value: Any?) -> String? { value as? String ?? (value as? NSNumber)?.stringValue }
+        var names: [String: String] = [:]
+        for group in groups { if let key = stringID(group["category_id"]), let name = group["category_name"] as? String { names[key] = name } }
+        var seen = Set<String>(), channels: [IPTVChannel] = []
+        for row in rows {
+            try Task.checkCancellation()
+            guard let id = stringID(row["stream_id"]), let name = row["name"] as? String, !name.isEmpty,
+                  let url = connection.liveURL(base, id: id), seen.insert(id).inserted else { continue }
+            channels.append(.init(id: id, name: name, group: names[stringID(row["category_id"]) ?? ""] ?? "Other",
+                                  guideID: row["epg_channel_id"] as? String ?? "", url: url))
+        }
+        let guide = try IPTVConnection.webURL(connection.guide) ?? connection.xtreamURL(base, path: "xmltv.php")
+        return .init(channels: channels, guideURL: guide, skipped: rows.count - channels.count)
+    }
+
+    private static let attribute = try! NSRegularExpression(pattern: #"([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))"#)
+    private static func attributes(_ line: String) -> [String: String] {
+        let ns = line as NSString
+        var result: [String:String] = [:]
+        for match in attribute.matches(in: line, range: NSRange(location: 0, length: ns.length)) {
+            let value = (2...4).map { match.range(at: $0) }.first { $0.location != NSNotFound }
+            if let value { result[ns.substring(with: match.range(at: 1)).lowercased()] = ns.substring(with: value) }
+        }
+        return result
+    }
+
+    static func parseM3U(_ data: Data, base: URL, guideOverride: URL?) throws -> IPTVLineup {
+        guard let text = String(data: data, encoding: .utf8) else { throw IPTVError.response }
+        var channels: [IPTVChannel] = [], guide = guideOverride, skipped = 0, seen = Set<String>()
+        var header = false, name: String?, attrs: [String:String] = [:], extraGroup = "", needsOptions = false
+        for raw in text.split(whereSeparator: \.isNewline) {
+            try Task.checkCancellation()
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: "\u{feff}")))
+            if line.isEmpty { continue }
+            if !header {
+                guard line.hasPrefix("#EXTM3U") else { throw IPTVError.response }
+                let a = attributes(line)
+                if guide == nil, let guides = a["x-tvg-url"] ?? a["url-tvg"], let first = guides.split(separator: ",").first {
+                    guide = IPTVConnection.webURL(String(first), relativeTo: base)
+                }
+                header = true
+                continue
+            }
+            if line.hasPrefix("#EXT-X-") { throw IPTVError.response }
+            if line.hasPrefix("#EXTINF:") {
+                if name != nil { needsOptions = false; extraGroup = "" }
+                var quote: Character?
+                let comma = line.firstIndex { char in
+                    if char == "\"" || char == "'" {
+                        if quote == char { quote = nil } else if quote == nil { quote = char }
+                    }
+                    return char == "," && quote == nil
+                }
+                attrs = attributes(comma.map { String(line[..<$0]) } ?? line)
+                name = comma.map { String(line[line.index(after: $0)...]).trimmingCharacters(in: .whitespaces) } ?? ""
+            } else if line.hasPrefix("#EXTGRP:") { extraGroup = String(line.dropFirst(8)).trimmingCharacters(in: .whitespaces) }
+            else if line.hasPrefix("#EXTHTTP:") || line.hasPrefix("#EXTVLCOPT:") || line.hasPrefix("#KODIPROP:") { needsOptions = true }
+            else if !line.hasPrefix("#") {
+                defer { name = nil; attrs = [:]; extraGroup = ""; needsOptions = false }
+                guard let label = name else { continue }
+                guard !needsOptions, !line.contains("|"), let url = IPTVConnection.webURL(line, relativeTo: base) else { skipped += 1; continue }
+                let path = url.path.lowercased()
+                if path.contains("/movie/") || path.contains("/series/") || path.hasSuffix(".mp4") || path.hasSuffix(".mkv") {
+                    skipped += 1; continue
+                }
+                let title = label.isEmpty ? attrs["tvg-name"] ?? "" : label
+                guard !title.isEmpty else { skipped += 1; continue }
+                let group = attrs["group-title"].flatMap { $0.isEmpty ? nil : $0 } ?? (extraGroup.isEmpty ? "Other" : extraGroup)
+                let guideID = attrs["tvg-id"] ?? ""
+                var id = guideID
+                if id.isEmpty || seen.contains(id) {
+                    id = SHA256.hash(data: Data((group + "\n" + title + "\n" + url.path).utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+                }
+                guard seen.insert(id).inserted else { continue }
+                let opaqueID = SHA256.hash(data: Data(id.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+                channels.append(.init(id: opaqueID, name: title, group: group, guideID: guideID, url: url))
+            }
+        }
+        guard header else { throw IPTVError.response }
+        return .init(channels: channels, guideURL: guide, skipped: skipped)
+    }
+
+    func fetch(_ url: URL) async throws -> Data {
+        let limit = 32 * 1024 * 1024
+        let (bytes, response) = try await session.bytes(from: url)
+        guard let http = response as? HTTPURLResponse else { throw IPTVError.response }
+        if [401,403].contains(http.statusCode) { throw IPTVError.rejected }
+        if http.statusCode == 429 { throw IPTVError.busy }
+        guard (200..<300).contains(http.statusCode) else { throw IPTVError.response }
+        guard response.expectedContentLength <= limit else { throw IPTVError.tooLarge }
+        var result = Data()
+        for try await byte in bytes {
+            guard result.count < limit else { throw IPTVError.tooLarge }
+            result.append(byte)
+        }
+        try Task.checkCancellation()
+        return try Self.inflateIfNeeded(result, limit: limit)
+    }
+
+    static func inflateIfNeeded(_ input: Data, limit: Int) throws -> Data {
+        guard input.starts(with: [0x1f, 0x8b]) else { return input }
+        var stream = z_stream()
+        guard inflateInit2_(&stream, 15 + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw IPTVError.archive }
+        defer { inflateEnd(&stream) }
+        return try input.withUnsafeBytes { raw in
+            stream.next_in = UnsafeMutablePointer(mutating: raw.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = uInt(raw.count)
+            var result = Data(), chunk = [UInt8](repeating: 0, count: 32768)
+            while true {
+                try Task.checkCancellation()
+                let status = chunk.withUnsafeMutableBufferPointer { out in
+                    stream.next_out = out.baseAddress
+                    stream.avail_out = uInt(out.count)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                let count = chunk.count - Int(stream.avail_out)
+                guard result.count + count <= limit else { throw IPTVError.tooLarge }
+                result.append(contentsOf: chunk.prefix(count))
+                if status == Z_STREAM_END { return result }
+                guard status == Z_OK, count > 0 || stream.avail_in > 0 else { throw IPTVError.archive }
+            }
+        }
+    }
+}

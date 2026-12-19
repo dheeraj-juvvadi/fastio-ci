@@ -1,0 +1,1 @@
+Source-only CI bundle. Runtime fonts and artwork are intentionally omitted.

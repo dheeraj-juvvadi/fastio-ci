@@ -1,0 +1,55 @@
+nvp - nuvio player control plane
+
+USAGE:
+  nvp daemon --control <path> persistent JSON control, keyed cache and warm mpv
+  nvp caps                  print what the display can accept
+  nvp probe  <file>         print source colour / HDR / Dolby Vision info
+  nvp plan   <file>         print the chosen render pipeline (dry-run)
+  nvp play   <file>         play it (mpv/libplacebo preferred, ffmpeg fallback)
+  nvp preload <file> [--sock <path>] [--ttl <s>]
+                            start paused, buffer + decode the first frame, then
+                            print "READY sock=<path> buffered=<s>" and wait.
+                            stdin "resume" -> unpause (~30 ms to first frame),
+                            stdin "quit" or EOF -> stop.
+  nvp resume [--sock <path>] unpause a preloading player over its IPC socket
+  nvp convert <file> <out>  normalise to SDR (headless verification)
+
+FLAGS:
+  --force-sdr        always output SDR
+  --no-gpu           use the CPU tone-mapper even if a GPU is available
+  --no-dv-fallback   never downconvert Dolby Vision to an HDR10 base layer
+  --fullscreen       start fullscreen (interactive: `f` toggles it)
+  --no-resolve       keep the addon/debrid redirector URL as-is (diagnostics);
+                     by default nvp walks the redirect chain once and hands mpv
+                     the final CDN URL, because ffmpeg re-walks the chain on
+                     every range request (1.2-9.5 s) while the CDN answers in
+                     ~88 ms, which is what makes far seeks feel stuck.
+  --cache-mb <n>     stream cache ceiling in MB (default 256)
+  --cache-secs <s>   keep at most <s> seconds of video buffered (default 90)
+  --cache-dir <p>    where the on-disk cache lives (default $TMPDIR/nvp-cache)
+  --cache-on-disk    cache to disk (opt-in; writes ~= bytes watched)
+  --cache-ram        cache in RAM (default)
+
+ENV:
+  NVP_DISPLAY=sdr|hdr10|hlg|dv|dv+hdr10   override display capability
+  NVP_DISPLAY_NITS=<n>                    override display peak luminance
+  NVP_MPV_VO=<vo>                         force mpv video output (e.g. x11)
+  NVP_CACHE_MB=<n>                        stream cache ceiling in MB, default 256
+                                          (like Stremio's "cache size"; RSS scales
+                                          with this, so quote it with any figure)
+  NVP_CACHE_SECS=<s>                      keep at most <s> seconds of video
+                                          buffered, default 90. The footprint
+                                          follows the bitrate, so one default fits
+                                          an 8 Mbps file and a 60 Mbps remux.
+  NVP_FULLSCREEN=1                         start mpv in fullscreen
+  NVP_CACHE_ON_DISK=0|1                    force cache to disk or RAM. Default: RAM,
+                                          unless RAM can't hold the budget or the
+                                          device is rotating. Disk cache writes
+                                          ~= bytes watched, so it is opt-in.
+  NVP_CACHE_DIR=<path>                     where the disk cache lives (default $TMPDIR/nvp-cache)
+  NVP_VD_THREADS=<n>                        cap software decode threads (1 = lean mode)
+  NVP_SRC=<t>:<p>:<depth>:<WxH>:<codec>     source colour already known, so skip
+                                          the ffprobe child (e.g. sdr:bt709:8:3840x2160:h264)
+  NVP_PAUSE=1                              start paused (preload); unpause via IPC
+  NVP_MPV_IPC=<path>                       mpv IPC socket, for preload-and-unpause
+  NVP_MPV_EXTRA="--flag1 --flag2"          extra mpv args (tuning/experiments)

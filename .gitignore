@@ -1,0 +1,16 @@
+.build/
+.swiftpm/
+target/
+__pycache__/
+*.pyc
+*.log
+*.app/
+*.dylib
+.DS_Store
+.env*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+.recovery/
+.review/

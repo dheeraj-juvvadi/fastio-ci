@@ -1,0 +1,75 @@
+name: Fastio checks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastio-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # A private copy or a fork must never start a billable build.
+    if: github.repository == 'dheeraj-juvvadi/fastio-ci' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      CARGO_TERM_COLOR: never
+      NO_COLOR: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up macOS dependencies
+        run: |
+          set -euo pipefail
+          brew install pkgconf libarchive mpv ffmpeg luajit
+          for formula in mpv libarchive ffmpeg; do
+            prefix="$(brew --prefix "$formula")"
+            export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          done
+          pkg-config --modversion libarchive mpv libavformat libavcodec libswscale
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/fastio-home"
+          echo "CFFIXED_USER_HOME=$RUNNER_TEMP/fastio-home" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+          rustc --version
+      - name: Check player controls
+        run: luajit fastio/scripts/tests/osc_presentation.lua
+      - name: Test the Rust player
+        run: cargo test --locked --manifest-path player/Cargo.toml -- --test-threads=1
+      - name: Build the playback helper for integration tests
+        run: cargo build --locked --release --manifest-path player/Cargo.toml
+      - name: Test the recommendation engine
+        run: swift test --package-path engine -j 3
+      - name: Make a local video fixture
+        run: |
+          movie="$RUNNER_TEMP/synthetic.mp4"
+          ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=size=160x90:duration=12:rate=12' \
+            -an -c:v libx264 -threads 1 -pix_fmt yuv420p -movflags +faststart "$movie"
+          echo "FASTIO_NATIVE_AV_FIXTURE=$movie" >> "$GITHUB_ENV"
+      - name: Build Fastio and run the macOS tests
+        run: |
+          set -euo pipefail
+          swift test --package-path fastio -j 3 \
+            -Xcc "-I$(brew --prefix mpv)/include" -Xlinker "-L$(brew --prefix mpv)/lib" \
+            -Xcc "-I$(brew --prefix ffmpeg)/include" -Xlinker "-L$(brew --prefix ffmpeg)/lib" \
+            2>&1 | tee "$RUNNER_TEMP/fastio-test.log"
+      - name: Summarize test results
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/fastio-test.log" ]]; then
+            grep -E 'Executed [0-9]+ tests?,|Test run with [0-9]+ tests?' "$RUNNER_TEMP/fastio-test.log" \
+              | tail -3 >> "$GITHUB_STEP_SUMMARY" || true
+          fi

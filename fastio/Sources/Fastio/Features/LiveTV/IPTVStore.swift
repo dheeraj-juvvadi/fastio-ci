@@ -1,0 +1,430 @@
+import Foundation
+import Combine
+import os
+
+struct IPTVSourceList: Codable, Equatable {
+    var sources: [IPTVSource] = []
+    var selected: UUID?
+    var favorites: [UUID: Set<String>] = [:]
+}
+
+/// Large lineup and guide storage is released on a utility queue, so the
+/// thread that drops the last reference (often the main thread, inside
+/// SwiftUI's view graph) pays O(1) instead of freeing 30k strings and URLs.
+enum IPTVRetirement {
+    private static let queue = DispatchQueue(label: "fastio.livetv.retire", qos: .utility)
+    /// Counts where retired storage was finally released. Tests only.
+    static let releases = OSAllocatedUnfairLock(initialState: (main: 0, background: 0))
+
+    static func retire<Value: Sendable>(_ value: Value) {
+        queue.async {
+            withExtendedLifetime(value) {}
+            releases.withLock {
+                if Thread.isMainThread { $0.main += 1 } else { $0.background += 1 }
+            }
+        }
+    }
+
+    /// Waits for every retirement queued so far. Tests only.
+    static func drain() async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in queue.async { done.resume() } }
+    }
+}
+
+/// Lowercased printable-ASCII channel names in one contiguous buffer.
+/// A name that is not printable ASCII has `start == -1` and keeps the
+/// locale-aware comparison.
+private struct IPTVNameTable: Sendable {
+    let bytes: [UInt8]
+    let starts: [Int32]
+    let ends: [Int32]
+
+    init(_ channels: [IPTVChannel]) {
+        var bytes: [UInt8] = []
+        var starts: [Int32] = [], ends: [Int32] = []
+        starts.reserveCapacity(channels.count); ends.reserveCapacity(channels.count)
+        for channel in channels {
+            let utf8 = channel.name.utf8
+            if utf8.allSatisfy({ (32..<127).contains($0) }) {
+                starts.append(Int32(bytes.count))
+                bytes.append(contentsOf: utf8.lazy.map { (65...90).contains($0) ? $0 + 32 : $0 })
+                ends.append(Int32(bytes.count))
+            } else {
+                starts.append(-1); ends.append(-1)
+            }
+        }
+        self.bytes = bytes; self.starts = starts; self.ends = ends
+    }
+}
+
+/// Channels of one lineup, in lineup order. Immutable and built off the
+/// main actor. Views keep `IPTVChannelRows` (this reference plus row
+/// positions), never copies of the channel array.
+final class IPTVChannelIndex: Sendable {
+    static let empty = IPTVChannelIndex(channels: [])
+    let id = UUID()
+    let channels: [IPTVChannel]
+    /// Group names, sorted for display.
+    let groups: [String]
+    /// Channel count per entry of `groups`.
+    let groupCounts: [Int]
+    private let members: [[Int32]]
+    private let groupSlots: [String: Int]
+    private let positions: [String: Int32]
+    private let names: IPTVNameTable
+
+    init(channels: [IPTVChannel]) {
+        self.channels = channels
+        var slots: [String: Int] = [:]
+        var buckets: [[Int32]] = []
+        var positions: [String: Int32] = [:]
+        positions.reserveCapacity(channels.count)
+        for (offset, channel) in channels.enumerated() {
+            let position = Int32(offset)
+            if positions[channel.id] == nil { positions[channel.id] = position }
+            if let slot = slots[channel.group] { buckets[slot].append(position) }
+            else { slots[channel.group] = buckets.count; buckets.append([position]) }
+        }
+        let order = slots.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        groups = order
+        members = order.map { buckets[slots[$0]!] }
+        groupCounts = members.map(\.count)
+        groupSlots = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+        self.positions = positions
+        names = IPTVNameTable(channels)
+    }
+
+    deinit {
+        guard !channels.isEmpty else { return }
+        IPTVRetirement.retire((channels, members, groupSlots, positions, names, groups))
+    }
+
+    func contains(id: String) -> Bool { positions[id] != nil }
+    /// Zero-based lineup position, the basis of the displayed channel number.
+    func position(of id: String) -> Int? { positions[id].map(Int.init) }
+
+    func channels(in group: String) -> IPTVChannelRows {
+        if group.isEmpty { return IPTVChannelRows(index: self) }
+        return IPTVChannelRows(index: self, positions: groupSlots[group].map { members[$0] } ?? [])
+    }
+
+    func favoriteCount(_ favorites: Set<String>) -> Int {
+        favorites.reduce(0) { $0 + (positions[$1] == nil ? 0 : 1) }
+    }
+
+    // Async and nonisolated: runs on the global executor, off the main actor.
+    func matches(group: String, query: String, favorites: Set<String>?) async throws -> IPTVChannelRows {
+        if favorites?.isEmpty == true { return IPTVChannelRows(index: self, positions: []) }
+        let candidates = channels(in: group)
+        guard !query.isEmpty || favorites != nil else { return candidates }
+        let locale = Locale.current
+        // Printable ASCII needs no locale-aware comparison in English. All
+        // other names and locales keep the original search behavior.
+        let asciiQuery: [UInt8]? = locale.language.languageCode?.identifier == "en"
+            && query.utf8.allSatisfy({ (32..<127).contains($0) })
+            ? Array(query.lowercased().utf8) : nil
+        var found: [Int32] = []
+        try names.bytes.withUnsafeBufferPointer { haystack in
+            try (asciiQuery ?? []).withUnsafeBufferPointer { needle in
+                for slot in candidates.indices {
+                    if slot & 1023 == 0 { try Task.checkCancellation() }
+                    let position = candidates.position(at: slot)
+                    // Plain ASCII queries need only the compact name table.
+                    // Avoid copying every channel and retaining its URL.
+                    if let favorites, !favorites.contains(channels[position].id) { continue }
+                    if !query.isEmpty {
+                        let start = Int(names.starts[position])
+                        if asciiQuery != nil, start >= 0 {
+                            let length = Int(names.ends[position]) - start
+                            guard length >= needle.count, let base = haystack.baseAddress, let key = needle.baseAddress,
+                                  memmem(base + start, length, key, needle.count) != nil else { continue }
+                        } else if channels[position].name.range(of: query, options: .caseInsensitive, locale: locale) == nil {
+                            continue
+                        }
+                    }
+                    found.append(Int32(position))
+                }
+            }
+        }
+        return IPTVChannelRows(index: self, positions: found)
+    }
+}
+
+private extension IPTVProvider {
+    /// Keep the raw lineup on the provider's executor. In particular an
+    /// unchanged refresh must not release 30k duplicate URLs on the main actor.
+    func indexedLineup(_ source: IPTVSource, connection: IPTVConnection, replacing current: IPTVChannelIndex)
+        async throws -> (index: IPTVChannelIndex?, guideURL: URL?, skipped: Int) {
+        let result = try await lineup(source, connection: connection)
+        try Task.checkCancellation()
+        let index = result.channels == current.channels ? nil : IPTVChannelIndex(channels: result.channels)
+        return (index, result.guideURL, result.skipped)
+    }
+}
+
+/// A view of some channels of one lineup. Holds the index reference and
+/// trivial row positions, so releasing it anywhere is O(1).
+struct IPTVChannelRows: RandomAccessCollection, Sendable {
+    let index: IPTVChannelIndex
+    private let positions: [Int32]?
+
+    init(index: IPTVChannelIndex, positions: [Int32]? = nil) {
+        self.index = index; self.positions = positions
+    }
+
+    var startIndex: Int { 0 }
+    var endIndex: Int { positions?.count ?? index.channels.count }
+    subscript(slot: Int) -> IPTVChannel { index.channels[position(at: slot)] }
+    func position(at slot: Int) -> Int { positions.map { Int($0[slot]) } ?? slot }
+}
+
+@MainActor final class IPTVStore: ObservableObject {
+    let profile: UUID
+    @Published private(set) var document: IPTVSourceList
+    @Published private(set) var channelIndex = IPTVChannelIndex.empty
+    var channels: [IPTVChannel] { channelIndex.channels }
+    var groups: [String] { channelIndex.groups }
+    @Published private(set) var guide = IPTVGuide()
+    @Published private(set) var loading = false
+    @Published private(set) var guideLoading = false
+    @Published private(set) var skipped = 0
+    @Published private(set) var error: String?
+    @Published private(set) var guideError: String?
+    /// When the current programme guide was last fetched and parsed.
+    @Published private(set) var guideFetchedAt: Date?
+
+    private let file: URL
+    private let client: IPTVProvider
+    private let currentProfile: () -> UUID?
+    private let readOverride: ((String) -> String?)?
+    private let writeKey: (String, String) throws -> Void
+    private let eraseKey: (String) -> Void
+    private var generation = UUID()
+    private var loaded: UUID?
+    private var guideURL: URL?
+    private var guideReady = false
+    var selected: IPTVSource? { document.sources.first { $0.id == document.selected } }
+    var favoriteIDs: Set<String> { document.selected.flatMap { document.favorites[$0] } ?? [] }
+
+    init(profile: UUID, file: URL? = nil, client: IPTVProvider = .init(),
+         currentProfile: @escaping () -> UUID? = { Settings.shared.activeProfileID },
+         read: ((String) -> String?)? = nil,
+         write: @escaping (String, String) throws -> Void = {
+             guard StoreLocation.overrideDirectory == nil else { throw IPTVError.storage }
+             try SourceCredentialVault.save($0, id: $1)
+         },
+         erase: @escaping (String) -> Void = { if StoreLocation.overrideDirectory == nil { SourceCredentialVault.remove($0) } }) {
+        self.profile = profile; self.client = client; self.currentProfile = currentProfile
+        self.readOverride = read; self.writeKey = write; self.eraseKey = erase
+        self.file = file ?? ProfileLibraryStorage.file("live-tv", profileID: profile)
+        if let data = try? Data(contentsOf: self.file) {
+            do { document = try JSONDecoder().decode(IPTVSourceList.self, from: data) }
+            catch { UnreadableFile.preserve(self.file, error: error); document = .init() }
+        } else { document = .init() }
+        if !document.sources.contains(where: { $0.id == document.selected }) { document.selected = document.sources.first?.id }
+    }
+
+    nonisolated static func clearCredentials(profile: UUID) {
+        guard StoreLocation.overrideDirectory == nil, !SnapshotHarness.isActive else { return }
+        let url = ProfileLibraryStorage.file("live-tv", profileID: profile)
+        guard let bytes = try? Data(contentsOf: url), let doc = try? JSONDecoder().decode(IPTVSourceList.self, from: bytes) else { return }
+        for source in doc.sources { SourceCredentialVault.remove("iptv/\(profile.uuidString)/\(source.id.uuidString)") }
+    }
+
+    private func key(_ id: UUID) -> String { "iptv/\(profile.uuidString)/\(id.uuidString)" }
+    func connection(_ id: UUID) -> IPTVConnection? {
+        guard currentProfile() == profile else { return nil }
+        return Self.decodeConnection(readKey(key(id)))
+    }
+
+    private func readKey(_ entry: String) -> String? {
+        if let readOverride { return readOverride(entry) }
+        return StoreLocation.overrideDirectory == nil ? SourceCredentialVault.read(entry) : nil
+    }
+
+    private func loadConnection(_ id: UUID) async -> IPTVConnection? {
+        let entry = key(id)
+        if let readOverride { return Self.decodeConnection(readOverride(entry)) }
+        guard StoreLocation.overrideDirectory == nil else { return nil }
+        return await Self.readConnectionFromVault(entry)
+    }
+
+    private nonisolated static func readConnectionFromVault(_ entry: String) async -> IPTVConnection? {
+        guard !Task.isCancelled else { return nil }
+        return decodeConnection(SourceCredentialVault.read(entry))
+    }
+
+    private nonisolated static func decodeConnection(_ secret: String?) -> IPTVConnection? {
+        secret.flatMap { try? JSONDecoder().decode(IPTVConnection.self, from: Data($0.utf8)) }
+    }
+
+    func save(id: UUID?, name: String, kind: IPTVKind, connection: IPTVConnection) throws {
+        guard currentProfile() == profile else { throw IPTVError.owner }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw IPTVError.address }
+        _ = try connection.validate(for: kind)
+        let source = IPTVSource(id: id ?? UUID(), name: name, kind: kind)
+        let entry = key(source.id), previous = readKey(entry)
+        let changedConnection = Self.decodeConnection(previous) != connection
+        var next = document
+        if let index = next.sources.firstIndex(where: { $0.id == id }) { next.sources[index] = source }
+        else if id == nil { next.sources.append(source) }
+        else { throw IPTVError.owner }
+        next.selected = source.id
+        let changedSource = document.selected != source.id || selected?.kind != kind
+        if changedConnection {
+            let secret = String(decoding: try JSONEncoder().encode(connection), as: UTF8.self)
+            try writeKey(secret, entry)
+        }
+        do { try persist(next) } catch {
+            if changedConnection {
+                if let previous { try writeKey(previous, entry) } else { eraseKey(entry) }
+            }
+            throw IPTVError.storage
+        }
+        if changedConnection || changedSource { clearLineup() }
+    }
+
+    func remove(_ id: UUID) throws {
+        guard currentProfile() == profile else { throw IPTVError.owner }
+        var next = document
+        next.sources.removeAll { $0.id == id }; next.favorites[id] = nil
+        let removedSelected = next.selected == id
+        if removedSelected { next.selected = next.sources.first?.id }
+        try persist(next)
+        eraseKey(key(id))
+        if removedSelected { clearLineup() }
+    }
+
+    func select(_ id: UUID) throws {
+        guard currentProfile() == profile, document.sources.contains(where: { $0.id == id }) else { throw IPTVError.owner }
+        guard id != document.selected else { return }
+        var next = document; next.selected = id
+        try persist(next)
+        clearLineup()
+    }
+
+    func toggleFavorite(_ channel: IPTVChannel) throws {
+        guard currentProfile() == profile, let source = selected, channelIndex.contains(id: channel.id) else { throw IPTVError.owner }
+        var next = document
+        if next.favorites[source.id, default: []].contains(channel.id) { next.favorites[source.id]?.remove(channel.id) }
+        else { next.favorites[source.id, default: []].insert(channel.id) }
+        try persist(next)
+    }
+
+    private func persist(_ next: IPTVSourceList) throws {
+        guard next != document else { return }
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(next).write(to: file, options: .atomic)
+            document = next
+        } catch { throw IPTVError.storage }
+    }
+
+    private func update<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<IPTVStore, Value>, to value: Value) {
+        if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
+    }
+
+    func cancelLoads() {
+        generation = UUID()
+        update(\.loading, to: false)
+        update(\.guideLoading, to: false)
+    }
+
+    private func clearLineup() {
+        cancelLoads()
+        loaded = nil
+        guideURL = nil
+        guideReady = false
+        // The index and guide retire their own storage when the last reader
+        // releases it, including readers still held by the outgoing view.
+        if !channels.isEmpty { channelIndex = .empty }
+        if !guide.schedules.isEmpty { guide = .init() }
+        update(\.guideFetchedAt, to: nil)
+        update(\.skipped, to: 0)
+        update(\.error, to: nil)
+        update(\.guideError, to: nil)
+    }
+
+    func load(force: Bool = false) async {
+        guard !Task.isCancelled, (force || !loading), currentProfile() == profile, let source = selected else { return }
+        if !force && loaded == source.id {
+            if !guideReady && guideError == nil { await loadGuide() }
+            return
+        }
+        let run = UUID()
+        generation = run
+        loaded = nil
+        update(\.loading, to: true)
+        update(\.error, to: nil)
+        update(\.guideLoading, to: false)
+        update(\.guideError, to: nil)
+        defer { if run == generation { update(\.loading, to: false) } }
+        let saved = await loadConnection(source.id)
+        guard valid(run) else { return }
+        guard let saved else {
+            update(\.error, to: "Edit this source and re-enter its provider details on this Mac.")
+            return
+        }
+        do {
+            let result = try await client.indexedLineup(source, connection: saved, replacing: channelIndex)
+            guard valid(run) else { return }
+            if let index = result.index { channelIndex = index }
+            if (result.index != nil || result.guideURL != guideURL), !guide.schedules.isEmpty {
+                guide = .init()
+                update(\.guideFetchedAt, to: nil)
+            }
+            update(\.skipped, to: result.skipped)
+            guideURL = result.guideURL
+            guideReady = false
+            loaded = source.id
+            update(\.loading, to: false)
+            await loadGuide()
+        } catch {
+            if valid(run) {
+                update(\.error, to: (error as? IPTVError)?.errorDescription ?? "Could not load the channel list. Verify the source, then retry.")
+            }
+        }
+    }
+
+    func loadGuide() async {
+        guard !Task.isCancelled, !loading, !guideLoading, currentProfile() == profile, let url = guideURL else { return }
+        let run = generation
+        update(\.guideLoading, to: true)
+        update(\.guideError, to: nil)
+        defer { if run == generation { update(\.guideLoading, to: false) } }
+        do {
+            let bytes = try await client.fetch(url)
+            guard valid(run) else { return }
+            let index = channelIndex, previous = guide
+            let work = Task.detached(priority: .utility) {
+                let parsed = try IPTVGuide.read(bytes, channels: index.channels)
+                return parsed.matches(previous) ? nil : Optional(parsed)
+            }
+            let parsed = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            if valid(run) {
+                if let parsed { guide = parsed }
+                guideReady = true
+                update(\.guideFetchedAt, to: Date())
+            }
+        } catch {
+            if valid(run) { update(\.guideError, to: "The programme guide could not be loaded. Channels are still available.") }
+        }
+    }
+
+    /// Shows a fixed lineup without network, credentials or persistence.
+    /// For SnapshotHarness and tests only (see `LiveTVPreviewFixture`).
+    func installPreview(sources: IPTVSourceList, index: IPTVChannelIndex, guide: IPTVGuide, fetchedAt: Date?,
+                        loading: Bool = false) {
+        cancelLoads()
+        self.loading = loading
+        document = sources
+        channelIndex = index
+        self.guide = guide
+        guideFetchedAt = fetchedAt
+        loaded = sources.selected
+        guideReady = true
+    }
+
+    private func valid(_ id: UUID) -> Bool { !Task.isCancelled && generation == id && profile == currentProfile() }
+}
