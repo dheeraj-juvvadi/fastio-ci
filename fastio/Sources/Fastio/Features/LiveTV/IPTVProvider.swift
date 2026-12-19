@@ -70,7 +70,60 @@ struct IPTVChannel: Identifiable, Equatable, Sendable {
     let name: String
     let group: String
     let guideID: String
-    let url: URL
+    private let address: Address
+    var url: URL { address.url }
+
+    init(id: String, name: String, group: String, guideID: String, url: URL, compactAddress: Bool = false) {
+        self.id = id
+        self.name = name
+        self.group = group
+        self.guideID = guideID
+        address = compactAddress ? Address(validating: url) : .original(url)
+    }
+
+    /// A large playlist needs the address of every channel but only the
+    /// tuned item needs URL's parsed components. Keep the exact absolute
+    /// spelling in memory, including escaped path segments and query order.
+    /// This storage is deliberately neither Codable nor printable.
+    private enum Address: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        case original(URL)
+        case validated(String)
+
+        init(validating url: URL) {
+            let text = url.absoluteString
+            guard url.baseURL == nil, !url.isFileURL,
+                  let parsed = Self.decode(text), parsed == url,
+                  parsed.absoluteString.utf8.elementsEqual(text.utf8) else {
+                self = .original(url)
+                return
+            }
+            self = .validated(text)
+        }
+
+        private static func decode(_ text: String) -> URL? {
+            URL(string: text, encodingInvalidCharacters: false)
+        }
+
+        var url: URL {
+            switch self {
+            case .original(let url): return url
+            case .validated(let text):
+                // The sole constructor checks this exact decoder and the
+                // immutable bytes. No decoded state survives between tunes.
+                return Self.decode(text)!
+            }
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            // Comparing a refreshed lineup must not reparse every address.
+            if case .validated(let a) = lhs, case .validated(let b) = rhs,
+               a.utf8.elementsEqual(b.utf8) { return true }
+            return lhs.url == rhs.url
+        }
+
+        var description: String { "<private stream>" }
+        var debugDescription: String { description }
+    }
 }
 
 struct IPTVLineup {
@@ -135,7 +188,7 @@ struct IPTVProvider: Sendable {
             guard let id = stringID(row["stream_id"]), let name = row["name"] as? String, !name.isEmpty,
                   let url = connection.liveURL(base, id: id), seen.insert(id).inserted else { continue }
             channels.append(.init(id: id, name: name, group: names[stringID(row["category_id"]) ?? ""] ?? "Other",
-                                  guideID: row["epg_channel_id"] as? String ?? "", url: url))
+                                  guideID: row["epg_channel_id"] as? String ?? "", url: url, compactAddress: true))
         }
         let guide = try IPTVConnection.webURL(connection.guide) ?? connection.xtreamURL(base, path: "xmltv.php")
         return .init(channels: channels, guideURL: guide, skipped: rows.count - channels.count)
@@ -220,7 +273,8 @@ struct IPTVProvider: Sendable {
                     id = channelID(group + "\n" + title + "\n" + url.path)
                 }
                 guard seen.insert(id).inserted else { continue }
-                channels.append(.init(id: channelID(id), name: title, group: group, guideID: guideID, url: url))
+                channels.append(.init(id: channelID(id), name: title, group: group, guideID: guideID,
+                                      url: url, compactAddress: true))
             }
         }
         guard header else { throw IPTVError.response }

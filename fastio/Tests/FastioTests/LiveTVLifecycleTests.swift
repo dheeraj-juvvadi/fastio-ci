@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import Testing
 @testable import Fastio
@@ -136,6 +137,63 @@ import Testing
         let noGuide = IPTVLineupSummary(count: 30_000, skipped: 1_023)
         #expect(noGuide.label == counts)
         #expect(noGuide.fetchedAt == nil)
+    }
+
+    @Test func sourceSelectionAndTaskStartPublishOneLoadingTransition() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let profile = UUID()
+        var reads = 0
+        let store = IPTVStore(profile: profile, file: file, currentProfile: { profile },
+                              read: { _ in reads += 1; return nil })
+        let first = IPTVSource(id: UUID(), name: "One", kind: .playlist)
+        let second = IPTVSource(id: UUID(), name: "Two", kind: .playlist)
+        let sources = IPTVSourceList(sources: [first, second], selected: first.id)
+        store.installPreview(sources: sources, index: lineup("News"), guide: .init(), fetchedAt: nil)
+        var loading: [Bool] = []
+        let subscription = store.$loading.dropFirst().sink { loading.append($0) }
+        defer { subscription.cancel() }
+
+        try store.select(second.id)
+        #expect(loading == [true])
+        #expect(reads == 0)
+        await store.load()
+        #expect(reads == 1)
+        #expect(loading == [true, false])
+        #expect(store.error != nil)
+        #expect(!store.awaitingLineup)
+
+        try store.select(first.id)
+        store.cancelLoads()
+        #expect(!store.loading)
+        #expect(reads == 1)
+        await store.load()
+        #expect(reads == 2)
+        #expect(!store.loading)
+    }
+
+    @Test func addSourceUsesTheCurrentActionForKeyboardAndVoiceOver() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let button = LiveTVAddSourceButton.Control(frame: .zero)
+        var actions: [String] = []
+        button.configure(enabled: true, reduceMotion: false, reduceTransparency: false) { actions.append("first") }
+        #expect(button.intrinsicContentSize.height == 32)
+        #expect(button.acceptsFirstResponder)
+        #expect(button.accessibilityLabel() == "Add source")
+        #expect(button.accessibilityPerformPress())
+        button.configure(enabled: true, reduceMotion: true, reduceTransparency: true) { actions.append("next") }
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                 windowNumber: 0, context: nil, characters: " ",
+                                                 charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        button.keyDown(with: event)
+        #expect(actions == ["first", "next"])
+        button.configure(enabled: false, reduceMotion: true, reduceTransparency: true) { actions.append("disabled") }
+        #expect(!button.acceptsFirstResponder)
+        #expect(!button.accessibilityPerformPress())
+        button.keyDown(with: event)
+        #expect(actions == ["first", "next"])
+        LiveTVAddSourceButton.dismantleNSView(button, coordinator: ())
+        #expect(button.action == nil)
     }
 
     private func lineup(_ name: String) -> IPTVChannelIndex {

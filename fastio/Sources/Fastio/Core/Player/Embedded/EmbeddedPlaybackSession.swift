@@ -224,16 +224,47 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         walkAway = WalkAwayPause(player: self, sessionID: sessionID, profileID: profileID,
                                   preference: \.pauseOnLockOrDisplaySleep)
         if !usesDirectPlayer && !startLink.isFileURL { playbackSpeed = PlaybackSpeedSession(profileID: profileID) }
-        guard EmbeddedMPV.isAvailable() else {
-            fail("This build could not load libmpv. Install mpv with Homebrew or use the external player.")
+        startupTask = Task { [weak self] in
+            guard let self, !self.stopped, !Task.isCancelled else { return }
+            let player = EmbeddedMPV()
+            // Keep cancellation armed through the hop back to AppKit. A new
+            // episode can be requested while this task awaits initialization.
+            await withTaskCancellationHandler {
+                await self.preparePlayer(player)
+            } onCancel: {
+                player.stop()
+            }
+            guard !self.stopped, !Task.isCancelled, self.mpv === player else { return }
+            await self.load()
+        }
+    }
+
+    private func preparePlayer(_ player: EmbeddedMPV) async {
+        guard !stopped, !Task.isCancelled else { return }
+        timeline?.record("mpv initialize begin")
+        let result = await player.start(ipcPath: NvpDaemonClient.embeddedMpvSocketPath,
+                                        authenticated: requestHeaders["X-Profile-Id"] != nil)
+        guard !stopped, !terminalFailure, !Task.isCancelled else {
+            player.stop()
             return
         }
-        timeline?.record("mpv initialize begin")
-        let player = EmbeddedMPV()
-        mpv = player
-        guard player.start(ipcPath: NvpDaemonClient.embeddedMpvSocketPath, authenticated: requestHeaders["X-Profile-Id"] != nil) else {
+        guard Settings.shared.activeProfileID == profileID else {
+            player.stop()
+            finishCleanlyFromPlayer()
+            return
+        }
+        switch result {
+        case .unavailable:
+            fail("This build could not load libmpv. Install mpv with Homebrew or use the external player.")
+            return
+        case .failed:
             fail("The embedded player could not start.")
             return
+        case .cancelled:
+            finishCleanlyFromPlayer()
+            return
+        case .started:
+            mpv = player
         }
         timeline?.record("mpv initialized")
         player.onEvent = { [weak self] event in
@@ -248,6 +279,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         EmbeddedPlayerWindowController.shared.onClose = { [weak self] in
             Task { @MainActor in self?.finishCleanlyFromPlayer() }
         }
+        player.startEvents()
         timeline?.record("player window presented")
         NowPlayingBridge.shared.attach(owner: sessionID, client: self)
         loadNowPlayingArtwork()
@@ -256,10 +288,6 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             do { try await Task.sleep(for: .seconds(60)) } catch { return }
             guard let self, !self.stopped, !self.firstFrame else { return }
             self.fail("This source did not start playing. Try another source or play from the beginning.")
-        }
-        startupTask = Task { [weak self] in
-            guard let self else { return }
-            await self.load()
         }
     }
 

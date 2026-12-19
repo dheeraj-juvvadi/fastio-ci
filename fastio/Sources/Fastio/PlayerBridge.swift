@@ -116,7 +116,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
 
     /// Progress is never auto-resumed past this fraction of the runtime; a
     /// title this close to the end is treated as "start over".
-    static let resumeProgressCeiling = 0.85
+    nonisolated static let resumeProgressCeiling = 0.85
 
     @Published private(set) var isRunning = false
     @Published private(set) var state: PlaybackState = .idle
@@ -1477,7 +1477,7 @@ final class MpvIPC: @unchecked Sendable {
         address.sun_family = sa_family_t(AF_UNIX)
         let capacity = MemoryLayout.size(ofValue: address.sun_path)
         guard path.utf8.count < capacity else { Darwin.close(socketFD); return nil }
-        path.withCString { source in
+        _ = path.withCString { source in
             withUnsafeMutablePointer(to: &address.sun_path) { rawPointer in
                 rawPointer.withMemoryRebound(to: CChar.self, capacity: capacity) { destination in
                     strlcpy(destination, source, capacity)

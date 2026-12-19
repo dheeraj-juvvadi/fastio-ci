@@ -28,6 +28,7 @@ struct HomeHeroGallery: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @VisibleArtworkRevision private var revision
     @ObservedObject private var history = WatchHistory.shared
     @ObservedObject private var library = LibraryStore.shared
 
@@ -55,12 +56,13 @@ struct HomeHeroGallery: View {
         .padding(.bottom, HeroMetrics.bottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .frame(height: height)
-        .preference(key: AmbientArtKey.self, value: ambient)
+        .preference(key: AmbientArtKey.self, value: revision == nil ? nil : ambient)
         .artContext(!entries.isEmpty)
         .onAppear { restoreSelection() }
         .onChange(of: ids) { _, _ in restoreSelection() }
+        .onChange(of: revision) { _, _ in ambient = nil }
         .onDisappear { playPendingItemID = nil }
-        .task(id: ambientSource) { await loadAmbient() }
+        .task(id: ambientRequest) { await loadAmbient() }
     }
 
     // MARK: Track
@@ -175,24 +177,25 @@ struct HomeHeroGallery: View {
     // MARK: Ambient wash
 
     /// Only while Home is the visible, active screen.
-    private var ambientSource: URL? {
+    private var ambientRequest: DirectArtworkRequest? {
         guard screenIsActive, scenePhase == .active || SnapshotHarness.isActive, let item = currentItem else { return nil }
-        return (item.poster ?? item.background).flatMap(URL.init(string:))
+        return DirectArtworkRequest((item.poster ?? item.background).flatMap(URL.init(string:)), revision: revision)
     }
 
     private func loadAmbient() async {
-        guard let url = ambientSource, ambient?.id != url else { return }
+        guard let request = ambientRequest, request.isCurrent, ambient?.id != request.url else { return }
         // A trackpad fling passes several covers; colour the page for the one
         // it settles on, not every cover on the way.
         do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
         let size = CGSize(width: coverWidth, height: coverHeight)
-        guard let box = await ImagePipeline.shared.imageBox(for: url, targetSize: size, scale: displayScale),
-              !Task.isCancelled else { return }
+        guard request.isCurrent,
+              let box = await ImagePipeline.shared.imageBox(for: request.url, targetSize: size, scale: displayScale),
+              request.isCurrent else { return }
         let image = await Task.detached(priority: .utility) {
             ArtBackdrop<EmptyView>.makeAmbient(box.image)
         }.value
-        guard !Task.isCancelled, let image else { return }
-        ambient = AmbientArt(id: url, image: image)
+        guard request.isCurrent, let image else { return }
+        ambient = AmbientArt(id: request.url, image: image)
     }
 }
 

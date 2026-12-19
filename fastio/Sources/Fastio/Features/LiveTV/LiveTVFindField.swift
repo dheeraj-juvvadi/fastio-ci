@@ -35,7 +35,7 @@ struct LiveTVFindField: NSViewRepresentable {
             query = binding
             let next = binding.wrappedValue
             guard lastQuery != next else { return }
-            let editor = lastQuery == nil ? nil : currentEditor() as? NSTextView
+            let editor = lastQuery != nil && window?.firstResponder is NSTextView ? currentEditor() as? NSTextView : nil
             lastQuery = next
             if editor?.hasMarkedText() == true {
                 // A source reset during composition takes effect on commit.

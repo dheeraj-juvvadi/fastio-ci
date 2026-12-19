@@ -148,6 +148,7 @@ enum BrowseRowItems {
 struct HomeHorizontalRow<Content: View>: View {
     let id: String
     let itemIDs: [String]
+    let releasesPosters: Bool
     var sectionPadding: CGFloat = 24
     var spacing: CGFloat = 18
     var rowFocus: FocusState<String?>.Binding? = nil
@@ -156,6 +157,7 @@ struct HomeHorizontalRow<Content: View>: View {
     @State private var hovering = false
     @State private var scrollIndex = 0
     @State private var edges = BrowseRowViewport(offset: 0, width: 1280, contentWidth: 0)
+    @Environment(\.horizontalBrowseMemory) private var horizontalMemory
     @Environment(\.artworkIsVisible) private var tabVisible
     @Environment(\.screenIsActive) private var screenActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -164,9 +166,11 @@ struct HomeHorizontalRow<Content: View>: View {
 
     init(id: String, itemIDs: [String], sectionPadding: CGFloat = 24, spacing: CGFloat = 18,
          rowFocus: FocusState<String?>.Binding? = nil,
+         releasesPosters: Bool = false,
          @ViewBuilder content: @escaping (FocusState<String?>.Binding) -> Content) {
         self.id = id
         self.itemIDs = itemIDs
+        self.releasesPosters = releasesPosters
         self.sectionPadding = sectionPadding
         self.spacing = spacing
         self.rowFocus = rowFocus
@@ -177,11 +181,16 @@ struct HomeHorizontalRow<Content: View>: View {
         let visible = tabVisible ?? screenActive
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: spacing) { content(focus) }
-                    .padding(.leading, sectionPadding)
-                    .padding(.trailing, edges.trailingPadding)
-                    .padding(.vertical, 20)
+                if releasesPosters {
+                    cards.modifier(HomeCardLifetime(axis: .horizontal,
+                        focused: focus.wrappedValue.map(itemIDs.contains) == true))
+                } else {
+                    // Continue Watching owns dialogs and its artwork fallback
+                    // history. Preserve both, including on a covered window.
+                    cards
+                }
             }
+            .restoreHorizontalBrowseScroll(horizontalMemory, pageIndex: $scrollIndex, pageCount: itemIDs.count)
             .padding(.vertical, -8)
             .onScrollGeometryChange(for: BrowseRowViewport?.self) { geometry in
                 guard visible else { return nil }
@@ -233,6 +242,13 @@ struct HomeHorizontalRow<Content: View>: View {
         }
         .preference(key: HomeRowItemsKey.self, value: [id: itemIDs])
         .environment(\.artContext, false)
+    }
+
+    private var cards: some View {
+        LazyHStack(alignment: .top, spacing: spacing) { content(focus) }
+            .padding(.leading, sectionPadding)
+            .padding(.trailing, edges.trailingPadding)
+            .padding(.vertical, 20)
     }
 
     private func page(_ step: Int, proxy: ScrollViewProxy) {
@@ -298,7 +314,7 @@ struct HomeCatalogRowSection: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             HomeHorizontalRow(id: identity, itemIDs: items.map { "\(identity)/\($0.id)" },
-                              sectionPadding: sectionPadding, rowFocus: rowFocus) { focus in
+                              sectionPadding: sectionPadding, rowFocus: rowFocus, releasesPosters: true) { focus in
                     ForEach(items.enumerated(), id: \.element.id) { index, item in
                         HomePosterCard(
                             item: item,

@@ -153,6 +153,7 @@ struct CatalogGridScreen: View {
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if gridWidth != $0 { gridWidth = $0 } }
+        .modifier(HomeCardLifetime(axis: .vertical, focused: focusedCard != nil))
     }
 
     private func moveFocus(from index: Int, direction: MoveCommandDirection, columns: Int, items: [MediaItem]) {

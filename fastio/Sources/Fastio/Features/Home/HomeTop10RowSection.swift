@@ -18,7 +18,8 @@ struct HomeTop10RowSection: View {
             header
             HomeHorizontalRow(id: identity,
                               itemIDs: items.prefix(10).map { "\(identity)/\($0.id)" },
-                              sectionPadding: sectionPadding, spacing: 22, rowFocus: rowFocus) { focus in
+                              sectionPadding: sectionPadding, spacing: 22, rowFocus: rowFocus,
+                              releasesPosters: true) { focus in
                     ForEach(items.prefix(10).enumerated(), id: \.element.id) { offset, item in
                         Top10Item(rank: offset + 1, item: item, onOpenDetails: onOpenDetails,
                                   onPlay: onPlay, rowFocus: focus, focusID: "\(identity)/\(item.id)")

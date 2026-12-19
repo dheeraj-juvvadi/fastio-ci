@@ -48,6 +48,7 @@ struct HomeScreen: View {
     @State private var width: CGFloat = 0
     /// The hero's selected title, kept while switching Classic ↔ Gallery.
     @State private var heroSelection = HomeHeroSelection()
+    @State private var forYouMemory = HomeForYouMemory()
     @Environment(\.screenIsActive) private var screenIsActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Derived once per addon change instead of on every `body` pass (A6).
@@ -249,9 +250,10 @@ struct HomeScreen: View {
                     .id("upcoming")
             }
 
-            if screenIsActive, path.isEmpty, collectionRequest == nil, shuffleTarget == nil,
+            if path.isEmpty, collectionRequest == nil, shuffleTarget == nil,
                !showingContinueWatching {
-                HomeForYouSlot(snapshotPage: snapshotRecommendations, padding: padding, heroHeight: heroHeight,
+                HomeForYouSlot(snapshotPage: snapshotRecommendations, memory: forYouMemory,
+                               padding: padding, heroHeight: heroHeight,
                                focus: $focusedCard, open: open, play: playTitle, playEpisode: playFeaturedEpisode) {
                     if shelfPlan.ids.isEmpty { emptyState }
                 }

@@ -235,6 +235,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     private let eraseKey: (String) -> Void
     private var generation = UUID()
     private var loaded: UUID?
+    private var pendingLineup = false
     private var guideURL: URL?
     private var guideReady = false
     var selected: IPTVSource? { document.sources.first { $0.id == document.selected } }
@@ -365,13 +366,20 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     }
 
     func cancelLoads() {
+        invalidateLoads(pending: false)
+    }
+
+    private func invalidateLoads(pending: Bool) {
         generation = UUID()
-        update(\.loading, to: false)
+        pendingLineup = pending
+        update(\.loading, to: pending)
         update(\.guideLoading, to: false)
     }
 
     private func clearLineup() {
-        cancelLoads()
+        // Publish the new source and its loading state in the same turn.
+        // Starting its task should not redraw the empty guide a second time.
+        invalidateLoads(pending: document.selected != nil)
         loaded = nil
         guideURL = nil
         guideReady = false
@@ -385,7 +393,8 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     }
 
     func load(force: Bool = false) async {
-        guard !Task.isCancelled, (force || !loading), currentProfile() == profile, let source = selected else { return }
+        guard !Task.isCancelled, (force || !loading || pendingLineup), currentProfile() == profile, let source = selected else { return }
+        pendingLineup = false
         if !force && loaded == source.id {
             if !guideReady && guideError == nil { await loadGuide() }
             return

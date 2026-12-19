@@ -1,15 +1,10 @@
 import Foundation
 
-/// Bookkeeping for libmpv's OpenGL render context. Its lifetime spans two
-/// threads: Core Animation's draw thread creates and renders it, the mpv
-/// serial queue tears it down. The lock enforces "create once, free once,
-/// never render after free" and keeps a draw from racing a teardown; this type
-/// itself makes no GL calls, so it is testable without a context.
-///
-/// Configure the closures before calling `attach()`, then use the instance
-/// from exactly one draw thread plus one teardown thread.
+/// Serializes creation on a preparation worker or the first layer draw,
+/// drawing, and teardown on the player queue. Configure the closures before
+/// attaching the layer. Readiness snapshots never take the render lock.
 final class RenderContextGate<GLContext>: @unchecked Sendable {
-    /// Creates the context. Called on the draw thread with its CGL context
+    /// Creates the context. Called on a worker with its CGL context
     /// current. Returns nil when creation failed.
     typealias Create = (GLContext) -> OpaquePointer?
     /// Tears the context down. Called with the CGL context that created it.
@@ -18,6 +13,12 @@ final class RenderContextGate<GLContext>: @unchecked Sendable {
     typealias Render = (OpaquePointer, Int, Int) -> Void
 
     private let lock = NSLock()
+    /// AppKit and the startup task may query readiness while a background
+    /// thread is inside a driver call. Publish only the final state under a
+    /// separate short lock, never held across a GL or mpv operation.
+    private enum Availability { case detached, attached, ready }
+    private let availabilityLock = NSLock()
+    private var availability = Availability.detached
     private var attached = false
     private var stopped = false
     private var context: OpaquePointer?
@@ -46,13 +47,12 @@ final class RenderContextGate<GLContext>: @unchecked Sendable {
         guard !stopped else { return }
         attached = true
         keepAlive = object
+        availabilityLock.withLock { availability = context == nil ? .attached : .ready }
     }
 
     /// Whether a draw should be attempted. Does not create anything.
     var acceptsDraws: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return attached && !stopped
+        availabilityLock.withLock { availability != .detached }
     }
 
     /// Creates the context before any file loads, so mpv's video output has a
@@ -67,14 +67,13 @@ final class RenderContextGate<GLContext>: @unchecked Sendable {
         guard let created = create(preparingContext) else { return false }
         context = created
         cgl = preparingContext
+        availabilityLock.withLock { availability = .ready }
         return true
     }
 
     /// True once a render context exists and has not been freed.
     var isReady: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return context != nil && !stopped
+        availabilityLock.withLock { availability == .ready }
     }
 
     /// The first eligible draw creates the context; later draws reuse it.
@@ -88,6 +87,7 @@ final class RenderContextGate<GLContext>: @unchecked Sendable {
             guard let created = create(drawingContext) else { return }
             context = created
             cgl = drawingContext
+            availabilityLock.withLock { availability = .ready }
         }
         guard let context else { return }
         render(context, width, height)
@@ -122,6 +122,7 @@ final class RenderContextGate<GLContext>: @unchecked Sendable {
         guard !stopped else { lock.unlock(); return }
         stopped = true
         attached = false
+        availabilityLock.withLock { availability = .detached }
         let contextToFree = context
         let cglToFree = cgl
         context = nil

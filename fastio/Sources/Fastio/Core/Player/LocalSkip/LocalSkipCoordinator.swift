@@ -57,7 +57,7 @@ enum LocalSkipPlan {
 @MainActor
 final class LocalSkipCoordinator {
     /// Others compared per intro search; bounds work as a season fills up.
-    static let maxComparisons = 8
+    nonisolated static let maxComparisons = 8
 
     private enum Kind { case head, tail }
 

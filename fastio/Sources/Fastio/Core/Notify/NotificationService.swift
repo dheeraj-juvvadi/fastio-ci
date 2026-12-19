@@ -43,7 +43,7 @@ final class NotificationService: ObservableObject {
     @Published private(set) var pendingCount: Int = 0
 
     /// Notification identifier prefix owned by the episode scheduler.
-    static let episodePrefix = "fastio.air."
+    nonisolated static let episodePrefix = "fastio.air."
 
     let isSupported: Bool = Bundle.main.bundleIdentifier != nil
 

@@ -25,24 +25,112 @@ private func acknowledgePendingMPVFrame(_ context: OpaquePointer) {
 /// Each renderer is single-use. The event thread and owner agree on the
 /// instant at which commands and delayed events no longer belong to it.
 final class EmbeddedPlaybackLifetime: @unchecked Sendable {
-    private enum Phase { case idle, running, retired }
+    private enum Phase { case idle, starting, running, retired }
     private let lock = NSLock()
     private var phase: Phase = .idle
 
     var isRunning: Bool { lock.withLock { phase == .running } }
     var isIdle: Bool { lock.withLock { phase == .idle } }
+    var isStarting: Bool { lock.withLock { phase == .starting } }
 
-    func start() {
-        lock.withLock { if phase == .idle { phase = .running } }
+    func reserveStart() -> Bool {
+        lock.withLock {
+            guard phase == .idle else { return false }
+            phase = .starting
+            return true
+        }
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        lock.withLock {
+            guard phase == .starting || phase == .idle else { return false }
+            phase = .running
+            return true
+        }
     }
 
     func retire() -> Bool {
         lock.withLock {
-            guard phase == .running else { return false }
+            guard phase == .running || phase == .starting else { return false }
             phase = .retired
             return true
         }
     }
+}
+
+/// Only IPC handoff and initialization share this queue. Once mpv has bound
+/// a known socket, its successor need not wait for any GL or decoder teardown.
+final class EmbeddedIPCStartup: @unchecked Sendable {
+    enum Result: Equatable, Sendable { case started, unavailable, failed, cancelled }
+
+    private final class Coordinator: @unchecked Sendable {
+        let queue = DispatchQueue(label: "com.fastio.embedded-mpv.startup", qos: .userInitiated,
+                                  autoreleaseFrequency: .workItem)
+        // Only accessed by the serialized startup and release operations.
+        var owners: [String: ObjectIdentifier] = [:]
+    }
+    private static let coordinator = Coordinator()
+    private let lock = NSLock()
+    private let terminated = DispatchSemaphore(value: 0)
+    private var path: String?
+    private var captureUntil: TimeInterval = 0
+    private var owned: IPCSocketIdentity?
+
+    func run(_ operation: @escaping @Sendable () -> Result) async -> Result {
+        await withCheckedContinuation { continuation in
+            Self.coordinator.queue.async { continuation.resume(returning: operation()) }
+        }
+    }
+
+    /// Called only from run. Never remove a regular file or another
+    /// registered player's socket.
+    func prepare(_ path: String) -> Bool {
+        guard Self.coordinator.owners[path] == nil, lock.withLock({ self.path == nil }) else { return false }
+        if let stale = IPCSocketIdentity.current(at: path) {
+            guard stale.removeIfCurrent(at: path) else { return false }
+        } else {
+            var info = stat()
+            guard lstat(path, &info) != 0, errno == ENOENT else { return false }
+        }
+        Self.coordinator.owners[path] = ObjectIdentifier(self)
+        lock.withLock {
+            self.path = path
+            captureUntil = ProcessInfo.processInfo.systemUptime + IPCSocketIdentity.captureWindow
+        }
+        return true
+    }
+
+    /// mpv can return from initialization just before its listener binds.
+    @discardableResult
+    func capture() -> Bool {
+        lock.withLock {
+            guard owned == nil, let path, ProcessInfo.processInfo.systemUptime <= captureUntil else { return true }
+            owned = IPCSocketIdentity.current(at: path)
+            return owned != nil
+        }
+    }
+
+    func relinquish() {
+        Self.coordinator.queue.async { [self] in
+            // An immediate close can precede the first event pump iteration.
+            capture()
+            let (path, owned) = lock.withLock {
+                defer { self.path = nil; self.owned = nil }
+                return (self.path, self.owned)
+            }
+            guard let path, Self.coordinator.owners[path] == ObjectIdentifier(self) else { return }
+            if let owned { owned.removeIfCurrent(at: path) }
+            else {
+                // A cancellation during IPC startup must not permit another
+                // bind until the old listener can no longer appear.
+                terminated.wait()
+            }
+            Self.coordinator.owners[path] = nil
+        }
+    }
+
+    func didTerminate() { terminated.signal() }
 }
 
 /// In-process libmpv. All libmpv calls are serialized on `queue`; the event
@@ -65,14 +153,7 @@ final class EmbeddedMPV: @unchecked Sendable {
     private var windowSink: SampleBufferFrameSink?
     private var pipSink: PiPFrameSink?
     private var retiredSinks: [PiPFrameSink] = []
-    /// The IPC socket this player's mpv bound. mpv does not unlink it on
-    /// terminate, so a closed player used to leave a dead
-    /// `nvp.sock.embedded.mpv` behind (refused connections). Only the exact
-    /// socket file this instance created is removed: a later player that
-    /// already rebound the same path keeps its own.
-    private let socketLock = NSLock()
-    private var ipcPath: String?
-    private var ownedSocket: IPCSocketIdentity?
+    private let startup = EmbeddedIPCStartup()
 
     var onEvent: ((Event) -> Void)?
     var onUpdate: (() -> Void)?
@@ -95,115 +176,135 @@ final class EmbeddedMPV: @unchecked Sendable {
         // A normal stop retains the owner until the final queue item ends.
         // The last reference can be released on that queue itself.
         if lifetime.retire() {
-            releaseSocket()
+            startup.relinquish()
             finishStop()
         }
     }
 
-    static func isAvailable() -> Bool {
-        guard let handle = mpv_create() else { return false }
-        mpv_terminate_destroy(handle)
-        return true
+    func start(ipcPath: String, authenticated: Bool = false) async -> EmbeddedIPCStartup.Result {
+        guard lifetime.reserveStart() else { return .cancelled }
+        guard !Task.isCancelled else { stop(); return .cancelled }
+        let result = await startup.run { [self] in
+            queue.sync { initialize(ipcPath: ipcPath, authenticated: authenticated) }
+        }
+        if result != .started { stop() }
+        return result
     }
 
-    func start(ipcPath: String, authenticated: Bool = false) -> Bool {
-        var ok = false
-        queue.sync {
-            guard lifetime.isIdle, handle == nil, let created = mpv_create() else { return }
-            handle = created
-            setOption("terminal", "no")
-            setOption("config", "no")
-            setOption("load-scripts", "no")
-            setOption("input-default-bindings", "yes")
-            setOption("input-vo-keyboard", "yes")
-            setOption("idle", "yes")
-            setOption("keep-open", "yes")
-            setOption("vo", "libmpv")
-            setOption("gpu-api", "opengl")
-            setOption("hwdec", "auto-safe")
-            // A single radial pass avoids the extra full-width intermediate
-            // surface of separable Lanczos at Retina presentation sizes.
-            setOption("scale", "ewa_lanczossharp")
-            setOption("osd-level", "1")
-            // libass does not inherit CoreText's process-local font registration.
-            // Give the OSC the same bundled face used by the native controls.
-            if let font = FontRegistrar.bundledResourceURL("JetBrainsSans-Regular", ext: "ttf"),
-               font.deletingLastPathComponent().lastPathComponent == "Fonts" {
-                setOption("osd-fonts-dir", font.deletingLastPathComponent().path)
+    private func initialize(ipcPath: String, authenticated: Bool) -> EmbeddedIPCStartup.Result {
+        guard lifetime.isStarting, handle == nil else { return .cancelled }
+        guard let created = mpv_create() else { return .unavailable }
+        handle = created
+        setOption("terminal", "no")
+        setOption("config", "no")
+        setOption("load-scripts", "no")
+        setOption("input-default-bindings", "yes")
+        setOption("input-vo-keyboard", "yes")
+        setOption("idle", "yes")
+        setOption("keep-open", "yes")
+        setOption("vo", "libmpv")
+        setOption("gpu-api", "opengl")
+        setOption("hwdec", "auto-safe")
+        // A single radial pass avoids the extra full-width intermediate
+        // surface of separable Lanczos at Retina presentation sizes.
+        setOption("scale", "ewa_lanczossharp")
+        setOption("osd-level", "1")
+        // libass does not inherit CoreText's process-local font registration.
+        // Give the OSC the same bundled face used by the native controls.
+        if let font = FontRegistrar.bundledResourceURL("JetBrainsSans-Regular", ext: "ttf"),
+           font.deletingLastPathComponent().lastPathComponent == "Fonts" {
+            setOption("osd-fonts-dir", font.deletingLastPathComponent().path)
+        }
+        setOption("input-ipc-server", ipcPath)
+        if authenticated {
+            setOption("stream-lavf-o", "max_redirects=0")
+            setOption("demuxer-lavf-o", "max_redirects=0")
+        }
+        if !authenticated, let logPath = EmbeddedMPV.logPath { setOption("log-file", logPath) }
+        guard lifetime.isStarting, startup.prepare(ipcPath), mpv_initialize(created) == 0 else {
+            mpv_terminate_destroy(created)
+            handle = nil
+            return lifetime.isStarting ? .failed : .cancelled
+        }
+        startup.capture()
+        observe("time-pos", MPV_FORMAT_DOUBLE)
+        observe("duration", MPV_FORMAT_DOUBLE)
+        observe("pause", MPV_FORMAT_FLAG)
+        observe("speed", MPV_FORMAT_DOUBLE)
+        observe("eof-reached", MPV_FORMAT_FLAG)
+        observe("paused-for-cache", MPV_FORMAT_FLAG)
+        observe("demuxer-cache-duration", MPV_FORMAT_DOUBLE)
+        observe("core-idle", MPV_FORMAT_FLAG)
+        observe("seeking", MPV_FORMAT_FLAG)
+        observe("aid", MPV_FORMAT_STRING)
+        observe("sid", MPV_FORMAT_STRING)
+        observe("fullscreen", MPV_FORMAT_FLAG)
+        observe("video-out-params/aspect", MPV_FORMAT_DOUBLE)
+        observe("video-out-params", MPV_FORMAT_NODE)
+        observe("video-params/aspect", MPV_FORMAT_DOUBLE)
+        observe("user-data/fastio-next", MPV_FORMAT_STRING)
+        observe("user-data/fastio-next-still", MPV_FORMAT_STRING)
+        observe("user-data/fastio-scene-preview", MPV_FORMAT_STRING)
+        observe("user-data/fastio-build-paused", MPV_FORMAT_STRING)
+        observe("user-data/fastio-party-input", MPV_FORMAT_STRING)
+        observe("user-data/fastio-osc-visible", MPV_FORMAT_FLAG)
+        observe("user-data/fastio-osc-opacity", MPV_FORMAT_DOUBLE)
+        observe("user-data/fastio-source", MPV_FORMAT_STRING)
+        observe("user-data/fastio-fullscreen", MPV_FORMAT_STRING)
+        observe("user-data/fastio-sub-style", MPV_FORMAT_STRING)
+        observe("user-data/fastio-menu", MPV_FORMAT_STRING)
+        guard lifetime.start() else {
+            mpv_terminate_destroy(created)
+            handle = nil
+            return .cancelled
+        }
+        return .started
+    }
+
+    /// Leave the first property notifications queued until the new session
+    /// and its overlay have installed their event and fullscreen callbacks.
+    func startEvents() {
+        queue.async { [self] in
+            guard lifetime.isRunning, eventThread == nil else { return }
+            eventThread = Thread { [weak self, eventDone] in
+                guard let self else { eventDone.signal(); return }
+                defer { self.eventDone.signal() }
+                self.pump()
             }
-            setOption("input-ipc-server", ipcPath)
-            socketLock.lock()
-            self.ipcPath = ipcPath
-            ownedSocket = nil
-            socketLock.unlock()
-            if authenticated {
-                setOption("stream-lavf-o", "max_redirects=0")
-                setOption("demuxer-lavf-o", "max_redirects=0")
-            }
-            if !authenticated, let logPath = EmbeddedMPV.logPath { setOption("log-file", logPath) }
-            _ = try? FileManager.default.removeItem(atPath: ipcPath)
-            guard mpv_initialize(created) == 0 else {
-                mpv_terminate_destroy(created)
-                handle = nil
+            eventThread?.name = "com.fastio.embedded-mpv.events"
+            eventThread?.start()
+        }
+    }
+
+    /// Prepare independently of AppKit and the command queue. Do not admit
+    /// window draws until we hold the CGL lock. An early display attempt
+    /// would otherwise mistake an unprepared renderer for a failed output.
+    func attach(layer: EmbeddedGLLayer) {
+        guard lifetime.isRunning else { return }
+        pipLock.withLock { windowSink = layer.windowSink }
+        guard layer.ownContext != nil else {
+            // Core Animation supplies the context on the first draw.
+            renderGate.attach(keepingAlive: layer)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [self, layer] in
+            guard lifetime.isRunning, let cgl = layer.ownContext else { return }
+            defer { if lifetime.isRunning { onUpdate?() } }
+            guard CGLLockContext(cgl) == kCGLNoError else {
+                renderGate.attach(keepingAlive: layer)
                 return
             }
-            observe("time-pos", MPV_FORMAT_DOUBLE)
-            observe("duration", MPV_FORMAT_DOUBLE)
-            observe("pause", MPV_FORMAT_FLAG)
-            observe("speed", MPV_FORMAT_DOUBLE)
-            observe("eof-reached", MPV_FORMAT_FLAG)
-            observe("paused-for-cache", MPV_FORMAT_FLAG)
-            observe("demuxer-cache-duration", MPV_FORMAT_DOUBLE)
-            observe("core-idle", MPV_FORMAT_FLAG)
-            observe("seeking", MPV_FORMAT_FLAG)
-            observe("aid", MPV_FORMAT_STRING)
-            observe("sid", MPV_FORMAT_STRING)
-            observe("fullscreen", MPV_FORMAT_FLAG)
-            observe("video-out-params/aspect", MPV_FORMAT_DOUBLE)
-            observe("video-params/aspect", MPV_FORMAT_DOUBLE)
-            observe("user-data/fastio-next", MPV_FORMAT_STRING)
-            observe("user-data/fastio-next-still", MPV_FORMAT_STRING)
-            observe("user-data/fastio-scene-preview", MPV_FORMAT_STRING)
-            observe("user-data/fastio-build-paused", MPV_FORMAT_STRING)
-            observe("user-data/fastio-party-input", MPV_FORMAT_STRING)
-            observe("user-data/fastio-osc-visible", MPV_FORMAT_FLAG)
-            observe("user-data/fastio-osc-opacity", MPV_FORMAT_DOUBLE)
-            observe("user-data/fastio-source", MPV_FORMAT_STRING)
-            observe("user-data/fastio-fullscreen", MPV_FORMAT_STRING)
-            observe("user-data/fastio-sub-style", MPV_FORMAT_STRING)
-            observe("user-data/fastio-menu", MPV_FORMAT_STRING)
-            lifetime.start()
-            ok = true
+            defer { CGLUnlockContext(cgl) }
+            renderGate.attach(keepingAlive: layer)
+            let previous = CGLGetCurrentContext()
+            guard lifetime.isRunning, CGLSetCurrentContext(cgl) == kCGLNoError else { return }
+            defer { CGLSetCurrentContext(previous) }
+            renderGate.prepare(cgl: cgl)
         }
-        guard ok else { return false }
-        eventThread = Thread { [weak self, eventDone] in
-            guard let self else { eventDone.signal(); return }
-            defer { self.eventDone.signal() }
-            self.pump()
-        }
-        eventThread?.name = "com.fastio.embedded-mpv.events"
-        eventThread?.start()
-        return true
-    }
-
-    /// Registers the layer and creates the render context right away, with the
-    /// layer's own CGL context current. vo=libmpv needs a renderer before a
-    /// file loads; creating it on the first draw left playback stuck when that
-    /// draw came late. Falls back to the first draw if the layer has no context.
-    func attach(layer: EmbeddedGLLayer) {
-        pipLock.withLock { windowSink = layer.windowSink }
-        renderGate.attach(keepingAlive: layer)
-        guard let cgl = layer.ownContext else { return }
-        CGLLockContext(cgl)
-        let previous = CGLGetCurrentContext()
-        CGLSetCurrentContext(cgl)
-        renderGate.prepare(cgl: cgl)
-        CGLSetCurrentContext(previous)
-        CGLUnlockContext(cgl)
     }
 
     /// True once the render context exists.
-    var rendererReady: Bool { renderGate.isReady }
+    var rendererReady: Bool { lifetime.isRunning && renderGate.isReady }
 
     /// Draws one frame on Core Animation's thread with `cgl` already current.
     /// The first call creates the render context.
@@ -434,44 +535,23 @@ final class EmbeddedMPV: @unchecked Sendable {
         guard lifetime.retire() else { return }
         // Relinquish the path before another episode can bind it. The pump
         // must never capture a replacement player's socket on its last turn.
-        releaseSocket()
+        startup.relinquish()
         // Draining the last draw and releasing its CGL context can take
         // hundreds of milliseconds. Keep this player and its layer alive
         // without blocking AppKit or the next session.
         queue.async { [self] in finishStop() }
     }
 
-    private func releaseSocket() {
-        socketLock.lock()
-        let path = ipcPath, owned = ownedSocket
-        ipcPath = nil
-        ownedSocket = nil
-        socketLock.unlock()
-        if let path, let owned { owned.removeIfCurrent(at: path) }
-    }
-
     private func finishStop() {
+        defer { startup.didTerminate() }
         guard let handle else { return }
         mpv_wakeup(handle)
         commandDirect(["stop"])
         // Wait off-main for any property read before freeing its handle.
-        eventDone.wait()
+        if eventThread != nil { eventDone.wait() }
         renderGate.stop()
         mpv_terminate_destroy(handle)
         self.handle = nil
-    }
-
-    /// Records the socket mpv's IPC thread bound right after initialize. Runs
-    /// on the event thread until found (mpv binds within milliseconds), for
-    /// at most `IPCSocketIdentity.captureWindow` seconds.
-    /// Returns true once there is nothing left to look for.
-    private func captureOwnedSocket(startedAt: TimeInterval) -> Bool {
-        socketLock.lock()
-        defer { socketLock.unlock() }
-        guard ownedSocket == nil, let path = ipcPath,
-              ProcessInfo.processInfo.systemUptime - startedAt <= IPCSocketIdentity.captureWindow else { return true }
-        ownedSocket = IPCSocketIdentity.current(at: path)
-        return ownedSocket != nil
     }
 
     // MARK: Plumbing
@@ -545,10 +625,9 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     private func pump() {
         guard let handle else { return }
-        let startedAt = ProcessInfo.processInfo.systemUptime
         var socketSettled = false
         while lifetime.isRunning {
-            if !socketSettled { socketSettled = captureOwnedSocket(startedAt: startedAt) }
+            if !socketSettled { socketSettled = startup.capture() }
             guard let event = mpv_wait_event(handle, 0.1) else { continue }
             let id = event.pointee.event_id
             if id == MPV_EVENT_NONE { continue }
@@ -583,6 +662,13 @@ final class EmbeddedMPV: @unchecked Sendable {
         guard let raw = event.data else { return }
         let property = raw.assumingMemoryBound(to: mpv_event_property.self).pointee
         guard let name = property.name.map({ String(cString: $0) }) else { return }
+        if name == "video-out-params" {
+            let node = property.format == MPV_FORMAT_NODE
+                ? property.data?.assumingMemoryBound(to: mpv_node.self).pointee : nil
+            let source = node.flatMap { WindowVideoRaster(parameters: $0) }
+            pipLock.withLock { windowSink }?.setWindowSource(source)
+            return
+        }
         var value: Any?
         switch property.format {
         case MPV_FORMAT_DOUBLE:

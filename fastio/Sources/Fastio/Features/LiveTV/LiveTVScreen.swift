@@ -76,7 +76,7 @@ struct LiveTVScreen: View {
         guard otherPlayback == nil else { return }
         // Keep removeDuplicates history across SwiftUI body evaluations.
         otherPlayback = activity.map(\.isActive).removeDuplicates().sink { [weak self] active in
-            if active { self?.stop() }
+            if active { self?.stop(retiringPlayer: true) }
         }
     }
 
@@ -105,9 +105,9 @@ struct LiveTVScreen: View {
         guard let player else { return }
         player.pause()
         if retiringPlayer {
-            // The page is leaving and this player is never reused. Pause and
-            // unregister observers synchronously, then let AVFoundation drain
-            // the old item off the UI thread. Retuning still detaches inline.
+            // A page exit or playback handoff retires this player for good.
+            // Pause and unregister observers synchronously, then drain the
+            // old item off the UI thread. Direct retunes still detach inline.
             DispatchQueue.global(qos: .userInitiated).async {
                 player.replaceCurrentItem(with: nil)
             }
@@ -259,7 +259,7 @@ private enum LiveTVStage: Int, CaseIterable, Comparable {
 private struct VisibleLiveTV: View {
     @ObservedObject var store: IPTVStore
     @ObservedObject var playback: LiveChannelPlayer
-    @Bindable var filters: LiveTVFilters
+    let filters: LiveTVFilters
     let clock: LiveTVGuideClock
     let playbackActivity: Published<PlaybackState>.Publisher?
     let probe: LiveTVRenderProbe?
@@ -278,14 +278,10 @@ private struct VisibleLiveTV: View {
         GeometryReader { pane in
             VStack(alignment: .leading, spacing: 16) {
                 header
-                if store.selected != nil {
+                if stage >= .hero, store.selected != nil {
                     page(width: pane.size.width.rounded())
-                } else if stage >= .header {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Add your channel lineup").font(FFont.section.weight(.semibold))
-                        Text("Connect an M3U playlist or Xtream account. An XMLTV guide adds now and next listings.")
-                            .font(FFont.body).foregroundStyle(Theme.ink2)
-                    }.padding(.vertical, 36)
+                } else if stage >= .header, store.selected == nil {
+                    LiveTVEmptySource()
                     Spacer(minLength: 0)
                 } else { Spacer(minLength: 0) }
             }
@@ -341,15 +337,9 @@ private struct VisibleLiveTV: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 14) {
-                Text(verbatim: String(localized: "Live TV")).font(FFont.page.weight(.bold)).fixedSize()
+                Text(verbatim: String(localized: "Live TV")).font(FFont.page).fixedSize()
                 if stage >= .header, let source = store.selected {
-                    ViewThatFits(in: .horizontal) {
-                        Text(verbatim: sourceLine(source))
-                            .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.ink2)
-                            .lineLimit(1).fixedSize()
-                        Color.clear.frame(width: 0, height: 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    LiveTVSourceMetadata(label: sourceLine(source))
                 } else { Spacer(minLength: 12) }
                 if stage >= .header {
                     LiveTVSourceControls(store: store, sources: store.document.sources, selected: store.selected,
@@ -358,25 +348,17 @@ private struct VisibleLiveTV: View {
                                          saved: { playback.stop(); revision = UUID() })
                 }
             }.frame(minHeight: 32)
-            if stage >= .header, store.selected != nil { status }
-        }
-    }
-
-    @ViewBuilder private var status: some View {
-        // The selected source is already waiting for its lineup on the
-        // first turn, before the asynchronous fetch reports its own status.
-        if store.loading || store.awaitingLineup {
-            ProgressView(String(localized: "Loading channels…")).controlSize(.small)
-        }
-        if let error = store.error { retryRow(error) { revision = UUID() } }
-        if let error = store.guideError {
-            retryRow(error) {
-                guard !store.guideLoading else { return }
-                guideTask?.cancel()
-                guideTask = Task { await store.loadGuide() }
+            if stage >= .header, store.selected != nil,
+               store.loading || store.awaitingLineup || store.error != nil || store.guideLoading || store.guideError != nil {
+                LiveTVSourceStatus(loading: store.loading || store.awaitingLineup, error: store.error,
+                                   guideLoading: store.guideLoading, guideError: store.guideError,
+                                   retry: { revision = UUID() },
+                                   retryGuide: {
+                                       guard !store.guideLoading else { return }
+                                       guideTask?.cancel()
+                                       guideTask = Task { await store.loadGuide() }
+                                   })
             }
-        } else if store.guideLoading {
-            Text(verbatim: String(localized: "Loading programme guide…")).font(FFont.caption).foregroundStyle(Theme.ink2)
         }
     }
 
@@ -385,26 +367,20 @@ private struct VisibleLiveTV: View {
         return source.kind.rawValue + " · " + summary.label
     }
 
-    private func retryRow(_ error: String, action: @escaping () -> Void) -> some View {
-        HStack { Text(error).font(FFont.caption).foregroundStyle(Theme.warn); Button("Retry", action: action) }
-    }
-
     // MARK: Page
 
     @ViewBuilder private func page(width: CGFloat) -> some View {
         let index = store.channelIndex
         let marks = store.favoriteIDs
         let playing = playback.channel
-        if stage >= .hero {
-            LiveTVHero(playback: playback, schedule: playing.flatMap { store.guide.schedule(for: $0) },
-                       number: playing.flatMap { index.position(of: $0.id) }.map { $0 + 1 },
-                       isFavorite: playing.map { marks.contains($0.id) } ?? false,
-                       guideLoading: store.guideLoading, clock: clock, width: width,
-                       toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } },
-                       tune: { channel in PlayerBridge.shared.stop(); playback.tune(channel) })
-            LiveTVChannelSearch(index: index, favoriteCount: index.favoriteCount(marks),
-                                showsGroups: stage >= .strip, filters: filters)
-        }
+        LiveTVHero(playback: playback, schedule: playing.flatMap { store.guide.schedule(for: $0) },
+                   number: playing.flatMap { index.position(of: $0.id) }.map { $0 + 1 },
+                   isFavorite: playing.map { marks.contains($0.id) } ?? false,
+                   guideLoading: store.guideLoading, clock: clock, width: width,
+                   toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } },
+                   tune: { channel in PlayerBridge.shared.stop(); playback.tune(channel) })
+        LiveTVChannelSearch(index: index, favoriteCount: index.favoriteCount(marks),
+                            showsGroups: stage >= .strip, filters: filters)
         if stage >= .grid {
             LiveTVFilteredGuide(index: index, guide: store.guide, favorites: marks, playingID: playing?.id,
                                 clock: clock, probe: probe, rowLimit: stage == .rows ? .max : stage == .firstRows ? 4 : 0,
@@ -417,6 +393,63 @@ private struct VisibleLiveTV: View {
     }
 
     private func apply(_ operation: () throws -> Void) { do { try operation() } catch { problem = error.localizedDescription } }
+}
+
+// Keep the uncommon branches out of the title's nested layout type.
+// Their controls and actions mount with the state that actually uses them.
+private struct LiveTVEmptySource: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Add your channel lineup").font(FFont.section.weight(.semibold))
+            Text("Connect an M3U playlist or Xtream account. An XMLTV guide adds now and next listings.")
+                .font(FFont.body).foregroundStyle(Theme.ink2)
+        }.padding(.vertical, 36)
+    }
+}
+
+private struct LiveTVSourceMetadata: View {
+    let label: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(verbatim: label)
+                .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.ink2)
+                .lineLimit(1).fixedSize()
+            Color.clear.frame(width: 0, height: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct LiveTVSourceStatus: View {
+    let loading: Bool
+    let error: String?
+    let guideLoading: Bool
+    let guideError: String?
+    let retry: () -> Void
+    let retryGuide: () -> Void
+
+    var body: some View {
+        if loading {
+            let label = String(localized: "Loading channels…")
+            HStack(spacing: 6) {
+                LiveTVLoadingSpinner(active: !ArtworkVisibility.shared.suspended)
+                    .frame(width: 16, height: 16).accessibilityLabel(label)
+                Text(verbatim: label).font(FFont.caption).accessibilityHidden(true)
+            }
+        }
+        if let error { retryRow(error, action: retry) }
+        if let guideError {
+            retryRow(guideError, action: retryGuide)
+        } else if guideLoading {
+            Text(verbatim: String(localized: "Loading programme guide…")).font(FFont.caption).foregroundStyle(Theme.ink2)
+                .frame(minHeight: 16)
+        }
+    }
+
+    private func retryRow(_ error: String, action: @escaping () -> Void) -> some View {
+        HStack { Text(error).font(FFont.caption).foregroundStyle(Theme.warn); Button("Retry", action: action) }
+    }
 }
 
 // MARK: - Source controls
@@ -456,26 +489,47 @@ private struct LiveTVSourceControls: View {
         }
     }
 
-    // The menus are available with the header. Keep the editor and its
-    // presentations with the Add button, independent of the selected source.
+    // Keep the action and its keyboard identity stable. Dialog state belongs
+    // to this menu, but a presentation is only needed after an explicit action.
     private var addSource: some View {
-        PillButton(title: "Add source", icon: "plus", height: 32) { editor = Editor(source: nil) }
+        LiveTVAddSourceButton { editor = Editor(source: nil) }
             .fixedSize()
-            .environment(\.flatControls, true)
-            .sheet(item: $editor) { edit in
-                IPTVSourceEditor(source: edit.source, connection: edit.source.flatMap { store.connection($0.id) } ?? .init()) { name, kind, connection in
-                    try store.save(id: edit.source?.id, name: name, kind: kind, connection: connection)
-                    saved()
+            .background {
+                if editor != nil || removal != nil || problem != nil {
+                    Presentation(store: store, editor: $editor, removal: $removal, problem: $problem, saved: saved)
                 }
             }
-            .confirmationDialog("Remove this Live TV source from this profile?",
-                                isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
-                                presenting: removal) { source in
-                Button("Remove source", role: .destructive) { apply { try store.remove(source.id) } }
+    }
+
+    private struct Presentation: View {
+        let store: IPTVStore
+        @Binding var editor: Editor?
+        @Binding var removal: IPTVSource?
+        @Binding var problem: String?
+        let saved: () -> Void
+
+        var body: some View {
+            if editor != nil {
+                Color.clear.sheet(item: $editor) { edit in
+                    IPTVSourceEditor(source: edit.source, connection: edit.source.flatMap { store.connection($0.id) } ?? .init()) { name, kind, connection in
+                        try store.save(id: edit.source?.id, name: name, kind: kind, connection: connection)
+                        saved()
+                    }
+                }
+            } else if removal != nil {
+                Color.clear.confirmationDialog("Remove this Live TV source from this profile?",
+                                               isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+                                               presenting: removal) { source in
+                    Button("Remove source", role: .destructive) {
+                        do { try store.remove(source.id) } catch { problem = error.localizedDescription }
+                    }
+                }
+            } else if problem != nil {
+                Color.clear.alert("Live TV", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+                    Button("OK") { problem = nil }
+                } message: { Text(problem ?? "") }
             }
-            .alert("Live TV", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-                Button("OK") { problem = nil }
-            } message: { Text(problem ?? "") }
+        }
     }
 
     private func apply(_ operation: () throws -> Void) { do { try operation() } catch { problem = error.localizedDescription } }
@@ -807,6 +861,39 @@ private struct LiveTVGuideGrid: View {
         }
         .buttonStyle(.plain).foregroundStyle(disabled ? Theme.ink3.opacity(0.5) : Theme.ink2)
         .disabled(disabled).accessibilityLabel(label)
+    }
+}
+
+/// Keep the loading status the same height through the lineup and guide
+/// requests. Only an active lineup request needs an indeterminate spinner.
+private struct LiveTVLoadingSpinner: NSViewRepresentable {
+    let active: Bool
+
+    func makeNSView(context: Context) -> Ring {
+        let ring = Ring(frame: .zero)
+        ring.controlSize = .small
+        ring.style = .spinning
+        ring.isIndeterminate = true
+        // Parsing already runs off the UI thread. Use AppKit's timer so
+        // switching to the loaded guide needn't retire an animation thread.
+        ring.usesThreadedAnimation = false
+        ring.isDisplayedWhenStopped = true
+        return ring
+    }
+
+    func updateNSView(_ ring: Ring, context: Context) {
+        ring.updateAnimation(active && !context.environment.accessibilityReduceMotion)
+    }
+
+    static func dismantleNSView(_ ring: Ring, coordinator: ()) { ring.updateAnimation(false) }
+
+    final class Ring: NSProgressIndicator {
+        private var running = false
+        func updateAnimation(_ next: Bool) {
+            guard next != running else { return }
+            running = next
+            if next { startAnimation(nil) } else { stopAnimation(nil) }
+        }
     }
 }
 

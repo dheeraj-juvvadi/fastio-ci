@@ -32,9 +32,46 @@ extension RecsPage.Card {
     }
 }
 
+/// For You already leaves the view hierarchy when its route is inactive.
+/// Keep only the measured height and the positions of matching rails, never
+/// the page, artwork, interactions or a SwiftUI scroll proxy.
+@MainActor
+final class HomeForYouMemory {
+    private struct Rail {
+        let titles: [TitleID]
+        let position: BrowseHorizontalScrollMemory
+    }
+    private var rails: [String: Rail] = [:]
+    private(set) var height: CGFloat?
+
+    func record(height: CGFloat) {
+        if height.isFinite && height > 0 { self.height = height }
+    }
+
+    func positions(for page: RecsPage?) -> [String: BrowseHorizontalScrollMemory] {
+        guard let page else {
+            rails.removeAll()
+            height = nil
+            return [:]
+        }
+        var current: [String: Rail] = [:]
+        for row in page.rows {
+            let titles = row.cards.map(\.id)
+            if let existing = rails[row.id], existing.titles == titles {
+                current[row.id] = existing
+            } else {
+                current[row.id] = Rail(titles: titles, position: BrowseHorizontalScrollMemory())
+            }
+        }
+        rails = current
+        return current.mapValues(\.position)
+    }
+}
+
 /// Observe the page only while this slot is mounted on the visible Home route.
 struct HomeForYouSlot<Fallback: View>: View {
     let snapshotPage: RecsPage?
+    let memory: HomeForYouMemory
     let padding: CGFloat
     let heroHeight: CGFloat
     let focus: FocusState<String?>.Binding
@@ -42,11 +79,23 @@ struct HomeForYouSlot<Fallback: View>: View {
     let play: (MediaItem) -> Void
     let playEpisode: (MediaItem, Video) -> Void
     @ViewBuilder let fallback: () -> Fallback
+    @Environment(\.mountsBrowseContent) private var mounted
+    @Environment(\.screenIsActive) private var screenActive
+    @Environment(\.artworkIsVisible) private var tabVisible
 
     var body: some View {
-        if let page = snapshotPage ?? ForYouHost.shared.page {
-            HomeForYou(page: page, padding: padding, heroHeight: heroHeight, focus: focus,
-                       open: open, play: play, playEpisode: playEpisode)
+        if screenActive && (mounted || focus.wrappedValue?.hasPrefix("for-you/") == true) {
+            let page = snapshotPage ?? ForYouHost.shared.page
+            let positions = memory.positions(for: page)
+            if let page {
+                HomeForYou(page: page, positions: positions, padding: padding, heroHeight: heroHeight,
+                           focus: focus, open: open, play: play, playEpisode: playEpisode)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { memory.record(height: $0) }
+            } else {
+                fallback()
+            }
+        } else if !mounted || tabVisible == false, let height = memory.height {
+            Color.clear.frame(height: height).allowsHitTesting(false).accessibilityHidden(true)
         } else {
             fallback()
         }
@@ -55,6 +104,7 @@ struct HomeForYouSlot<Fallback: View>: View {
 
 struct HomeForYou: View {
     let page: RecsPage
+    let positions: [String: BrowseHorizontalScrollMemory]
     let padding: CGFloat
     let heroHeight: CGFloat
     let focus: FocusState<String?>.Binding
@@ -82,6 +132,7 @@ struct HomeForYou: View {
                 HomeCatalogRowSection(title: row.label, items: row.cards.map(\.mediaItem),
                                       sectionPadding: padding, onOpenDetails: open, onPlay: play,
                                       rowFocus: focus, rowID: "for-you/" + row.id, recommendations: row.cards)
+                    .environment(\.horizontalBrowseMemory, positions[row.id])
                     .id("for-you/" + row.id)
             }
             if let premium = page.premium {

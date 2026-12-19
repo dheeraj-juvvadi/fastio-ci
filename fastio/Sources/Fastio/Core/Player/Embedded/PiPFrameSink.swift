@@ -40,8 +40,8 @@ struct PiPBackPressure {
     }
 }
 
-/// The PiP controller continues to select its own constrained size. Window
-/// presentation passes the native drawable size directly to the same sink.
+/// Only window presentation supplies a source raster. The PiP controller
+/// selects its own constrained size independently.
 typealias PiPFrameSink = SampleBufferFrameSink
 
 /// Draw straight into a BGRA IOSurface and submit the corresponding sample
@@ -65,17 +65,27 @@ final class SampleBufferFrameSink: @unchecked Sendable {
     /// Keep dimensions and retirement under a short lock. Do not hold it
     /// while allocating, rendering or asking AVFoundation to accept a frame.
     struct State {
-        private(set) var size: Size?
+        private var drawable: Size?
+        private var source: WindowVideoRaster?
+        var size: Size? {
+            guard let drawable else { return nil }
+            return source?.fit(drawable) ?? drawable
+        }
         private(set) var torn = false
         private(set) var pressure = PiPBackPressure()
 
         init(width: Int, height: Int) {
-            size = Size(width: width, height: height)
+            drawable = Size(width: width, height: height)
         }
 
         mutating func resize(width: Int, height: Int) {
             guard !torn else { return }
-            size = Size(width: width, height: height)
+            drawable = Size(width: width, height: height)
+        }
+
+        mutating func setWindowSource(_ value: WindowVideoRaster?) {
+            guard !torn else { return }
+            source = value
         }
 
         mutating func record(_ result: Result) {
@@ -86,7 +96,8 @@ final class SampleBufferFrameSink: @unchecked Sendable {
         mutating func retire() -> Bool {
             guard !torn else { return false }
             torn = true
-            size = nil
+            drawable = nil
+            source = nil
             return true
         }
     }
@@ -148,6 +159,20 @@ final class SampleBufferFrameSink: @unchecked Sendable {
 
     func resize(width: Int, height: Int) {
         lock.withLock { state.resize(width: width, height: height) }
+    }
+
+    func setWindowSource(_ value: WindowVideoRaster?) {
+        lock.withLock { state.setWindowSource(value) }
+    }
+
+    var presentationSize: Size? { lock.withLock { state.size } }
+
+    /// A compositor can temporarily keep all allocated surfaces, especially
+    /// during resize or a display switch. Clear queued frames once before
+    /// falling back, without blanking the last picture or replacing the pool.
+    func recoverPressure() {
+        displayLayer.sampleBufferRenderer.flush()
+        pool?.releaseUnused()
     }
 
     var stats: PiPBackPressure { lock.withLock { state.pressure } }

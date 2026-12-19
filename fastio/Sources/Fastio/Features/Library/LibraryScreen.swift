@@ -66,6 +66,34 @@ struct BrowseScrollHost<Content: View>: View {
     }
 }
 
+/// Retain offsets across hidden tabs, compact/regular switches and a trip
+/// into an expanded shelf. The current source owns the entire set.
+@MainActor
+final class LibraryHorizontalOffsets {
+    enum Row: Hashable {
+        case filters(LibraryTab)
+        case shelf(String)
+        case continueWatching
+    }
+
+    private var rows: [Row: BrowseHorizontalScrollMemory] = [:]
+
+    subscript(row: Row) -> BrowseHorizontalScrollMemory {
+        if let memory = rows[row] { return memory }
+        let memory = BrowseHorizontalScrollMemory()
+        rows[row] = memory
+        return memory
+    }
+
+    func retainShelves(_ sections: [LibrarySection]) {
+        let ids = Set(sections.lazy.map(\.id))
+        rows = rows.filter { row, _ in
+            if case .shelf(let id) = row { return ids.contains(id) }
+            return true
+        }
+    }
+}
+
 struct LibraryScreen: View {
     @ObservedObject var store = LibraryStore.shared
     @ObservedObject var display = LibraryDisplaySettings.shared
@@ -92,6 +120,7 @@ struct LibraryScreen: View {
     @Environment(\.screenIsActive) private var screenIsActive
     @Environment(\.mountsBrowseContent) private var mountsBrowseContent
     @State private var scrollMemory = BrowseScrollMemory()
+    @State private var horizontalOffsets = LibraryHorizontalOffsets()
     @Environment(\.selectAppTab) private var selectAppTab
     @FocusState private var focusedPoster: String?
     @State private var quickFilter = LibraryQuickFilter.all
@@ -228,6 +257,9 @@ struct LibraryScreen: View {
         libraryNavigationStack
             .onChange(of: settings.activeProfileID) { _, _ in resetForProfileChange() }
             .onChange(of: sourceIdentity) { _, _ in
+                // Identity includes the profile, provider and connected account.
+                // Late callbacks write only to the old row references.
+                horizontalOffsets = LibraryHorizontalOffsets()
                 showingProviderLists = false
                 visibleItems = []
                 sortedSections = []
@@ -409,6 +441,7 @@ struct LibraryScreen: View {
                         wallControls
                     }.padding(4)
                 }
+                .restoreHorizontalBrowseScroll(horizontalOffsets[.filters(tab)])
             }
         }
         .padding(.leading, horizontalPadding)
@@ -780,6 +813,7 @@ struct LibraryScreen: View {
             sortedSections = Dictionary(grouping: projected, by: \.type).map { type, items in
                 LibrarySection(type: type, displayTitle: libraryDisplayTitle(type), items: items)
             }.sorted { $0.displayTitle < $1.displayTitle }
+            horizontalOffsets.retainShelves(sortedSections)
         } else {
             sortedSections = []
         }
@@ -831,6 +865,7 @@ struct LibraryScreen: View {
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, 6)
             }
+            .restoreHorizontalBrowseScroll(horizontalOffsets[.shelf(section.id)])
         }
     }
 
@@ -936,6 +971,7 @@ struct LibraryScreen: View {
                 sectionPadding: horizontalPadding,
                 onOpenDetails: open
             )
+            .environment(\.horizontalBrowseMemory, horizontalOffsets[.continueWatching])
             .task(id: entries.map(\.id).joined(separator: ",")) {
                 ContinueWatchingMetadata.shared.enrich(entries)
             }

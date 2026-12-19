@@ -334,6 +334,7 @@ struct HomeHeroSection: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.screenIsActive) private var screenIsActive
+    @Environment(\.mountsBrowseContent) private var mounted
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.railWidth) private var railWidth
@@ -344,11 +345,10 @@ struct HomeHeroSection: View {
 
     private let autoAdvance: TimeInterval = 8
 
-    private var items: [MediaItem] { entries.map(\.item) }
     private var currentIndex: Int {
-        guard !items.isEmpty else { return 0 }
+        guard !entries.isEmpty else { return 0 }
         if !adoptedSelection, let remembered = selection?.index(in: entries.map(\.id)) { return remembered }
-        return index % items.count
+        return index % entries.count
     }
     private var currentEntry: HomeHeroEntry? { entries.isEmpty ? nil : entries[currentIndex] }
 
@@ -359,12 +359,12 @@ struct HomeHeroSection: View {
 
     /// The carousel moves on its own only when nobody is using it.
     private var autoplaying: Bool {
-        !reduceMotion && scenePhase == .active && screenIsActive && visible && !hovering
-            && playPendingItemID == nil && trailerRequest == nil && items.count > 1
+        mounted && !reduceMotion && scenePhase == .active && screenIsActive && visible && !hovering
+            && playPendingItemID == nil && trailerRequest == nil && entries.count > 1
     }
 
     private var trailerRequest: String? {
-        guard !recommendation, !posterPreview.reservesTrailer, let id = currentEntry?.id, id != finishedTrailer, playPendingItemID == nil else { return nil }
+        guard mounted, !recommendation, !posterPreview.reservesTrailer, let id = currentEntry?.id, id != finishedTrailer, playPendingItemID == nil else { return nil }
         return HomeBannerTrailer.shouldRequest(active: visible && trailerRouteActive && screenIsActive && scenePhase == .active,
             visible: onscreen, movieActive: movieActive, explicit: explicitTrailer == id,
             automatic: trailerAutoplay, reduceMotion: reduceMotion) ? id : nil
@@ -387,7 +387,7 @@ struct HomeHeroSection: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            if items.isEmpty {
+            if entries.isEmpty {
                 Theme.raised
             } else if let trailer = resolvedTrailer, trailer.owner == trailerRequest {
                 VStack(spacing: 0) {
@@ -397,12 +397,12 @@ struct HomeHeroSection: View {
                     HStack {
                         Text(currentEntry?.item.name ?? "").font(FFont.body.weight(.semibold)).lineLimit(1)
                         Spacer()
-                        if items.count > 1 {
+                        if entries.count > 1 {
                             Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Previous featured title") {
-                                advance(to: (currentIndex + items.count - 1) % items.count)
+                                advance(to: (currentIndex + entries.count - 1) % entries.count)
                             }
                             Droplet(icon: "chevron.right", size: 32, accessibilityTitle: "Next featured title") {
-                                advance(to: (currentIndex + 1) % items.count)
+                                advance(to: (currentIndex + 1) % entries.count)
                             }
                         }
                         PillButton(title: "Close preview", icon: "xmark", height: 32) { endTrailer(trailer.owner) }
@@ -426,7 +426,7 @@ struct HomeHeroSection: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
-        .artContext(!items.isEmpty)
+        .artContext(!entries.isEmpty)
         .background(
             GeometryReader { geo in
                 Color.clear.preference(key: HeroWidthKey.self, value: geo.size.width)
@@ -456,7 +456,7 @@ struct HomeHeroSection: View {
             unavailableTrailer = nil
             resolvedTrailer = nil
         }
-        .onChange(of: onscreen && trailerRouteActive && screenIsActive && scenePhase == .active && !movieActive) { _, active in
+        .onChange(of: mounted && onscreen && trailerRouteActive && screenIsActive && scenePhase == .active && !movieActive) { _, active in
             if !active { explicitTrailer = nil; resolvedTrailer = nil }
         }
         .onHover { hovering = $0 }
@@ -474,18 +474,18 @@ struct HomeHeroSection: View {
             if visible { visible = false }
             if playPendingItemID != nil { playPendingItemID = nil }
         }
-        .task(id: Tick(index: index, running: autoplaying, count: items.count)) {
+        .task(id: Tick(index: index, running: autoplaying, count: entries.count)) {
             guard autoplaying else { return }
             try? await Task.sleep(for: .seconds(autoAdvance))
             guard !Task.isCancelled else { return }
-            advance(to: (index + 1) % items.count)
+            advance(to: (index + 1) % entries.count)
         }
         .task(id: upcomingArt, priority: .utility) {
             guard let plan = upcomingArt else { return }
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
             await ImagePipeline.shared.prefetch(urls: plan.urls, targetSize: plan.size, scale: plan.scale)
         }
-        .onChange(of: items.count) { _, count in
+        .onChange(of: entries.count) { _, count in
             if index >= count { index = 0 }
         }
     }
@@ -503,10 +503,10 @@ struct HomeHeroSection: View {
     }
 
     private var upcomingArt: ArtworkPlan? {
-        guard items.count > 2, visible, onscreen, width > 0, screenIsActive, scenePhase == .active,
+        guard mounted, entries.count > 2, visible, onscreen, width > 0, screenIsActive, scenePhase == .active,
               trailerRouteActive, !movieActive else { return nil }
-        let urls = (1...min(3, items.count - 1)).compactMap { step -> URL? in
-            let item = items[(currentIndex + step) % items.count]
+        let urls = (1...min(3, entries.count - 1)).compactMap { step -> URL? in
+            let item = entries[(currentIndex + step) % entries.count].item
             return (item.background ?? item.poster).flatMap { URL(string: $0) }
         }
         return ArtworkPlan(urls: urls, size: CGSize(width: width, height: height), scale: displayScale)
@@ -614,7 +614,7 @@ struct HomeHeroSection: View {
     /// the title is on, so the change never comes as a surprise.
     private var tray: some View {
         HStack(spacing: 0) {
-            ForEach(0..<min(items.count, 8), id: \.self) { slot in
+            ForEach(0..<min(entries.count, 8), id: \.self) { slot in
                 let active = slot == currentIndex
                 Button { advance(to: slot) } label: {
                     Capsule()
@@ -632,9 +632,9 @@ struct HomeHeroSection: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(items[slot].name)
-                .accessibilityLabel(items[slot].name)
-                .accessibilityValue("\(slot + 1) of \(items.count)")
+                .help(entries[slot].item.name)
+                .accessibilityLabel(entries[slot].item.name)
+                .accessibilityValue("\(slot + 1) of \(entries.count)")
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }

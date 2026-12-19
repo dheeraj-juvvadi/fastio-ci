@@ -244,11 +244,10 @@ final class EmbeddedPlayerView: NSView {
     /// mpv works in render pixels with the origin at the top left.
     private func sendMouse(_ event: NSEvent) {
         let size = convertToBacking(bounds.size)
-        guard size.width > 0, size.height > 0 else { return }
         let point = convertToBacking(convert(event.locationInWindow, from: nil))
-        let x = Int(min(size.width - 1, max(0, point.x)))
-        let y = Int(min(size.height - 1, max(0, size.height - point.y)))
-        mpv.mouseMoved(x: x, y: y)
+        let raster = outputLayer === renderLayer ? nil : renderLayer.windowSink?.presentationSize
+        guard let pos = WindowVideoRaster.pointer(point, backing: size, raster: raster) else { return }
+        mpv.mouseMoved(x: pos.x, y: pos.y)
     }
 }
 
@@ -300,6 +299,7 @@ struct WindowFrameDelivery {
     enum Step: Equatable { case displayed, retry, drop, fallback }
     private(set) var usingFallback = false
     private var missedFrames = 0
+    var shouldRecoverPressure: Bool { missedFrames == 2 && !usingFallback }
 
     mutating func accept(_ result: SampleBufferFrameSink.Result, afterRetry: Bool) -> Step {
         guard !usingFallback else { return .fallback }
@@ -416,6 +416,7 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
                 self.displayWindowFrame(attempt, afterRetry: true)
             }
         case .drop:
+            if delivery.shouldRecoverPressure { windowSink.recoverPressure() }
             mpv.acknowledgeUndrawnFrame(cgl: ownContext) {
                 self.pendingLock.withLock { self.frames.takeUndrawn(attempt) }
             }

@@ -46,6 +46,8 @@ struct LiveTVChannelList: NSViewRepresentable {
         private let document = Document(frame: .zero)
         private var model: LiveTVChannelList?
         private var visible: [Int: RowView] = [:]
+        private var times: [Date: (text: String, width: CGFloat)] = [:]
+        private var titles: [String: CGSize] = [:]
         private var updating = false
         private(set) var selectedSlot: Int?
         private(set) var slots = 0..<0
@@ -76,17 +78,40 @@ struct LiveTVChannelList: NSViewRepresentable {
         }
 
         private func discardRows() {
-            visible.values.forEach { $0.removeFromSuperview() }
+            if !visible.isEmpty { document.subviews = [] }
             visible.removeAll(keepingCapacity: true)
+            times.removeAll()
+            titles.removeAll()
             slots = 0..<0
         }
 
+        // Neighbouring listings often share start times and programme names.
+        // Bound both caches independently of the size of the scrolling lineup.
+        fileprivate func time(at date: Date, font: NSFont) -> (text: String, width: CGFloat) {
+            if let cached = times[date] { return cached }
+            let text = liveTVTime(date)
+            let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+            if times.count >= 64 { times.removeAll(keepingCapacity: true) }
+            times[date] = (text, width)
+            return (text, width)
+        }
+
+        fileprivate func titleSize(_ title: String, font: NSFont) -> CGSize {
+            if let cached = titles[title] { return cached }
+            let size = (title as NSString).size(withAttributes: [.font: font])
+            if titles.count >= 128 { titles.removeAll(keepingCapacity: true) }
+            if title.utf8.count <= 512 { titles[title] = size }
+            return size
+        }
+
         func update(_ next: LiveTVChannelList) {
-            let reset = model?.rows.index !== next.rows.index || model?.resetKey != next.resetKey
+            let changedSource = model?.rows.index !== next.rows.index
+            let reset = changedSource || model?.resetKey != next.resetKey
+            if model?.now != next.now || model?.window != next.window { times.removeAll(keepingCapacity: true) }
             model = next
             if reset {
-                selectedSlot = nil
-                discardRows()
+                select(nil)
+                if changedSource { discardRows() }
             } else if let slot = selectedSlot, slot >= next.count {
                 selectedSlot = nil
             }
@@ -121,7 +146,7 @@ struct LiveTVChannelList: NSViewRepresentable {
             let height = LiveTVChannelList.height
             let size = CGSize(width: clip.bounds.width, height: CGFloat(model.count) * height)
             if size != document.frame.size { document.setFrameSize(size) }
-            if reset {
+            if reset, clip.bounds.origin != .zero {
                 clip.scroll(to: .zero)
                 reflectScrolledClipView(clip)
             }
@@ -130,16 +155,13 @@ struct LiveTVChannelList: NSViewRepresentable {
                 return
             }
             let range = LiveTVChannelList.visibleSlots(in: clip.bounds, count: model.count)
-            guard changed || range != slots || visible[range.lowerBound]?.frame.width != size.width else { return }
+            guard changed || range != slots || (!range.isEmpty && visible[range.lowerBound]?.frame.width != size.width) else { return }
             for slot in slots where !range.contains(slot) {
                 visible.removeValue(forKey: slot)?.removeFromSuperview()
             }
             slots = range
             for slot in range {
                 let position = model.rows.position(at: slot)
-                if visible[slot]?.row.position != position {
-                    visible.removeValue(forKey: slot)?.removeFromSuperview()
-                }
                 let frame = CGRect(x: 0, y: CGFloat(slot) * height, width: size.width, height: height)
                 let row = visible[slot]
                 if row?.frame != frame { row?.frame = frame }
@@ -269,7 +291,7 @@ struct LiveTVChannelList: NSViewRepresentable {
             hasGuide = model.hasGuide
             favorite = model.favorites.contains(channel.id)
             playing = model.playingID == channel.id
-            if let previous, previous.schedule === schedule, previous.column == column,
+            if let previous, previous.position == position, previous.schedule === schedule, previous.column == column,
                previous.timeline == timeline, previous.hasGuide == hasGuide,
                previous.favorite == favorite, previous.playing == playing,
                schedule == nil || (previous.now == now && previous.window == window) { return nil }
@@ -325,8 +347,8 @@ struct LiveTVChannelList: NSViewRepresentable {
 
         let slot: Int
         private(set) var row: VisibleRow
-        private let play: Action
-        private let favorite: Action
+        private var play: Action
+        private var favorite: Action
         private var hover = false
         private var pressedFavorite: Bool?
         private var list: ListView? { enclosingScrollView as? ListView }
@@ -351,16 +373,27 @@ struct LiveTVChannelList: NSViewRepresentable {
         required init?(coder: NSCoder) { return nil }
 
         func update(_ next: VisibleRow, initial: Bool = false) {
-            if initial || row.column != next.column {
+            // Keep the row and tracking area in the document on regrouping.
+            // Retire both controls when the slot changes channel so a stale
+            // accessibility action or interrupted click can never retarget.
+            let changedChannel = row.position != next.position
+            if changedChannel {
+                pressedFavorite = nil
+                play = Action("Play " + next.channel.name, favorite: false)
+                favorite = Action("Toggle favorite for " + next.channel.name, favorite: true)
+                subviews = [play, favorite]
+            }
+            let configure = initial || changedChannel
+            if configure || row.column != next.column {
                 play.frame = CGRect(x: 0, y: 0, width: next.column - 40, height: bounds.height)
                 favorite.frame = CGRect(x: next.column - 40, y: 8, width: 28, height: 28)
             }
-            if initial || row.favorite != next.favorite {
+            if configure || row.favorite != next.favorite {
                 favorite.setAccessibilityValue(next.favorite ? "Favourite" : "")
                 favorite.setAccessibilitySelected(next.favorite)
             }
-            if initial || row.playing != next.playing { play.setAccessibilitySelected(next.playing) }
-            if initial || row.current != next.current {
+            if configure || row.playing != next.playing { play.setAccessibilitySelected(next.playing) }
+            if configure || row.current != next.current {
                 play.setAccessibilityValue(next.current.map { "On now, " + $0.title } ?? "")
             }
             row = next
@@ -403,8 +436,8 @@ struct LiveTVChannelList: NSViewRepresentable {
                  color: row.playing ? Self.ink : Self.ink.withAlphaComponent(0.9))
             if row.favorite || hover || selected { star() }
             guard row.timeline > 0 else { return }
-            if row.schedule != nil {
-                for cell in row.cells where cell.frame.width > 0 { programme(cell) }
+            if row.schedule != nil, let list {
+                for cell in row.cells where cell.frame.width > 0 { programme(cell, list: list) }
             } else if row.hasGuide {
                 let rect = CGRect(x: row.column + 2, y: 4, width: max(0, row.timeline - 4), height: 36)
                 Self.surface.withAlphaComponent(0.5).setFill()
@@ -441,7 +474,7 @@ struct LiveTVChannelList: NSViewRepresentable {
                                                                   .paragraphStyle: Self.singleLine])
         }
 
-        private func programme(_ cell: LiveTVGuideCell) {
+        private func programme(_ cell: LiveTVGuideCell, list: ListView) {
             let live = cell.isCurrent(at: row.now)
             let frame = cell.frame.offsetBy(dx: row.column, dy: 0)
             let shape = NSBezierPath(roundedRect: frame, xRadius: 6, yRadius: 6)
@@ -461,14 +494,13 @@ struct LiveTVChannelList: NSViewRepresentable {
             }
             guard frame.width >= 28 else { return }
             let programme = cell.programme
-            let time = frame.width >= 140 ? liveTVTime(programme.start) : nil
-            let timeWidth = time.map { ceil(($0 as NSString).size(withAttributes: [.font: Self.mono]).width) }
-            let size = (programme.title as NSString).size(withAttributes: [.font: Self.title])
-            let title = cell.titleFrame(size: size, timeWidth: timeWidth).offsetBy(dx: row.column, dy: 0)
+            let time = frame.width >= 140 ? list.time(at: programme.start, font: Self.mono) : nil
+            let size = list.titleSize(programme.title, font: Self.title)
+            let title = cell.titleFrame(size: size, timeWidth: time?.width).offsetBy(dx: row.column, dy: 0)
             let color = live ? Self.ink : programme.stop <= row.now ? Self.muted : Self.secondary
             text(programme.title, x: title.minX, width: title.width, font: Self.title, color: color)
-            if let time, let timeWidth {
-                text(time, x: title.maxX + 8, width: timeWidth, font: Self.mono, color: Self.muted)
+            if let time {
+                text(time.text, x: title.maxX + 8, width: time.width, font: Self.mono, color: Self.muted)
             }
         }
     }

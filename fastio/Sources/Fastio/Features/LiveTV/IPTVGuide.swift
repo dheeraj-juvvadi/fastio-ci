@@ -104,6 +104,8 @@ struct IPTVGuide: Sendable {
         parser.externalEntityResolvingPolicy = .never
         parser.delegate = delegate
         guard parser.parse(), delegate.hasTV else { try Task.checkCancellation(); throw IPTVError.response }
+        try Task.checkCancellation()
+        delegate.finishParsing()
         // Simulcasts and variants often list exactly the same programmes under
         // different guide IDs. Intern whole schedules only for this feed.
         // Equality checks every title, start and stop before sharing storage.
@@ -142,6 +144,7 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
     private enum Alias { case unmatched, channel(String) }
     private var keys = Set<String>()
     private var names: [String: Alias] = [:]
+    private var hasAliases = false
     private var timestamps: [String: Date] = [:]
     var programmes: [String: [IPTVProgramme]] = [:]
     var hasTV = false
@@ -170,8 +173,16 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
     }
 
     func alias(for channelName: String) -> String? {
-        guard case .channel(let id)? = names[Self.normalized(channelName)] else { return nil }
+        guard hasAliases, case .channel(let id)? = names[Self.normalized(channelName)] else { return nil }
         return id
+    }
+
+    /// Release parser-only lookups before allocating the output schedules.
+    /// On ID-only feeds the entire name table is now redundant too.
+    func finishParsing() {
+        keys.removeAll()
+        timestamps.removeAll()
+        if !hasAliases { names.removeAll() }
     }
 
     private func date(_ input: String?) -> Date? {
@@ -215,6 +226,7 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
                 let normalized = Self.normalized(text)
                 if names[normalized] != nil {
                     names[normalized] = .channel(id)
+                    hasAliases = true
                     keys.insert(id)
                 }
             } else if name == "title" { title = text.trimmingCharacters(in: .whitespacesAndNewlines) }

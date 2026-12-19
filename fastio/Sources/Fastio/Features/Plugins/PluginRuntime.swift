@@ -85,6 +85,8 @@ import WebKit
             + "globalThis.global = globalThis;\nvar module = {exports:{}}; var exports = module.exports;\n"
             + source.code + "\n" + call
         Task { [weak self] in
+            guard let arguments = self?.arguments, self?.webView === webView,
+                  self?.continuation != nil else { return }
             do {
                 let value = try await webView.callAsyncJavaScript(script, arguments: arguments, in: nil, contentWorld: .defaultClient)
                 guard let text = value as? String, text.utf8.count <= 2 * 1024 * 1024 else {
