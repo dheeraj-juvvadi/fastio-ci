@@ -101,6 +101,7 @@ struct SettingsLedgerOverview: View {
         case .route(.mediaServers): "\(servers.connections.count) connected"
         case .route(.plugins): "\(plugins.repositories.count) installed"
         case .route(.skipSources): SkipSourceStore.shared.settings.animeSkipEnabled ? "AnimeSkip enabled" : "Chapter markers"
+        case .connection: "Speed and stalls"
         case .liveTV: "Open"
         case .start: play.embeddedPlayerEnabled ? "Inside Fastio · \(play.videoSizing.rawValue)" : play.videoSizing.rawValue
         case .quality: PlaybackSettingsScreen.qualityLabel(play.preferQuality)
@@ -120,7 +121,7 @@ struct SettingsLedgerOverview: View {
         case .route(.meta): settings.metaScreen.backgroundMode.label
         case .account: accountStatus(auth.state)
         case .route(.profiles): "\(settings.profiles.count) of \(Profile.maxProfiles)"
-        case .route(.integrations): "TMDB · Discord"
+        case .route(.integrations): "Debrid · Lists and reviews · Scrobbling"
         case .route(.tracking): "Trakt · Simkl · MDBList"
         case .leave: auth.state.isLoggedIn ? "Sign out" : "Signed out"
         case .route(.notifications): notifications.enabled ? "\(notifications.lastScheduledCount) scheduled" : "Off"

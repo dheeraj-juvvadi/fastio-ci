@@ -221,6 +221,7 @@ struct LinkRenewalEnvironment {
 
 @MainActor
 final class PlaybackLinkRenewer {
+    weak var playbackSpeed: PlaybackSpeedSession?
     /// How often a playing session samples the daemon's counters (local IPC).
     static let sampleInterval: TimeInterval = 5
 
@@ -360,6 +361,9 @@ final class PlaybackLinkRenewer {
                                  at: now, active: active)
         if let bitrate = health.bitrateBps, bitrate > 0 { bitrateMbps = bitrate / 1_000_000 }
         if let mbps { measurements.record(host: currentHost, mbps: mbps) }
+        if active, let key = health.key, key.lowercased() == target.cacheKey.lowercased() {
+            playbackSpeed?.observe(health, mbps: mbps, host: currentHost)
+        }
         let excused = !active || (health.budgetWaitSeconds ?? 0) > 0 || (health.throttleSeconds ?? 0) > 0 || health.down
         if detector.observe(mbps: mbps, bitrateMbps: bitrateMbps, aheadSeconds: health.aheadSeconds,
                             now: now, excused: excused) {

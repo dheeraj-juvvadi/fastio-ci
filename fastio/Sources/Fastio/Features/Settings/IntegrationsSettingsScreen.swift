@@ -1,69 +1,116 @@
 import SwiftUI
 
-// MARK: - Integrations (source settings/IntegrationsSettingsPage.kt)
-//
-// Source rows: TMDB Enrichment and Connected Services (debrid). MDBList is a
-// tracking-library integration, so it lives in Tracking rather than here.
-// Keys are app-wide and stored in enrichment.json; they are only sent to the
-// provider's own host and never logged.
-
+/// Used both in the Accounts ledger and as a standalone onboarding destination.
 struct IntegrationsSettingsScreen: View {
     let onBack: () -> Void
     let onOpenDebrid: () -> Void
+    var onOpenTracking: ((String) -> Void)? = nil
+    var onOpenNextEpisode: (() -> Void)? = nil
+    var scrobbleControls = false
+
     @Environment(\.settingsLedger) private var ledger
-    @ObservedObject private var debridStore = DebridStore.shared
+    @Environment(\.settingsRowTarget) private var rowTarget
+    @Environment(\.settingsContentWidth) private var ledgerWidth
+    @Environment(\.integrationsImportPanel) private var importPanel
+    @Environment(\.integrationsInlineInspector) private var inlineInspector
+    @Environment(\.integrationsTimeline) private var timeline
+    @ObservedObject private var settings = Settings.shared
     @ObservedObject private var enrichment = EnrichmentStore.shared
     @State private var showingTMDB = false
     @State private var showingStremio = false
-    @Environment(\.settingsRowTarget) private var rowTarget
+    @State private var showingTracking = false
+    @State private var trackingTarget: String?
+    @State private var localImport = false
+    @State private var standaloneWidth: CGFloat = 500
 
     var body: some View {
         SettingsPageChrome(title: "Integrations", onBack: onBack) {
-            SettingsSection(title: "Integrations") {
-                SettingsGroup {
-                    SettingsNavigationRow(title: "Import from Stremio",
-                        subtitle: "Saved titles, watched episodes and resume positions", systemImage: "square.and.arrow.down") {
-                        showingStremio = true
-                    }
-                    SettingsNavigationRow(
-                        title: "Connected Services",
-                        subtitle: connectedSubtitle,
-                        systemImage: "cloud.fill"
-                    ) {
-                        onOpenDebrid()
-                    }
-                    SettingsNavigationRow(
-                        title: "TMDB Enrichment",
-                        subtitle: tmdbSubtitle,
-                        systemImage: "film.fill"
-                    ) {
-                        showingTMDB = true
-                    }
+            content
+                .id(settings.activeProfileID)
+                .environment(\.settingsContentWidth, ledger == nil ? standaloneWidth : ledgerWidth)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded(.down) } action: { width in
+                    if ledger == nil, width > 0, width != standaloneWidth { standaloneWidth = width }
                 }
-                SettingsControlGroup {
-                    LetterboxdUsernameField()
-                    PillButton(title: "Moctale: connect (coming soon)", height: 32) {}
-                        .disabled(true)
-                }
-            }
-            if ledger != nil { DiscordPresenceSettings() }
         }
         .sheet(isPresented: $showingStremio) { StremioImportSheet() }
-        .sheet(isPresented: $showingTMDB) {
-            TMDBKeySheet()
+        .sheet(isPresented: $showingTMDB) { TMDBKeySheet() }
+        .sheet(isPresented: $localImport) {
+            IntegrationsMoctalePanel(profile: settings.activeProfileID, close: { localImport = false })
+                .frame(width: 500, height: 520)
+        }
+        .sheet(isPresented: $showingTracking) {
+            TrackingSettingsView(onBack: { showingTracking = false })
+                .environment(\.settingsLedger, nil)
+                .environment(\.settingsEmbeddedPage, false)
+                .environment(\.settingsInlinePage, false)
+                .environment(\.settingsRowTarget, trackingTarget)
+                .frame(width: 620, height: 600)
+        }
+        .onChange(of: settings.activeProfileID) { _, _ in
+            if localImport { localImport = false }
+            if showingTracking { showingTracking = false }
+            if showingStremio { showingStremio = false }
         }
         .task(id: rowTarget) {
-            if let rowTarget, ["API key or read token", "Language (for example en-US)", "Enable TMDB enrichment"].contains(rowTarget) {
+            guard let rowTarget else { return }
+            if rowTarget == "Moctale" {
+                openImport()
+            } else if ["API key or read token", "Language (for example en-US)", "Enable TMDB enrichment"].contains(rowTarget) {
                 showingTMDB = true
             }
         }
     }
 
-    private var connectedSubtitle: String {
-        let debrid = debridStore.settings
-        guard debrid.enabled, debrid.hasCredentials else { return "No provider connected" }
-        let provider = DebridSettings.providers.first { $0.id == debrid.providerID }?.displayName ?? debrid.providerID
-        return "\(provider) connected"
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            IntegrationsDebridSection(profile: settings.activeProfileID, open: onOpenDebrid)
+            listsAndReviews
+            SettingsSection(title: "Recommendations") {
+                SettingsGroup { AppleMusicSettingsRow() }
+            }
+            IntegrationsTrackingSection(profile: settings.activeProfileID, configure: configure,
+                                        openNextEpisode: onOpenNextEpisode, scrobbleControls: scrobbleControls)
+            if inlineInspector { IntegrationsInspector(timeline: timeline) }
+            SettingsSection(title: "Library and metadata") {
+                SettingsGroup {
+                    SettingsNavigationRow(title: "Import from Stremio",
+                        subtitle: "Saved titles, watched episodes and resume positions",
+                        systemImage: "square.and.arrow.down") { showingStremio = true }
+                    SettingsNavigationRow(title: "TMDB Enrichment", subtitle: tmdbSubtitle,
+                                          systemImage: "film.fill") { showingTMDB = true }
+                }
+            }
+            if ledger != nil { DiscordPresenceSettings() }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(SettingsLedgerStyle.ink)
+        .buttonStyle(.bordered)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var listsAndReviews: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            IntegrationsHeading(title: "Lists and reviews", count: 2) { EmptyView() }
+            LetterboxdUsernameField(profile: settings.activeProfileID)
+            IntegrationsMoctaleRow(profile: settings.activeProfileID,
+                                   selected: importPanel?.wrappedValue ?? localImport, open: openImport)
+        }
+    }
+
+    private func openImport() {
+        if let importPanel {
+            if !importPanel.wrappedValue { importPanel.wrappedValue = true }
+        } else if !localImport {
+            localImport = true
+        }
+    }
+
+    private func configure(_ target: String) {
+        if let onOpenTracking { onOpenTracking(target) }
+        else {
+            trackingTarget = target
+            showingTracking = true
+        }
     }
 
     private var tmdbSubtitle: String {
@@ -182,16 +229,88 @@ struct TMDBKeySheet: View {
 }
 
 private struct LetterboxdUsernameField: View {
+    let profile: UUID?
+    @Environment(\.settingsRowTarget) private var rowTarget
+    @Environment(\.settingsContentWidth) private var width
+    @Environment(\.integrationsInitialPanel) private var initialPanel
     @State private var draft = LetterboxdUsernameDraft()
+    @State private var editing = false
+    @FocusState private var focused: Bool
+
+    private var valid: Bool { LetterboxdUsernameDraft.accepts(draft.text) }
+    private var username: String { Settings.shared.letterboxdUsername }
 
     var body: some View {
-        SettingsPreferenceField("Letterboxd username", text: $draft.text, onCommit: commit)
-            .onAppear { draft = LetterboxdUsernameDraft(settings: .shared) }
-            .onDisappear(perform: commit)
+        VStack(alignment: .leading, spacing: 4) {
+            IntegrationsRow(title: "Letterboxd", initial: "L", fact: fact,
+                            target: "Letterboxd username", selected: editing) {
+                if editing {
+                    editor
+                } else {
+                    IntegrationsStatus(username.isEmpty ? "Not set" : "Saved", username.isEmpty ? .off : .on)
+                    Button(username.isEmpty ? "Add…" : "Edit", action: begin)
+                        .buttonStyle(.plain).foregroundStyle(SettingsLedgerStyle.secondary)
+                        .accessibilityLabel("Edit Letterboxd username")
+                        .disabled(profile == nil)
+                }
+            }
+            if editing && !valid {
+                Text("Use up to 64 letters, numbers, hyphens or underscores.")
+                    .font(.system(size: 12)).foregroundStyle(SettingsLedgerStyle.ink)
+                    .padding(.leading, 30)
+            }
+        }
+        .id("Letterboxd")
+        .onChange(of: rowTarget, initial: true) { _, target in
+            if target == "Letterboxd" || target == "Letterboxd username"
+                || (SnapshotHarness.isActive && initialPanel == .letterboxd) { begin() }
+        }
+        .onDisappear {
+            if editing, valid { commit() }
+        }
+    }
+
+    private var fact: String {
+        editing || username.isEmpty ? "Public diary feed" : username
+    }
+
+    private var editor: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                if width >= 560 || width < 424 {
+                    Text("letterboxd.com/").foregroundStyle(SettingsLedgerStyle.muted).fixedSize()
+                }
+                TextField("Username", text: $draft.text)
+                    .textFieldStyle(.plain)
+                    .focused($focused)
+                    .accessibilityLabel("Letterboxd username")
+                    .onAppear { if !focused && !IntegrationsAccess.isPreview { focused = true } }
+                    .onSubmit { if valid { commit() } }
+                    .onExitCommand { editing = false }
+            }
+            .padding(.horizontal, 10)
+            .frame(width: width >= 560 || width < 424 ? min(220, max(150, width - 90)) : 156, height: 28)
+            .background(Color.white.opacity(0.06), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(focused ? 0.3 : 0.1)))
+            Button(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !username.isEmpty
+                   ? "Clear" : "Save", action: commit)
+                .controlSize(.small).buttonStyle(.borderedProminent).tint(SettingsLedgerStyle.ink)
+                .foregroundStyle(SettingsLedgerStyle.canvas)
+                .disabled(!valid || profile == nil || IntegrationsAccess.isPreview)
+        }
+    }
+
+    private func begin() {
+        guard !editing else { return }
+        draft = LetterboxdUsernameDraft(settings: .shared)
+        editing = true
     }
 
     private func commit() {
+        guard editing, valid, !IntegrationsAccess.isPreview,
+              let profile, Settings.shared.activeProfileID == profile else { return }
         draft.commit(to: .shared)
+        editing = false
     }
 }
 
@@ -199,6 +318,14 @@ private struct LetterboxdUsernameField: View {
 struct LetterboxdUsernameDraft {
     private let profile: UUID?
     var text: String
+
+    nonisolated static func accepts(_ input: String) -> Bool {
+        let username = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        return username.utf8.count <= 64 && username.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                || $0 == 95 || $0 == 45
+        }
+    }
 
     init(settings: Settings? = nil) {
         profile = settings?.activeProfileID
@@ -223,9 +350,7 @@ extension Settings {
         let key = profile.uuidString
         guard profiles.contains(where: { $0.id == profile }),
               username != (perProfile[key]?.letterboxdUsername ?? ""),
-              username.utf8.count <= 64,
-              username.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
-                  || (97...122).contains($0) || $0 == 95 || $0 == 45 }) else { return }
+              LetterboxdUsernameDraft.accepts(username) else { return }
         var data = perProfile[key] ?? ProfileData()
         data.letterboxdUsername = username.isEmpty ? nil : username
         perProfile[key] = data

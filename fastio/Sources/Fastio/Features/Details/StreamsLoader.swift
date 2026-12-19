@@ -207,6 +207,7 @@ final class StreamsLoader: ObservableObject {
             failed = failed || !pluginFailures.isEmpty
         }
         let proof = await Self.enrichCachedFacts(collected, settings: settings)
+        let observedAt = Date()
         guard generation == requestGeneration, !Task.isCancelled else { return }
         collected = proof.rows
         if pendingPlugins != 0 { pendingPlugins = 0 }
@@ -214,11 +215,15 @@ final class StreamsLoader: ObservableObject {
         await publication?.value
         guard generation == requestGeneration, !Task.isCancelled else { return }
         if key == Self.key(item: item, video: video, settings: settings) {
+            if !autoplayOnly, settings.debrid.providerID == "torbox" {
+                IntegrationsDebridDiagnostics.shared.checked(proof.verified,
+                    scope: CloudLibraryScope(profile: key.profile, settings: settings.debrid))
+            }
             // Only a provider response can prove availability. An incomplete
             // search can prove a hit but cannot retire a previously known one.
             if !proof.verified.isEmpty, video == nil, item.type == .movie {
                 ForYouHost.shared.observeAvailability(for: key, streams: collected, verified: proof.verified,
-                                                      complete: !failed && !autoplayOnly)
+                                                      complete: !failed && !autoplayOnly, at: observedAt)
             }
             EpisodeAutomation.observe(target: key, rows: streams, verified: proof.verified, settings: settings)
         }

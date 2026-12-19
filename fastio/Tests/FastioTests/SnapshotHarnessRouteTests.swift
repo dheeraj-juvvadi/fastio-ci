@@ -14,6 +14,19 @@ struct SnapshotHarnessRouteTests {
         }
     }
 
+    @Test func offlineSetupPickerAndConnectionStatesAreReachable() throws {
+        let names = ["onboard-1", "onboard-2", "onboard-3", "onboard-4", "profiles-pin",
+                     "profiles-compact", "profiles-short", "profiles-six", "settings-connection",
+                     "settings-connection-empty", "settings-connection-measuring", "settings-connection-offline",
+                     "settings-integrations-letterboxd", "settings-integrations-moctale",
+                     "cloud", "cloud-active", "cloud-doctor", "cloud-tidy", "cloud-send", "cloud-empty"]
+        let parsed = try configuration(names.joined(separator: ","))
+        #expect(parsed.names == names)
+        let narrow = SnapshotHarness.Configuration.captureSize(for: "profiles-compact", requested: parsed.size)
+        #expect(narrow == CGSize(width: 390, height: 844))
+        #expect(Set(SnapshotHarness.Configuration.allowed).count == SnapshotHarness.Configuration.allowed.count)
+    }
+
     private func configuration(_ only: String) throws -> SnapshotHarness.Configuration {
         try SnapshotHarness.Configuration(arguments: [
             "fastio", "--fastio-snapshots", "/nonexistent/fastio-snapshot-test", "--fastio-snapshot-only", only

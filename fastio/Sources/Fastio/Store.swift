@@ -363,6 +363,8 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
     public var bufferingProfile: BufferingProfile
     public var autoplayNextEpisode: Bool
     public var alwaysResume: Bool
+    public var pauseOnLockOrDisplaySleep = false
+    public var theaterMode = false
     public var preferredSubtitleLanguage: String
     public var preferredAudioLanguage: String
     /// Secondary fallbacks (`secondary_preferred_*_language`); empty = none.
@@ -501,6 +503,8 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case preferQuality, bufferingProfile, autoplayNextEpisode, alwaysResume
+        case pauseOnLockOrDisplaySleep
+        case theaterMode
         case preferredSubtitleLanguage, preferredAudioLanguage, subtitleStyle
         case secondaryPreferredSubtitleLanguage, secondaryPreferredAudioLanguage
         case cacheSeconds, cacheOnDisk, cacheDirectory, readAheadMB
@@ -525,6 +529,8 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
         bufferingProfile = (try? c.decodeIfPresent(BufferingProfile.self, forKey: .bufferingProfile)) ?? .balanced
         autoplayNextEpisode = (try? c.decodeIfPresent(Bool.self, forKey: .autoplayNextEpisode)) ?? true
         alwaysResume = (try? c.decodeIfPresent(Bool.self, forKey: .alwaysResume)) ?? true
+        pauseOnLockOrDisplaySleep = (try? c.decode(Bool.self, forKey: .pauseOnLockOrDisplaySleep)) ?? false
+        theaterMode = (try? c.decode(Bool.self, forKey: .theaterMode)) ?? false
         preferredSubtitleLanguage = (try? c.decodeIfPresent(String.self, forKey: .preferredSubtitleLanguage)) ?? "en"
         preferredAudioLanguage = (try? c.decodeIfPresent(String.self, forKey: .preferredAudioLanguage)) ?? "en"
         secondaryPreferredSubtitleLanguage = (try? c.decodeIfPresent(String.self, forKey: .secondaryPreferredSubtitleLanguage)) ?? ""
@@ -1263,10 +1269,17 @@ public final class Settings: ObservableObject {
         // sources belong to the profile only.
         // Only a profile that really existed; never another profile's folder.
         if existed {
+            Task { @MainActor in
+                IntegrationsDebridDiagnostics.shared.clear(profile: id)
+                IntegrationsMoctaleReceipts.shared.clear(profile: id)
+                await MusicLibraryConnection.shared.profileRemoved(id)
+            }
             Task {
                 await TrackChoiceMemory.shared.profileRemoved(id)
                 await StreamSourceMemory.shared.profileRemoved(id)
                 await EpisodeAutomationStore.shared.profileRemoved(id)
+                await ResumeMatchStore.shared.profileRemoved(id)
+                await PlaybackSpeedHistory.shared.profileRemoved(id)
             }
         }
         if perProfile[key]?.posters?.templateRevision != nil {

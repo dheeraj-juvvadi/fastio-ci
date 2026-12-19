@@ -56,6 +56,28 @@ struct SpotlightBridgeIntegrationTests {
         #expect(card.sourceVideo(for: target, in: item).id == "tt1234567:2:5")
     }
 
+    @Test func mappedHistoryAndPlaybackRequireTheMatchingKindAndEpisode() {
+        let ids = ForYouSpotlightIdentity(["tv:tt0000012": 48, "movie:tt0000012": 52])
+        let card = RecsPage.Card(id: TitleID(.tv, 48), name: "Series", poster: nil, backdrop: backdrop,
+                                 template: "new-episode", season: 2, episode: 5,
+                                 episodeID: "tt0000012:2:5", episodeRelease: now)
+        let episode = HomeSpotlightFacts.Episode(season: 2, episode: 5)
+        let history = WatchHistoryEntry(id: "tt0000012:2:5", itemID: "imdb:tt0000012", mediaType: "series",
+                                        title: "Series", positionSeconds: 80, durationSeconds: 2100,
+                                        season: 2, episode: 5)
+        let facts = HomeSpotlightFacts.from(card: card, known: [], history: [history], now: now, identities: ids)
+        #expect(facts.newEpisode == nil)
+        #expect(card.sourceVideo(for: episode, in: card.mediaItem, identities: ids).id == "tt0000012:2:5")
+        #expect(card.sourceVideo(for: episode, in: card.mediaItem).id == "tmdb:48:2:5")
+        let different = HomeSpotlightFacts.Episode(season: 2, episode: 6)
+        #expect(card.sourceVideo(for: different, in: card.mediaItem, identities: ids).id == "tmdb:48:2:6")
+        let movie = RecsPage.Card(id: TitleID(.movie, 52), name: "Movie", poster: "poster", backdrop: nil,
+                                  template: "premium-home", premiumUntil: now.addingTimeInterval(500))
+        let watched = WatchHistoryEntry(id: "tt0000012", itemID: "tt0000012", mediaType: "movie", title: "Film")
+        #expect(movie.premiumEligible(at: now, history: [history], identities: ids))
+        #expect(!movie.premiumEligible(at: now, history: [watched], identities: ids))
+    }
+
     @Test func premiumPickNeedsCurrentProofAndNoLocalMoviePlay() {
         let card = RecsPage.Card(id: TitleID(.movie, 48), name: "Movie", poster: "poster", backdrop: nil,
                                  template: "premium-home", premiumUntil: now)

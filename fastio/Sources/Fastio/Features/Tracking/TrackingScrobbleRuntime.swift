@@ -201,6 +201,9 @@ public final class TrackingScrobbleRuntime {
                 guard current(request.target) else { finish(request); return }
                 guard online else { park(request); return }
                 try await send(request)
+                if observeChanges, requests[request.id] != nil, current(request.target) {
+                    IntegrationsActivity.shared.record(request, .sent)
+                }
                 finish(request)
                 return
             } catch {
@@ -214,6 +217,7 @@ public final class TrackingScrobbleRuntime {
                     request.retryAt = now().addingTimeInterval(delay)
                     requests[request.id] = request
                     outbox.save(request.pendingStop)
+                    if observeChanges { IntegrationsActivity.shared.record(request, .pending) }
                     if ScrobbleStopRetry.isTransport(error) { watchConnectivity() }
                     continue
                 }
@@ -221,6 +225,7 @@ public final class TrackingScrobbleRuntime {
                     park(request)
                 } else {
                     print("[fastio] \(request.target.provider.rawValue) scrobble \(request.action.rawValue) failed.")
+                    if observeChanges { IntegrationsActivity.shared.record(request, .failed) }
                     finish(request)
                 }
                 return
@@ -244,6 +249,7 @@ public final class TrackingScrobbleRuntime {
     }
 
     private func park(_ request: ScrobbleRequest) {
+        if observeChanges { IntegrationsActivity.shared.record(request, request.action == .stop ? .pending : .failed) }
         guard request.action == .stop else { finish(request); return }
         // No timer loop while the network is down. A positive path change,
         // explicit sync or relaunch will pick this row up again.
@@ -298,6 +304,7 @@ extension TrackingScrobbleRuntime {
     }
 
     func discard(profileID: UUID, entryKey: String? = nil) {
+        if observeChanges { IntegrationsActivity.shared.clear(profile: profileID, entryKey: entryKey) }
         activeSession?.discard(profileID: profileID, entryKey: entryKey)
         invalidate { row in
             guard row.profileID == profileID else { return false }
@@ -307,6 +314,7 @@ extension TrackingScrobbleRuntime {
     }
 
     func disconnected(_ target: ScrobbleTarget) {
+        if observeChanges { IntegrationsActivity.shared.clear(profile: target.profileID, provider: target.provider) }
         invalidate {
             $0.profileID == target.profileID && $0.provider == target.provider
                 && ($0.grant == nil || $0.grant == target.grant)
@@ -367,7 +375,7 @@ extension TrackingScrobbleRuntime {
         for (key, providers) in states {
             guard let profile = UUID(uuidString: key) else { continue }
             for (name, state) in providers {
-                guard let provider = TrackingProviderId(rawValue: name), let token = state.token,
+                guard state.enabled, let provider = TrackingProviderId(rawValue: name), let token = state.token,
                       !token.accessToken.isEmpty else { continue }
                 result.insert(ScrobbleTarget(profileID: profile, provider: provider, grant: token.scrobbleGrant))
             }
@@ -376,9 +384,9 @@ extension TrackingScrobbleRuntime {
     }
 
     private static func liveGrant(profile: UUID, provider: TrackingProviderId) -> String? {
-        guard Settings.shared.profiles.contains(where: { $0.id == profile }),
-              let token = TrackingCredentialStore.shared.state(for: provider, profileID: profile.uuidString).token,
-              !token.accessToken.isEmpty else { return nil }
+        guard Settings.shared.profiles.contains(where: { $0.id == profile }) else { return nil }
+        let state = TrackingCredentialStore.shared.state(for: provider, profileID: profile.uuidString)
+        guard state.enabled, let token = state.token, !token.accessToken.isEmpty else { return nil }
         return token.scrobbleGrant
     }
 

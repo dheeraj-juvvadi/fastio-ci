@@ -385,15 +385,25 @@ actor NvpDaemonClient {
         return seconds
     }
 
-    /// A speculative audio read must never start, reconnect or replace the
-    /// daemon. Check both the active file and its owning connection on return.
-    func seekAudioStatus(key: String) async -> (port: Int, ahead: Double)? {
+    /// Read only an already connected daemon. A player switch during a stats
+    /// request must discard the reply, even if both copies have the same name.
+    private func passiveStats(key: String) async -> NvpReply? {
         let connection = fd
         guard !Task.isCancelled, !stopping, connection >= 0, let owner = process, owner.isRunning,
               !key.isEmpty, activeKey == key, openingKey == key,
               let reply = try? await request(["op": "stats"], connectedOnly: true), reply.ok, reply.cacheKey == key,
               !Task.isCancelled, !stopping, fd == connection, process === owner, owner.isRunning,
-              activeKey == key, openingKey == key, let port = reply.proxyPort, (1...65535).contains(port),
+              activeKey == key, openingKey == key else { return nil }
+        return reply
+    }
+
+    func passivePlaybackHealth(key: String) async -> NvpOriginHealth? {
+        await passiveStats(key: key)?.originHealth
+    }
+
+    func seekAudioStatus(key: String) async -> (port: Int, ahead: Double)? {
+        guard let reply = await passiveStats(key: key),
+              let port = reply.proxyPort, (1...65535).contains(port),
               let ahead = reply.aheadSeconds, ahead.isFinite, ahead >= 0 else { return nil }
         return (port, ahead)
     }

@@ -1193,7 +1193,9 @@ struct StreamListView: View {
                                      itemID: item.id, mediaType: item.type, poster: item.poster,
                                      season: video?.season, episode: video?.episode, videoID: video?.id, originalLanguage: originalLanguage,
                                      startFromBeginning: startFromBeginning, resumeOverride: !startFromBeginning,
-                                     replacementPosition: replacementPosition, quickStart: quick.map { ($0.stream, playSource(for: $0)) }, startupFallback: fallback, onSourceConfirmed: remember)
+                                     replacementPosition: replacementPosition,
+                                     resumeMatchProfile: !automatic && !startFromBeginning && roomRelease == nil && quick == nil ? profileID : nil,
+                                     quickStart: quick.map { ($0.stream, playSource(for: $0)) }, startupFallback: fallback, onSourceConfirmed: remember)
         }
         onClose?()
         startingTask?.cancel()

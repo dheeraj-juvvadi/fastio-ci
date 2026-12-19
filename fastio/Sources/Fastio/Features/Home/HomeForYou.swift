@@ -8,21 +8,26 @@ extension RecsPage.Card {
                   name: name, poster: poster, background: backdrop, logo: logo)
     }
 
-    func premiumEligible(at now: Date, history: [WatchHistoryEntry]) -> Bool {
+    func premiumEligible(at now: Date, history: [WatchHistoryEntry],
+                         identities: ForYouSpotlightIdentity = .init()) -> Bool {
         guard template == "premium-home", id.kind == .movie, let premiumUntil, premiumUntil > now,
               poster?.isEmpty == false else { return false }
-        let movieID = mediaItem.id
-        return !history.contains { $0.mediaType == "movie" && $0.itemID == movieID }
+        return !history.contains { $0.mediaType == "movie" && identities.title($0.itemID, type: .movie) == id }
     }
 
     /// Use an actual provider video ID if known. A numeric episode metadata
     /// identifier alone is not a valid playback ID.
-    func sourceVideo(for target: HomeSpotlightFacts.Episode, in item: MediaItem) -> Video {
+    func sourceVideo(for target: HomeSpotlightFacts.Episode, in item: MediaItem,
+                     identities: ForYouSpotlightIdentity = .init()) -> Video {
         if let video = item.videos?.first(where: {
             $0.season == target.season && $0.episode == target.episode && !$0.id.isEmpty
         }) { return video }
         let suffix = ":\(target.season):\(target.episode)"
-        let playable = episodeID.flatMap { $0 == item.id + suffix ? $0 : nil }
+        let playable = episodeID.flatMap { candidate -> String? in
+            guard candidate.utf8.count <= 160, candidate.hasSuffix(suffix),
+                  identities.title(String(candidate.dropLast(suffix.count)), type: .series) == id else { return nil }
+            return candidate
+        }
         return Video(id: playable ?? (item.id + suffix), season: target.season, episode: target.episode)
     }
 }
@@ -90,8 +95,9 @@ struct HomeForYou: View {
                     HomeSpotlightCard(card: spotlight, facts: facts, treatment: treatment, open: open) { item in
                         if let target = facts.newEpisode {
                             guard spotlightFacts(spotlight).newEpisode == target else { open(item); return }
-                            let series = Settings.shared.home.seriesMetadata[item.id] ?? item
-                            playEpisode(series, spotlight.sourceVideo(for: target, in: series))
+                            let ids = ForYouHost.shared.identities
+                            let series = ids.series(for: spotlight, in: Settings.shared.home.seriesMetadata) ?? item
+                            playEpisode(series, spotlight.sourceVideo(for: target, in: series, identities: ids))
                         } else { play(item) }
                     }
                         .padding(.horizontal, padding)
@@ -103,8 +109,9 @@ struct HomeForYou: View {
     }
 
     private func spotlightFacts(_ card: RecsPage.Card) -> HomeSpotlightFacts {
-        let known = Settings.shared.home.seriesMetadata[card.mediaItem.id].map { [$0] } ?? []
-        return HomeSpotlightFacts.from(card: card, known: known, history: WatchHistory.shared.entries)
+        let ids = ForYouHost.shared.identities
+        let known = ids.series(for: card, in: Settings.shared.home.seriesMetadata).map { [$0] } ?? []
+        return HomeSpotlightFacts.from(card: card, known: known, history: WatchHistory.shared.entries, identities: ids)
     }
 
     private func feature(_ card: RecsPage.Card, row: String, height: CGFloat) -> some View {
@@ -123,11 +130,11 @@ private struct PremiumHomePick: View {
     @State private var expired = false
 
     var body: some View {
-        if !expired, card.premiumEligible(at: Date(), history: history.entries) {
+        if !expired, card.premiumEligible(at: Date(), history: history.entries, identities: ForYouHost.shared.identities) {
             VStack(alignment: .leading, spacing: 12) {
                 RowHeader(title: "Now available at home", action: nil) { EmptyView() }
                 ForYouFeature(card: card, row: "premium", height: 284, open: open) { item in
-                    if card.premiumEligible(at: Date(), history: history.entries) { play(item) }
+                    if card.premiumEligible(at: Date(), history: history.entries, identities: ForYouHost.shared.identities) { play(item) }
                     else { open(item) }
                 }
                 .clipShape(.rect(cornerRadius: Radius.card))

@@ -98,6 +98,13 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     private var buffering = false
     private var position: Double
     private var duration: Double
+    private var walkAway: WalkAwayPause?
+    private var playbackSpeed: PlaybackSpeedSession?
+    private lazy var resumeMatch = ResumeMatchSession(
+        identity: identity, profileID: profileID,
+        source: hooks.events == nil
+            ? SeekAudioInput(url: currentURL, cacheKey: usesDirectPlayer ? nil : cacheKey) : nil
+    )
     private lazy var scrobble = PlaybackScrobbleSession(
         identity: identity, profileID: profileID, sendToTrackers: hooks.events == nil
     )
@@ -183,8 +190,10 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     }
 
     private func syncRenewal() {
-        renewer?.update(LinkRenewalActivity(ready: firstFrame && !switching && !terminalFailure && recoveryTask == nil,
-                                            paused: paused, seeking: reserveReport.seeking, buffering: buffering))
+        let state = LinkRenewalActivity(ready: firstFrame && !switching && !terminalFailure && recoveryTask == nil,
+                                        paused: paused, seeking: reserveReport.seeking, buffering: buffering)
+        renewer?.update(state)
+        playbackSpeed?.update(state, renewer: renewer)
     }
 
     /// Test seam: the renewer this session runs, if its link qualifies.
@@ -203,6 +212,9 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
             }
             return
         }
+        walkAway = WalkAwayPause(player: self, sessionID: sessionID, profileID: profileID,
+                                  preference: \.pauseOnLockOrDisplaySleep)
+        if !usesDirectPlayer && !initialURL.isFileURL { playbackSpeed = PlaybackSpeedSession(profileID: profileID) }
         startupTask = Task { [weak self] in
             guard let self else { return }
             let daemon = NvpDaemonClient.shared
@@ -248,6 +260,16 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         }
     }
 
+    /// Check the saved scene only for the user's explicit replacement before
+    /// starting the player. Never issue a late seek to correct a live stream.
+    private func alignInitialPosition() async {
+        guard let profile = identity.resumeMatchProfile, let resumeMatch else { return }
+        let aligned = await resumeMatch.adjusted(position, explicitlySelectedBy: profile,
+                                                  excluding: localSkip?.segments ?? [])
+        guard !stopped, !terminalFailure, !Task.isCancelled, !opened, profile == Settings.shared.activeProfileID else { return }
+        position = aligned
+    }
+
     private func load() {
         guard !stopped else { return }
         outputDelay = PlaybackTrackPreferences.observeDelay { [weak self] seconds in
@@ -289,6 +311,8 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
             let stats = await NvpDaemonClient.shared.playbackStats()
             if let health = stats.health { _ = failureCounter.record(health) }
             guard !stopped, !Task.isCancelled else { return }
+            await alignInitialPosition()
+            guard !stopped, !terminalFailure, !Task.isCancelled else { return }
             self.opened = true
             timeline?.record("nvp open")
             let opened = await NvpDaemonClient.shared.open(
@@ -416,6 +440,9 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
             guard let next = flag, next != paused else { return }
             paused = next
             scrobble.pauseChanged(paused, duration: duration)
+            resumeMatch?.checkpoint(position: position, duration: duration,
+                ready: paused && firstFrame && durationKnown && !switching && !buffering && !reserveReport.seeking && !terminalFailure,
+                excluding: localSkip?.segments ?? [])
             forwardState(force: true)
             if firstFrame && !switching { reportAddonPlaying(!paused) }
         case "paused-for-cache":
@@ -526,6 +553,9 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
                     readySource: self.firstFrame && !self.switching && !self.terminalFailure ? self.identity.sourceAttempt : nil))
                 if !self.switching, !self.buffering { self.scrobble.progress(duration: self.duration) }
                 self.syncRenewal()
+                if self.renewer == nil {
+                    self.playbackSpeed?.sampleIfNeeded(cacheKey: self.cacheKey, host: self.currentURL.host)
+                }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
@@ -574,15 +604,26 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         stop()
     }
 
+    private func stopPlaybackObservations() {
+        walkAway?.stop()
+        walkAway = nil
+        playbackSpeed?.finish()
+        playbackSpeed = nil
+    }
+
     func stop() {
         shortcutChanges?.cancel(); shortcutChanges = nil
         guard !stopped else { return }
+        stopPlaybackObservations()
         forYou?.end(.quit, position: position, duration: duration)
         outputDelay = nil
         nextCard.clear()
         stopped = true
         reportAddonPlaying(nil)
         finishTracking()
+        resumeMatch?.checkpoint(position: position, duration: duration,
+            ready: firstFrame && durationKnown && !switching && !buffering && !reserveReport.seeking && !terminalFailure,
+            stopping: true, excluding: localSkip?.segments ?? [])
         startupTask?.cancel()
         eventsTask?.cancel()
         heartbeat?.cancel()
@@ -633,6 +674,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
 
     private func fail(_ message: String) {
         guard !stopped, !terminalFailure else { return }
+        stopPlaybackObservations()
         forYou?.end(truncatedEnd ? .badCopy : .networkError, position: position, duration: duration)
         terminalFailure = true
         finishTracking()

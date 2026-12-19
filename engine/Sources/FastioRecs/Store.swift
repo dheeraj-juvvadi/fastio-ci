@@ -160,6 +160,16 @@ public actor RecsStore {
         try database.save([("music", profile, "current", music)])
     }
 
+    /// A saved, empty import is distinct from a profile that has never opted in.
+    public func musicSignalCount(profile: String) throws -> Int? {
+        let signals: [MusicSignal]? = try database.get("music", profile, "current")
+        return signals?.count
+    }
+
+    public func forgetMusic(profile: String) throws {
+        try database.removeMusic(profile)
+    }
+
     func twins(profile: String, month: String) throws -> [TasteTwin]? {
         try database.get("twins", profile, month)
     }
@@ -514,6 +524,13 @@ private final class Database {
         let rows: [T] = try values("SELECT payload FROM records WHERE kind = ? AND profile = ? AND id = ?",
                                    bindings: [kind, profile, id])
         return rows.first
+    }
+
+    func removeMusic(_ profile: String) throws {
+        try prepared("DELETE FROM records WHERE kind = 'music' AND profile = ? AND id = 'current'") { statement in
+            try bind([profile], to: statement)
+            guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+        }
     }
 
     func enrichmentTitles(limit: Int) throws -> [Title] {

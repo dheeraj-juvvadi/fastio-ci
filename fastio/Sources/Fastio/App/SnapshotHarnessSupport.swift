@@ -157,3 +157,101 @@ extension SnapshotHarness {
         }
     }
 }
+
+// MARK: - Cloud board and connection diagnostics, populated entirely in memory.
+
+@MainActor
+private enum SnapshotCloudData {
+    static let now = Date(timeIntervalSince1970: 1_796_983_560)
+    static func job(_ id: Int, _ title: String, _ status: String, _ size: Int64,
+                    age: TimeInterval, ready: Bool = false) -> LibraryCloudItem {
+        let file = LibraryCloudFile(providerID: "0", name: title + ".mkv", size: size, mime: nil)
+        let activity = CloudActivity(active: !ready, bytes: size, created: now.addingTimeInterval(-age),
+                                     cached: ready ? now.addingTimeInterval(-age + 120) : nil, tags: [])
+        return LibraryCloudItem(kind: .torrent, providerID: String(id), name: title, status: status, ready: ready,
+                                files: ready ? [file] : [], hash: "fixture-\(id)", activity: activity)
+    }
+}
+
+@MainActor
+enum SnapshotCloud {
+    static func root(_ name: String) -> AnyView {
+        precondition(SnapshotHarness.isActive)
+        let settings = DebridSettings(torboxAPIKey: "fixture", cloudLibraryEnabled: true)
+        let scope = CloudLibraryScope(profile: SnapshotHarness.profile.id, settings: settings)
+        let empty = name == "cloud-empty"
+        var active = SnapshotCloudData.job(1, "Project.Hail.Mary.2026.2160p", "downloading", 31_400_000_000, age: 840)
+        active.activity.fraction = 0.47
+        active.activity.speed = 38_200_000
+        active.activity.eta = 436
+        let checking = SnapshotCloudData.job(2, "Sammohanam.2018.1080p", "metaDL", 6_100_000_000, age: 60)
+        var stalled = SnapshotCloudData.job(3, "Sarangapani.Jathakam.2025", "stalled (no seeds)", 18_900_000_000, age: 11_100)
+        stalled.activity.seeds = 0
+        var queued = SnapshotCloudData.job(4, "Chhichhore.2019", "queued", 6_200_000_000, age: 2400)
+        queued.activity.active = false
+        queued.activity.inQueue = true
+        let film = SnapshotCloudData.job(5, "35.Chinna.Katha.Kaadu.2024.1080p", "completed", 9_800_000_000, age: 6900, ready: true)
+        let extras = CloudExtras(account: .available(CloudAccount(plan: 1)), queued: empty ? [] : [queued])
+        let board = CloudBoard(items: empty ? [] : [active, checking, stalled, film], extras: extras,
+                               profile: CloudProfileIndex(CloudProfileMedia()), now: SnapshotCloudData.now)
+        let model = CloudWorkspace(scope: scope, settings: settings, live: false, initial: board)
+        if !empty { model.pick(name == "cloud-active" ? active.id : film.id) }
+        switch name {
+        case "cloud-doctor": model.panel(.doctor)
+        case "cloud-send": model.panel(.send)
+        case "cloud-tidy": model.panel(.tidy)
+        default: break
+        }
+        return AnyView(CloudBrowser(model: model, isSheet: false, close: {}))
+    }
+}
+
+@MainActor
+enum SnapshotConnection {
+    static func root(_ name: String) -> AnyView {
+        precondition(SnapshotHarness.isActive)
+        let calendar = Calendar.current
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 22, minute: 14))!
+        var snapshot = PlaybackSpeedSnapshot()
+        if name != "settings-connection-empty" {
+            let routes = ["nexus-170.apac.tb-cdn.pw", "nexus-68.apac.tb-cdn.pw",
+                          "nexus-42.eu.tb-cdn.pw", "nexus-93.eu.tb-cdn.pw"]
+            // Days before the fixture clock, hour, server index, Mbps, stalls.
+            let rows: [(Int, Int, Int, Double, Int)] = [
+                (6, 11, 0, 172, 0), (6, 20, 1, 168, 0),
+                (5, 15, 0, 181, 0), (5, 18, 0, 176, 0), (5, 20, 1, 170, 0),
+                (4, 16, 1, 161, 0), (4, 19, 0, 188, 0), (3, 17, 1, 164, 0),
+                (3, 21, 1, 171, 0), (2, 12, 2, 61, 3), (2, 16, 3, 74, 2),
+                (2, 20, 1, 166, 0), (1, 14, 0, 178, 0), (1, 16, 0, 182, 0),
+                (1, 21, 0, 169, 0), (0, 10, 1, 152, 0), (0, 16, 0, 177, 0), (0, 20, 2, 96, 2)
+            ]
+            for (index, row) in rows.enumerated() {
+                let server = PlaybackSpeedServer(host: routes[row.2])
+                let day = calendar.date(byAdding: .day, value: -row.0, to: now)!
+                let date = calendar.date(bySettingHour: row.1, minute: (index * 7) % 60, second: 0, of: day)!
+                var play = PlaybackSpeedPlay(id: UUID(), startedAt: date, startupSeconds: 1.5 + 0.1 * Double(index % 9))
+                play.medianMbps = row.3
+                play.samples = 45 + index
+                play.stalls = row.4
+                play.servers = [PlaybackSpeedRate(server: server, mbps: row.3)]
+                play.lastServer = server
+                play.bitrateMbps = 12.6
+                play.minimumAhead = row.4 > 0 ? 0.3 : 77
+                play.targetAhead = 90
+                play.peakConnections = 4
+                play.throttleRemaining = row.4 > 0 ? 4.2 : 0
+                play.budgetRemaining = 0
+                snapshot.plays.insert(play, at: 0)
+            }
+            snapshot.savedCount = snapshot.plays.count
+            if name == "settings-connection-measuring" {
+                let current = PlaybackSpeedPlay(id: UUID(), startedAt: now.addingTimeInterval(-3), startupSeconds: 1.8)
+                snapshot.plays.insert(current, at: 0)
+                snapshot.liveID = current.id
+                snapshot.isPlaying = true
+            }
+        }
+        let fixture = ConnectionLedgerFixture(snapshot: snapshot, now: now, offline: name == "settings-connection-offline")
+        return AnyView(SettingsScreen(initialChapter: .connection).environment(\.connectionLedgerFixture, fixture))
+    }
+}

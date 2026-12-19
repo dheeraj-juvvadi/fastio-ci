@@ -336,7 +336,11 @@ struct DebridSettingsScreen: View {
                     debrid.enabled = true
                 }
                 settings.debrid = debrid
-                if let torboxAccount { self.account = torboxAccount }
+                if let torboxAccount {
+                    self.account = torboxAccount
+                    IntegrationsDebridDiagnostics.shared.validated(torboxAccount,
+                        scope: CloudLibraryScope(profile: profileID, settings: debrid))
+                }
                 let plan = torboxAccount?.planName ?? provider.displayName
                 validation = .success("Connected to \(plan)")
             } catch {
@@ -355,6 +359,9 @@ struct DebridSettingsScreen: View {
         debrid.setAPIKey("", for: provider.id)
         if debrid.providerID == provider.id { debrid.enabled = false }
         settings.debrid = debrid
-        if provider.id == "torbox" { account = nil }
+        if provider.id == "torbox" {
+            account = nil
+            if let id = settings.activeProfileID { IntegrationsDebridDiagnostics.shared.clear(profile: id) }
+        }
     }
 }

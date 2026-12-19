@@ -43,9 +43,9 @@ struct HomeSpotlightFacts: Equatable, Sendable {
     /// metadata Home keeps for Continue watching and this profile's history.
     /// No network request is made for a Spotlight card.
     static func from(card: RecsPage.Card, known: [MediaItem], history: [WatchHistoryEntry],
-                     now: Date = Date()) -> HomeSpotlightFacts {
+                     now: Date = Date(), identities: ForYouSpotlightIdentity = .init()) -> HomeSpotlightFacts {
         let match = known.first { item in
-            guard item.tmdbID == card.id.tmdb else { return false }
+            guard identities.title(item.id, type: item.type) == card.id else { return false }
             return card.id.kind == .movie ? item.type == .movie : item.type == .series || item.type == .tv
         }
         var facts = HomeSpotlightFacts(backdrop: (card.backdrop ?? match?.background).flatMap(URL.init(string:)))
@@ -62,7 +62,7 @@ struct HomeSpotlightFacts: Equatable, Sendable {
                       let date = card.episodeRelease, date <= now, now.timeIntervalSince(date) <= 14 * 86_400,
                       !history.contains(where: { entry in
                           guard entry.mediaType == "series" || entry.mediaType == "tv",
-                                entry.itemID == card.mediaItem.id || entry.itemID == match?.id,
+                                identities.title(entry.itemID, type: .series) == card.id,
                                 let s = entry.season, let e = entry.episode else { return false }
                           return (s, e) >= (season, episode)
                       }) else { return facts }
@@ -76,15 +76,21 @@ struct HomeSpotlightFacts: Equatable, Sendable {
         guard let match else { return facts }
         facts.logo = match.logo.flatMap(URL.init(string:))
         facts.isAnime = (match.genres ?? []).contains { $0.caseInsensitiveCompare("Anime") == .orderedSame }
-        facts.newEpisode = newEpisode(for: match, history: history, now: now)
+        facts.newEpisode = newEpisode(for: match, history: history, now: now, identities: identities)
         return facts
     }
 
     /// The first episode after the furthest one watched, if it was released
     /// within the last fortnight.
-    static func newEpisode(for item: MediaItem, history: [WatchHistoryEntry], now: Date) -> Episode? {
+    static func newEpisode(for item: MediaItem, history: [WatchHistoryEntry], now: Date,
+                           identities: ForYouSpotlightIdentity = .init()) -> Episode? {
         guard item.type == .series || item.type == .tv else { return nil }
-        let watched = history.filter { $0.itemID == item.id && $0.season != nil && $0.episode != nil }
+        let resolved = identities.title(item.id, type: .series)
+        let watched = history.lazy.filter { row in
+            guard row.mediaType == "series" || row.mediaType == "tv",
+                  row.season != nil, row.episode != nil else { return false }
+            return row.itemID == item.id || (resolved != nil && identities.title(row.itemID, type: .series) == resolved)
+        }
         guard let furthest = watched.max(by: { ($0.season ?? 0, $0.episode ?? 0) < ($1.season ?? 0, $1.episode ?? 0) }),
               let next = HomeHeroProgress.nextEpisode(after: furthest, in: item),
               let season = next.season, let episode = next.episode,

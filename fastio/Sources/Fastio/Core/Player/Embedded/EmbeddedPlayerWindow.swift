@@ -22,12 +22,14 @@ final class EmbeddedPlayerWindowController: NSObject {
     /// True while the macOS system PiP window (not the fallback panel) shows the video.
     var isSystemPictureInPicture: Bool { systemPiP?.isActive == true }
     private var wasFullscreen = false
+    private(set) var theater: TheaterWindowSession?
     private var hidToolbar = false
     var onClose: (() -> Void)?
 
     var isVisible: Bool { overlay != nil }
 
-    func present(mpv: EmbeddedMPV, title: String, captions: PlayerCaptionChoices? = nil) {
+    func present(mpv: EmbeddedMPV, title: String, captions: PlayerCaptionChoices? = nil,
+                 sessionID: UUID, profileID: UUID?) {
         if let overlay, self.mpv === mpv, let hostWindow {
             overlay.sleepTimer.cancel()
             overlay.title = title
@@ -65,6 +67,10 @@ final class EmbeddedPlayerWindowController: NSObject {
         mpv.onFullscreenChanged = { [weak self] fullscreen in self?.mpvReportedFullscreen(fullscreen) }
         pushFullscreen(window.styleMask.contains(.fullScreen))
         installMonitors(for: window)
+        theater = ownedWindow == nil
+            ? TheaterWindowSession(window: window, sessionID: sessionID, profileID: profileID,
+                                   preference: \.theaterMode)
+            : nil
     }
 
     /// Called by the session; does not call `onClose`.
@@ -74,6 +80,7 @@ final class EmbeddedPlayerWindowController: NSObject {
     func setPictureInPicture(_ enabled: Bool) -> Bool {
         guard let overlay, let hostWindow, let mpv else { return false }
         if enabled == isPictureInPicture { return true }
+        if enabled { theater?.finish() }
         if enabled, SystemPictureInPicture.isSupported, !IsolatedRun.isActive,
            SystemPictureInPicture.validGeometry(overlay.playerView.frame) {
             _ = overlay.dismissMenu()
@@ -208,6 +215,7 @@ final class EmbeddedPlayerWindowController: NSObject {
     func setFullscreen(_ fullscreen: Bool) {
         guard let hostWindow else { return }
         guard fullscreen != hostWindow.styleMask.contains(.fullScreen) else { return }
+        theater?.relinquish()
         hostWindow.toggleFullScreen(nil)
     }
 
@@ -251,7 +259,9 @@ final class EmbeddedPlayerWindowController: NSObject {
         mpv?.onFullscreenChanged = nil
         mpv = nil
         awaitingEcho = nil
-        if let hostWindow, ownedWindow == nil, !wasFullscreen,
+        if let theater {
+            theater.finish()
+        } else if let hostWindow, ownedWindow == nil, !wasFullscreen,
            hostWindow.styleMask.contains(.fullScreen) {
             hostWindow.toggleFullScreen(nil)
         }
@@ -268,7 +278,10 @@ final class EmbeddedPlayerWindowController: NSObject {
         }
         watch(NSWindow.didEnterFullScreenNotification, on: window) { $0.pushFullscreen(true) }
         watch(NSWindow.didExitFullScreenNotification, on: window) { $0.pushFullscreen(false) }
-        watch(NSWindow.willCloseNotification, on: window) { $0.closeFromUser() }
+        watch(NSWindow.willCloseNotification, on: window) {
+            $0.theater?.relinquish()
+            $0.closeFromUser()
+        }
     }
 
     private func watch(_ name: Notification.Name, on window: NSWindow,

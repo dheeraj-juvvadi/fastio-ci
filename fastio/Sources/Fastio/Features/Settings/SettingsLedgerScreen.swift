@@ -58,6 +58,12 @@ struct SettingsScreen: View {
                             .padding(.bottom, 32)
                     }
                         .scrollIndicators(.hidden)
+                } else if !searchOpen && !showingChanges && chapter == .connection {
+                    ConnectionLedgerView(profileID: settings.activeProfileID, width: width) {
+                        navigate(.playback, .buffer)
+                    }
+                } else if !searchOpen && !showingChanges && chapter == .route(.integrations) {
+                    IntegrationsWorkspace(width: width, rowWidth: rowWidth, gap: gap) { ledger(width: $0) }
                 } else {
                     HStack(alignment: .top, spacing: gap) {
                         ledger(width: rowWidth)
@@ -347,7 +353,11 @@ struct SettingsScreen: View {
         case .meta: MetaScreenSettingsScreen(onBack: {})
         case .downloads: DownloadsScreen()
         case .profiles: ProfilesScreen()
-        case .integrations: IntegrationsSettingsScreen(onBack: {}, onOpenDebrid: { open(.debrid) })
+        case .integrations:
+            IntegrationsSettingsScreen(onBack: {}, onOpenDebrid: { open(.debrid) },
+                onOpenTracking: { open(.tracking, target: $0) },
+                onOpenNextEpisode: { navigate(.playback, .nextEpisode) },
+                scrobbleControls: true)
         case .tracking: TrackingSettingsView(onBack: {})
         case .notifications: NotificationSettingsScreen(onBack: {})
         case .privacy: privacy
@@ -627,6 +637,7 @@ struct SettingsScreen: View {
 
     private func open(_ entry: SettingsSearchEntry) {
         if entry.id == "live-tv" { navigate(.sources, .liveTV) }
+        else if entry.id == "connection" { navigate(.sources, .connection) }
         else if entry.id == "switch-profile" { open(.profiles); showingProfileSwitcher = true }
         else if entry.presentsAccount {
             navigate(.accounts, ["Sign Out", "Delete account", "Delete Account"].contains(entry.targetTitle) ? .leave : .account,

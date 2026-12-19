@@ -72,7 +72,12 @@ enum SnapshotHarness {
             "details-movie-scrolled", "details-movie-cast", "details-movie-info", "details-series", "entity-catalog",
             "home-scrolled", "party", "party-entry", "party-chat", "stats", "stats-year", "stats-empty", "home-rail-raised", "home-flight", "art-states", "poster-depth", "poster-hover-preview", "addon-activity-review", "language-picker", "trakt-auth", "pin-entry", "profile-editor",
             "stream-info", "home-shuffle", "player-subtitles", "player-audio", "player-speed",
-            "settings-overview", "home-gallery", "home-gallery-scrolled", "settings-home-gallery"
+            "settings-overview", "home-gallery", "home-gallery-scrolled", "settings-home-gallery",
+            "profiles-pin", "profiles-compact", "profiles-short", "profiles-six",
+            "settings-connection", "settings-connection-empty", "settings-connection-measuring", "settings-connection-offline",
+            "settings-integrations-letterboxd", "settings-integrations-moctale",
+            "onboard-1", "onboard-2", "onboard-3", "onboard-4",
+            "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty"
         ] + liveTVRoutes
 
         /// Guide A fixture states (`LiveTVPreviewFixture`) plus two failure
@@ -86,7 +91,12 @@ enum SnapshotHarness {
         /// (< 760) layout appears. Capture `live-tv` at 1024x680 for the
         /// smallest real window.
         static func captureSize(for name: String, requested: CGSize) -> CGSize {
-            name == "live-tv-narrow" ? CGSize(width: 760, height: requested.height) : requested
+            switch name {
+            case "live-tv-narrow": CGSize(width: 760, height: requested.height)
+            case "profiles-compact": CGSize(width: 390, height: 844)
+            case "profiles-short": CGSize(width: 1024, height: 540)
+            default: requested
+            }
         }
     }
 
@@ -209,7 +219,10 @@ extension SnapshotHarness {
             home.heroStyle = style
         }
         data.home = home
-        let profiles = [profile, Profile(name: "Sam", avatarEmoji: "🌙", avatarColorHex: "#3949AB")]
+        let profiles = [profile, Profile(name: "Mira", avatarEmoji: "🌙", avatarColorHex: "#D81B60",
+                                         pin: String(repeating: "1", count: 4)),
+                        Profile(name: "Nani", avatarEmoji: "🚀", avatarColorHex: "#43A047"),
+                        Profile(name: "Guest", avatarEmoji: "🎧", avatarColorHex: "#3949AB")]
         let document = AppData(profiles: profiles, activeProfileID: profile.id,
                                perProfile: [profile.id.uuidString: data])
         let encoder = JSONEncoder()
@@ -498,6 +511,12 @@ extension SnapshotHarness {
     /// Returns the fraction of the frame left fully transparent, or nil when
     /// the route writes no single frame.
     @MainActor private static func capture(_ name: String, directory: URL, size: CGSize) async throws -> Double? {
+        let originalProfiles = Settings.shared.profiles
+        if name == "profiles-six" {
+            Settings.shared.profiles += [Profile(name: "Alexandra Fernandes", avatarEmoji: "🎯"),
+                                         Profile(name: "Satya Prakash", avatarEmoji: "⭐️")]
+        }
+        defer { if name == "profiles-six" { Settings.shared.profiles = originalProfiles } }
         if name == "window-resize" {
             try await measureWindowResize(in: directory)
             return nil
@@ -595,7 +614,14 @@ extension SnapshotHarness {
         guard hosting.bounds.size == size else {
             throw Failure(message: "Capture size was \(hosting.bounds.width)x\(hosting.bounds.height); expected \(size.width)x\(size.height).")
         }
-        let frame = try bitmap(hosting)
+        var frame = try bitmap(hosting)
+        var captureMethod = "AppKit"
+        if Coverage.transparentFraction(frame) > Coverage.tolerance,
+           let layerFrame = try layerBitmap(hosting),
+           Coverage.transparentFraction(layerFrame) < Coverage.transparentFraction(frame) {
+            frame = layerFrame
+            captureMethod = "Core Animation"
+        }
         guard let data = frame.representation(using: .png, properties: [:]) else {
             throw Failure(message: "Could not encode the PNG.")
         }
@@ -603,6 +629,7 @@ extension SnapshotHarness {
         let missing = Coverage.transparentFraction(frame)
         var report = "transparent \(Coverage.percent(missing)) of sampled pixels (tolerance \(Coverage.percent(Coverage.tolerance)))\n"
             + "size \(Int(size.width))x\(Int(size.height)) pt @2x\n"
+        report += "renderer \(captureMethod)\n"
         if flatControls { report += "FASTIO_SNAPSHOT_FLAT_CONTROLS=1: glass controls drawn flat (diagnostic, not production)\n" }
         report += "views: " + Coverage.viewClasses(hosting) + "\n"
         try report.write(to: directory.appendingPathComponent("\(name).coverage.txt"), atomically: true, encoding: .utf8)
@@ -637,13 +664,34 @@ extension SnapshotHarness {
         return data
     }
 
-    @MainActor private static func bitmap(_ view: NSView) throws -> NSBitmapImageRep {
+    /// cacheDisplay can omit composited SwiftUI scroll layers, including the
+    /// canvas. Try the same window's real layer tree without filling holes or
+    /// changing the coverage threshold. Never capture a display or another app.
+    @MainActor private static func layerBitmap(_ view: NSView) throws -> NSBitmapImageRep? {
+        guard let layer = view.layer else { return nil }
+        layer.layoutIfNeeded()
+        layer.displayIfNeeded()
+        let frame = try allocateBitmap(view)
+        guard let graphics = NSGraphicsContext(bitmapImageRep: frame) else { return nil }
+        let context = graphics.cgContext
+        context.clear(view.bounds)
+        layer.render(in: context)
+        graphics.flushGraphics()
+        return frame
+    }
+
+    @MainActor private static func allocateBitmap(_ view: NSView) throws -> NSBitmapImageRep {
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
             throw Failure(message: "Could not allocate the 2x bitmap.")
         }
         bitmap.size = view.bounds.size
+        return bitmap
+    }
+
+    @MainActor private static func bitmap(_ view: NSView) throws -> NSBitmapImageRep {
+        let bitmap = try allocateBitmap(view)
         view.cacheDisplay(in: view.bounds, to: bitmap)
         return bitmap
     }
@@ -698,7 +746,7 @@ extension SnapshotHarness {
         case "search", "search-query": return .search
         case "movies": return .movies
         case "series": return .series
-        case "library": return .library
+        case "library", "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty": return .library
         case "downloads": return .downloads
         case "stats", "stats-year", "stats-empty": return .stats
         case "party", "party-entry": return .party
@@ -745,13 +793,30 @@ extension SnapshotHarness {
             return AnyView(TMDBEntityCatalogScreen(catalog: TMDBEntityCatalog(entity: MetaCompany(id: 923,
                 name: "Legendary Pictures", logoPath: nil, country: "US"), kind: .company),
                 initialMedia: .movie, onClose: {}))
-        case "profiles": return AnyView(ProfilesScreen(onSelect: {}))
+        case "onboard-1": return AnyView(OnboardingSnapshot(step: .account))
+        case "onboard-2": return AnyView(OnboardingSnapshot(step: .profile))
+        case "onboard-3": return AnyView(OnboardingSnapshot(step: .sources))
+        case "onboard-4": return AnyView(OnboardingSnapshot(step: .tracking))
+        case "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty":
+            return SnapshotCloud.root(name)
+        case "profiles", "profiles-compact", "profiles-short", "profiles-six":
+            return AnyView(ProfilesScreen(onSelect: {}))
+        case "profiles-pin":
+            var picker = ProfilePickerState()
+            let profiles = Settings.shared.profiles
+            guard let protected = profiles.first(where: \.isLocked) else {
+                throw Failure(message: "Missing protected profile fixture.")
+            }
+            _ = picker.choose(.profile(protected.id), in: profiles)
+            return AnyView(ProfilePickerView(state: .constant(picker), perform: { _ in }))
         case "profile-switcher": return AnyView(ProfileSwitcherSheet(onManage: {}, onOpenAccount: {}))
         case "app-gate": return AnyView(AppGateView())
         case "person": return AnyView(PersonDetailScreen(personID: 1190668))
         case "catalog-grid":
-            return AnyView(CatalogGridScreen(section: HomeCatalogSection(
-                id: "snapshot-movies", title: "Featured movies.", addon: addon, catalog: catalog)))
+            guard let section = HomeCatalogSection.sections(addons: [addon]).first(where: { $0.catalog.type == "movie" }) else {
+                throw Failure(message: "Missing catalog fixture.")
+            }
+            return AnyView(CatalogGridScreen(section: section))
         case "addon-activity-review":
             let tracker = InstalledAddon(name: "Activity tracker", manifestURL: "https://tracker.example.invalid/manifest.json",
                 manifest: AddonManifest(id: "fixture.tracker", name: "Activity tracker", types: ["movie", "series"],
@@ -785,6 +850,7 @@ extension SnapshotHarness {
     }
 
     @MainActor private static func settingsRoot(_ name: String) throws -> AnyView {
+        if name.hasPrefix("settings-connection") { return SnapshotConnection.root(name) }
         let route: SettingsRoute
         switch name {
         case "settings-playback": route = .playback
@@ -794,6 +860,12 @@ extension SnapshotHarness {
         case "settings-profiles": route = .profiles
         case "settings-notifications": route = .notifications
         case "settings-integrations": route = .integrations
+        case "settings-integrations-letterboxd":
+            return AnyView(SettingsScreen(initialRoute: .integrations)
+                .environment(\.integrationsInitialPanel, .letterboxd))
+        case "settings-integrations-moctale":
+            return AnyView(SettingsScreen(initialRoute: .integrations)
+                .environment(\.integrationsInitialPanel, .moctale))
         case "settings-privacy": route = .privacy
         case "settings-about": route = .about
         case "settings-debrid": route = .debrid

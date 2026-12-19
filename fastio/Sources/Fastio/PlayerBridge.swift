@@ -82,6 +82,9 @@ struct PlaybackIdentity: Equatable, Sendable, Identifiable {
     /// The provider's byte size of the resolved file, kept on every link a
     /// renewal or recovery stores for it. Never the addon's advertised size.
     var debridFileBytes: Int64? = nil
+    /// A manual source choice can align a different copy to the saved scene.
+    /// Startup retries, quick starts and party playback carry no permission.
+    var resumeMatchProfile: UUID? = nil
 
     var key: String { WatchHistory.key(itemID: itemID, season: season, episode: episode) }
     var id: String { key }
@@ -208,6 +211,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         startFromBeginning: Bool = false,
         resumeOverride: Bool? = nil,
         replacementPosition: Double? = nil,
+        resumeMatchProfile: UUID? = nil,
         timeline: PlaybackTimeline? = nil,
         quickStart: (stream: Stream, source: PlaybackSource?)? = nil,
         startupFallback: StartupFallback? = nil,
@@ -216,6 +220,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     ) {
         let activityID = videoID ?? (episode == nil && source?.episode == nil ? itemID : nil)
         func configureCaptions(_ identity: inout PlaybackIdentity, for stream: Stream, releaseHints: Bool = true) {
+            identity.resumeMatchProfile = resumeMatchProfile
             identity.sourceAttempt = PlaybackSourceAttempt(stream, scope: .current)
             identity.releaseGroup = releaseHints ? EpisodeReleaseGroup(stream: stream, provider: source?.providerID) : nil
             identity.cloudCaptions = releaseHints ? cloudCaptions : nil
@@ -276,9 +281,10 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         // Local files have one policy regardless of remote-player preferences:
         // in-app decoding, no provider resolution, warming or source upgrade.
         if let localURL {
-            let identity = makeIdentity(itemID: itemID, mediaType: mediaType, poster: poster,
+            var identity = makeIdentity(itemID: itemID, mediaType: mediaType, poster: poster,
                 season: season, episode: episode, title: title, source: source,
                 startFromBeginning: startFromBeginning, resumeOverride: resumeOverride, originalLanguage: originalLanguage, replacementPosition: replacementPosition)
+            identity.resumeMatchProfile = resumeMatchProfile
             beginPlayback(identity: identity)
             startDaemon(url: localURL.absoluteString, identity: identity, source: nil,
                 torrentID: nil, fileID: nil, torboxKey: "", originProxy: nil, sourceHint: nil)

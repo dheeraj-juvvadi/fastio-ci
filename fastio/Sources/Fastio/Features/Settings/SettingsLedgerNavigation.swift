@@ -11,7 +11,7 @@ enum SettingsArea: String, CaseIterable, Identifiable {
         switch self {
         case .overview: []
         case .sources: [.route(.debrid), .route(.addons), .route(.streams), .route(.mediaServers),
-                        .route(.plugins), .route(.skipSources), .liveTV]
+                        .route(.plugins), .route(.skipSources), .connection, .liveTV]
         case .playback: [.start, .quality, .buffer, .skip, .nextEpisode, .torrents, .keyboard, .route(.downloads)]
         case .subtitles: [.style, .languages, .audio]
         case .appearance: [.route(.appearance), .route(.home), .route(.continueWatching), .route(.posters), .route(.meta)]
@@ -38,7 +38,7 @@ enum SettingsChapter: Hashable, Identifiable {
     case route(SettingsRoute)
     case start, quality, buffer, skip, nextEpisode, torrents, keyboard
     case style, languages, audio
-    case account, leave, liveTV
+    case account, leave, connection, liveTV
 
     var id: Self { self }
     var area: SettingsArea {
@@ -64,6 +64,7 @@ enum SettingsChapter: Hashable, Identifiable {
         case .audio: "Audio"
         case .account: "Nuvio account"
         case .leave: "Leave"
+        case .connection: "Connection"
         case .liveTV: "Live TV"
         }
     }

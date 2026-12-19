@@ -242,6 +242,7 @@ import AppKit
     }
 
     private func apply(_ next: CloudBoard, samples: [String]) {
+        if current { IntegrationsDebridDiagnostics.shared.observed(next, scope: scope) }
         var nextSpeeds = speeds.filter { next.byID[$0.key]?.occupiesSlot == true }
         for id in samples {
             guard let speed = next.byID[id]?.item.activity.speed else { continue }

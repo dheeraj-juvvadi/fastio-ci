@@ -6604,6 +6604,10 @@ fn complete_block(block: u64, length: usize, total: u64) -> bool {
 }
 
 #[cfg(test)]
+#[path = "renewal_handover_tests.rs"]
+mod renewal_handover_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};

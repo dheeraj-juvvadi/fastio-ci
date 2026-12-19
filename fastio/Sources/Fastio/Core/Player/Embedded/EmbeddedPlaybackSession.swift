@@ -51,6 +51,13 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var lastRecoveryPoll = -Double.infinity
     private var position: Double
     private var duration: Double
+    private var walkAway: WalkAwayPause?
+    private var playbackSpeed: PlaybackSpeedSession?
+    private lazy var resumeMatch = ResumeMatchSession(
+        identity: identity, profileID: profileID,
+        source: hooks.events == nil && upgrade == nil
+            ? SeekAudioInput(url: currentURL, cacheKey: usesDirectPlayer ? nil : cacheKey) : nil
+    )
     private lazy var scrobble = PlaybackScrobbleSession(
         identity: identity, profileID: profileID, sendToTrackers: hooks.events == nil
     )
@@ -214,6 +221,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             onState(.buffering)
             return
         }
+        walkAway = WalkAwayPause(player: self, sessionID: sessionID, profileID: profileID,
+                                  preference: \.pauseOnLockOrDisplaySleep)
+        if !usesDirectPlayer && !startLink.isFileURL { playbackSpeed = PlaybackSpeedSession(profileID: profileID) }
         guard EmbeddedMPV.isAvailable() else {
             fail("This build could not load libmpv. Install mpv with Homebrew or use the external player.")
             return
@@ -233,7 +243,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             Task { @MainActor in self?.finishCleanlyFromPlayer() }
         }
         let captions = PlayerCaptionChoices(identity: identity, settings: Settings.shared)
-        EmbeddedPlayerWindowController.shared.present(mpv: player, title: identity.title, captions: captions)
+        EmbeddedPlayerWindowController.shared.present(mpv: player, title: identity.title, captions: captions,
+                                                       sessionID: sessionID, profileID: profileID)
         EmbeddedPlayerWindowController.shared.onClose = { [weak self] in
             Task { @MainActor in self?.finishCleanlyFromPlayer() }
         }
@@ -250,6 +261,16 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             guard let self else { return }
             await self.load()
         }
+    }
+
+    /// Check the saved scene only for the user's explicit replacement before
+    /// starting the player. Never issue a late seek to correct a live stream.
+    private func alignInitialPosition() async {
+        guard let profile = identity.resumeMatchProfile, let resumeMatch else { return }
+        let aligned = await resumeMatch.adjusted(position, explicitlySelectedBy: profile,
+                                                  excluding: localSkip?.segments ?? [])
+        guard !stopped, !terminalFailure, !Task.isCancelled, !opened, profile == Settings.shared.activeProfileID else { return }
+        position = aligned
     }
 
     private func load() async {
@@ -286,6 +307,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         timeline?.record("renderer ready")
         timeline?.record(usesDirectPlayer ? "embedded direct" : "nvp open")
         if usesDirectPlayer {
+            await alignInitialPosition()
+            guard !stopped, !terminalFailure, !Task.isCancelled else { return }
             opened = true
             timeline?.record("loadfile submitted direct")
             player.loadFile(url: currentURL.absoluteString, start: position)
@@ -318,6 +341,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         }
         guard !stopped, !Task.isCancelled else { return }
         guard let proxy else { fail("The cache did not finish preparing this source."); return }
+        await alignInitialPosition()
+        guard !stopped, !terminalFailure, !Task.isCancelled else { return }
         opened = true
         currentURL = proxy
         timeline?.record("proxy URL ready (not media bytes)")
@@ -415,6 +440,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             observeLocalSkip()
             if startupProgress.observe(position: number, playing: firstFrame && !paused && !buffering) {
                 timeline?.record("playback clock advancing (not display proof)")
+                if hooks.events == nil, !switching, !seeking, mpv != nil {
+                    EmbeddedPlayerWindowController.shared.theater?.playbackBegan(sessionID: sessionID)
+                }
             }
         case "demuxer-cache-duration":
             reserveReport.observe(value as? Double)
@@ -447,6 +475,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             forwardState(force: true)
             if paused { clearRecovery() }
             scrobble.pauseChanged(paused, duration: duration)
+            resumeMatch?.checkpoint(position: position, duration: duration,
+                ready: paused && firstFrame && durationKnown && !switching && !buffering && !seeking && !terminalFailure,
+                excluding: localSkip?.segments ?? [])
             if firstFrame && !switching { reportAddonPlaying(!paused) }
             syncLinkRenewal()
         case "paused-for-cache":
@@ -1010,9 +1041,12 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     }
 
     private func syncLinkRenewal() {
-        linkRenewer?.update(LinkRenewalActivity(
-            ready: opened && firstFrame && !switching && upgraded == renewingUpgrade && !terminalFailure && !stopped,
-            paused: paused, seeking: seeking, buffering: buffering))
+        let canMeasure = opened && firstFrame && !switching && !terminalFailure && !stopped
+        var state = LinkRenewalActivity(ready: canMeasure && upgraded == renewingUpgrade,
+                                        paused: paused, seeking: seeking, buffering: buffering)
+        linkRenewer?.update(state)
+        state.ready = canMeasure
+        playbackSpeed?.update(state, renewer: linkRenewer)
     }
 
     private func stopLinkRenewal() {
@@ -1158,6 +1192,10 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                 forYou?.sample(position: position, duration: duration, paused: paused, buffering: buffering,
                                ready: firstFrame && !switching && !terminalFailure)
                 syncLinkRenewal()
+                if linkRenewer == nil {
+                    playbackSpeed?.sampleIfNeeded(cacheKey: upgraded ? (upgrade?.cacheKey ?? cacheKey) : cacheKey,
+                                                  host: upgraded ? nil : startLink.host)
+                }
                 onTelemetry(PlaybackTelemetry(sessionID: sessionID, itemID: identity.itemID,
                     mediaType: identity.mediaType.rawValue, title: identity.title,
                     poster: identity.poster, season: identity.season, episode: identity.episode,
@@ -1276,9 +1314,17 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         stop()
     }
 
+    private func stopPlaybackObservations() {
+        walkAway?.stop()
+        walkAway = nil
+        playbackSpeed?.finish()
+        playbackSpeed = nil
+    }
+
     func stop() {
         shortcutChanges?.cancel(); shortcutChanges = nil
         guard !stopped else { return }
+        stopPlaybackObservations()
         forYou?.end(.quit, position: position, duration: duration)
         outputDelay = nil
         nextCard.clear()
@@ -1286,6 +1332,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         releaseScenePreviews()
         reportAddonPlaying(nil)
         finishTracking()
+        resumeMatch?.checkpoint(position: position, duration: duration,
+            ready: firstFrame && durationKnown && !switching && !buffering && !seeking && !terminalFailure,
+            stopping: true, excluding: localSkip?.segments ?? [])
         startupTask?.cancel()
         startupDeadline?.cancel()
         upgradeTask?.cancel()

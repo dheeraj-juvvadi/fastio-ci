@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: fastio-public-${{ github.ref }}
-  cancel-in-progress: true
+  group: fastio-mac-verification-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   core:
@@ -92,9 +92,17 @@ jobs:
           NSUnbufferedIO: 'YES'
         run: |
           set -euo pipefail
-          focus='BrowseRowPerformance|CloudV2|DetailsCodex|EpisodeAutomation|ForYouSpotlight|ForYouAvailability|GalleryTrack|HomeHeroStyle|HomeSettingsIntegration|LibraryPosterWall|LiveTVStartup|ProfilePicker|RecsCodex|ScrobbleCodex|SeekAudio|SpotlightBridgeIntegration'
+          focus='BrowseRowPerformance|CloudV2|DetailsCodex|EpisodeAutomation|ForYouSpotlight|ForYouAvailability|GalleryTrack|HomeHeroStyle|HomeSettingsIntegration|LibraryPosterWall|LiveTVStartup|ProfilePicker|RecsCodex|ScrobbleCodex|SeekAudio|SpotlightBridgeIntegration|ConnectionLedger|ExactMirrorHandover|Integrations|MusicLibrary|Onboarding|PhoneRemote|PlaybackSpeed|ResumeMatch|WalkAway|SnapshotHarnessRoute|SettingsLedger|SettingsPrivacySearch|Theater|RegionChoice|MusicExport'
           echo "FOCUS=$focus" >> "$GITHUB_ENV"
-          swift test --package-path fastio --skip-build -j 3 --filter "$focus" 2>&1 | tee "$RUNNER_TEMP/fastio-focus.log"
+          screens='InstantSearchTests|LibraryStoreSaveTests|LiveTVPlaybackTests|LiveTVResponsivenessTests|LiveTVPlayerRetirementTests|LiveTVLineupRefreshTests|LiveTVTests|SourcePanelPerformanceTests'
+          echo "SCREENS=$screens" >> "$GITHUB_ENV"
+          python3 -I .github/scripts/check_mac.py focus --filter "$focus"
+      - name: Check search, library, sources and live video
+        if: always() && !cancelled() && steps.features.outcome != 'skipped'
+        timeout-minutes: 8
+        env:
+          NSUnbufferedIO: 'YES'
+        run: python3 -I .github/scripts/check_mac.py screens --filter "$SCREENS" --skip "$FOCUS"
       - name: Run the remaining macOS tests
         if: always() && !cancelled() && steps.features.outcome != 'skipped'
         timeout-minutes: 20
@@ -102,11 +110,11 @@ jobs:
           NSUnbufferedIO: 'YES'
         run: |
           set -euo pipefail
-          swift test --package-path fastio --skip-build -j 3 --skip "$FOCUS" 2>&1 | tee "$RUNNER_TEMP/fastio-test.log"
+          python3 -I .github/scripts/check_mac.py test --skip "$FOCUS|$SCREENS"
       - name: Summarize test results
         if: always()
         run: |
-          for suite in focus test; do
+          for suite in focus screens test; do
             file="$RUNNER_TEMP/fastio-$suite.log"
             if [[ -f "$file" ]]; then
               echo "### $suite" >> "$GITHUB_STEP_SUMMARY"

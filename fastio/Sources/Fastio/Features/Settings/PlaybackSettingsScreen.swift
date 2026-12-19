@@ -213,6 +213,8 @@ struct PlaybackSettingsScreen: View {
                     subtitle: "Use the app's built-in libmpv window instead of a separate player process.",
                     isOn: field(\.embeddedPlayerEnabled)
                 )
+                TheaterSettingsRow(isOn: field(\.theaterMode))
+                PhoneRemoteSettingsRow()
                 SettingsSwitchRow(
                     title: "Use external player",
                     subtitle: "Open the resolved link in the default system player.",
@@ -222,6 +224,11 @@ struct PlaybackSettingsScreen: View {
                     title: "Always resume",
                     subtitle: "Continue from the last saved position.",
                     isOn: field(\.alwaysResume)
+                )
+                SettingsSwitchRow(
+                    title: "Pause on lock or display sleep",
+                    subtitle: "Playback stays paused when you return.",
+                    isOn: field(\.pauseOnLockOrDisplaySleep)
                 )
                 if ledger == nil {
                     SettingsSwitchRow(

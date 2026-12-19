@@ -34,6 +34,7 @@ struct FastioApp: App {
             Task { @MainActor in await SnapshotHarness.run() }
             return
         }
+        OnboardingLaunch.shared.prepare()
         FontRegistrar.registerBundledFonts()
         // Cache readiness is independent of account discovery. A slow discovery
         // response must not delay warming the daemon for the first Play click.

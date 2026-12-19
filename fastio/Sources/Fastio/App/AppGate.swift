@@ -10,6 +10,7 @@ import SwiftUI
 
 struct AppGateView: View {
     @ObservedObject private var auth = AuthStore.shared
+    @ObservedObject private var onboarding = OnboardingLaunch.shared
     @ObservedObject private var settings = Settings.shared
 
     @ObservedObject private var appearance = AppearanceStore.shared
@@ -21,11 +22,12 @@ struct AppGateView: View {
     private var titleProfile: UUID? { stage == .main ? settings.activeProfileID : nil }
 
     private enum Stage {
-        case loading, auth, profiles, main
+        case loading, onboarding, auth, profiles, main
     }
 
     private var stage: Stage {
         if offline { return autoProfile == nil ? .profiles : .main }
+        if onboarding.isPresented && auth.state != .loading { return .onboarding }
         switch auth.state {
         case .loading: return .loading
         case .unauthenticated: return .auth
@@ -51,6 +53,7 @@ struct AppGateView: View {
         Group {
             switch stage {
             case .loading: loadingView
+            case .onboarding: OnboardingScreen(onFinish: onboarding.finish)
             case .auth: authView
             case .profiles: profilePicker
             case .main:
