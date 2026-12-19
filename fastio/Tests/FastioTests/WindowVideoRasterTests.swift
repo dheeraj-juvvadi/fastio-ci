@@ -35,6 +35,21 @@ final class WindowVideoRasterTests: XCTestCase {
         for gamma in ["pq", "hlg", "unknown", ""] { XCTAssertNil(raster(gamma: gamma)) }
     }
 
+    func testEarlyTrackHintRequiresUnambiguousStandardAVC() {
+        func hint(width: Int64 = 1920, height: Int64 = 1080, par: Double = 1, rotation: Int64 = 0,
+                  profile: String = "Constrained Baseline") -> WindowVideoRaster? {
+            WindowVideoRaster(avcWidth: width, height: height, pixelAspect: par, rotation: rotation, profile: profile)
+        }
+        XCTAssertNotNil(hint())
+        XCTAssertNotNil(hint(width: 1280, height: 720, profile: "Main"))
+        XCTAssertNil(hint(width: 3840))
+        XCTAssertNil(hint(height: 1200))
+        XCTAssertNil(hint(width: 0))
+        XCTAssertNil(hint(par: 1.33))
+        XCTAssertNil(hint(rotation: 90))
+        XCTAssertNil(hint(profile: "High 10"))
+    }
+
     func testRenditionChangesAndRetirementCannotLeaveAStalePresentationSize() {
         var state = Sink.State(width: 2880, height: 1800)
         state.setWindowSource(raster())

@@ -119,6 +119,24 @@ final class EmbeddedStartupTests: XCTestCase {
         XCTAssertEqual(recovered, .started)
     }
 
+    func testListenerCreatedDuringCancelledStartupDoesNotLeaveAStaleSocket() async throws {
+        let folder = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("media").path
+        let outgoing = EmbeddedIPCStartup()
+        let started = await outgoing.run { outgoing.prepare(path) ? .started : .failed }
+        XCTAssertEqual(started, .started)
+        XCTAssertFalse(outgoing.capture())
+        outgoing.relinquish()
+        defer { outgoing.didTerminate() }
+        let fd = try bindSocket(at: path)
+        defer { Darwin.close(fd) }
+        outgoing.didTerminate()
+        // A barrier on the same startup queue, without touching the path.
+        _ = await outgoing.run { .started }
+        XCTAssertNil(IPCSocketIdentity.current(at: path))
+    }
+
     private func temporaryDirectory() throws -> URL {
         // AF_UNIX paths are short on macOS. Use a fresh private directory.
         let folder = URL(fileURLWithPath: "/tmp").appendingPathComponent("fastio-test-\(UUID().uuidString)")
@@ -138,7 +156,7 @@ final class EmbeddedStartupTests: XCTestCase {
             throw POSIXError(.ENAMETOOLONG)
         }
         withUnsafeMutableBytes(of: &address.sun_path) { raw in
-            bytes.withUnsafeBytes { raw.copyBytes(from: $0) }
+            raw.copyBytes(from: bytes.map { UInt8(bitPattern: $0) })
         }
         let result = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {

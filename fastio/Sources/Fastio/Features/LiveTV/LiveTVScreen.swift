@@ -786,12 +786,13 @@ private struct LiveTVGuideGrid: View {
         let column: CGFloat = width < 760 ? 176 : 248
         let timeline = max(0, width - column)
         let hasGuide = !guide.schedules.isEmpty
-        let showsLine = hasGuide && state == .rows && window.contains(now) && timeline > 0
+        let nowX = hasGuide && timeline > 0 && window.contains(now) ? window.x(now, width: timeline).rounded() : nil
         let lineHeight = 3 + min(viewport, CGFloat(min(rows.count, rowLimit)) * Self.rowHeight)
         VStack(spacing: 0) {
             if hasGuide {
-                ruler(window, now: now, column: column, timeline: timeline)
-                Rectangle().fill(Theme.ink.opacity(0.08)).frame(height: 1)
+                LiveTVGuideRuler(interval: window, now: now, column: column, nowX: nowX,
+                                 accent: NSColor(Theme.lamp), shift: $shift)
+                    .frame(width: width, height: Self.rulerHeight + 1)
             }
             switch state {
             // Retain the scroll host and its focus during filtering and source changes.
@@ -817,50 +818,17 @@ private struct LiveTVGuideGrid: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .overlay(alignment: .topLeading) {
-            if showsLine {
+            if state == .rows, let nowX {
                 // The single now line: same mapping as the ruler and every cell.
                 Rectangle().fill(Theme.lamp).frame(width: 1, height: lineHeight)
                     .padding(.top, Self.rulerHeight - 2)
-                    .offset(x: column + window.x(now, width: timeline).rounded())
+                    .offset(x: column + nowX)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Programme guide")
-    }
-
-    // MARK: Ruler
-
-    private func ruler(_ window: LiveTVGuideWindow, now: Date, column: CGFloat, timeline: CGFloat) -> some View {
-        let nowX = window.contains(now) ? window.x(now, width: timeline).rounded() : nil
-        return HStack(spacing: 0) {
-            HStack(spacing: 2) {
-                rulerButton("chevron.left", label: "Earlier", disabled: shift <= LiveTVGuideWindow.shifts.lowerBound) { shift -= 1 }
-                if shift != 0 {
-                    Button("Now") { shift = 0 }.buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.ink2)
-                        .padding(.horizontal, 6).accessibilityLabel("Back to now")
-                }
-                rulerButton("chevron.right", label: "Later", disabled: shift >= LiveTVGuideWindow.shifts.upperBound) { shift += 1 }
-            }
-            .frame(width: column, alignment: .leading)
-            LiveTVTimeLabels(interval: window, now: now, nowX: nowX, accent: NSColor(Theme.lamp))
-                .frame(width: timeline, height: Self.rulerHeight)
-                .clipped()
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Guide from \(liveTVTime(window.start)) to \(liveTVTime(window.end))")
-        }
-        .frame(height: Self.rulerHeight)
-    }
-
-    private func rulerButton(_ icon: String, label: String, disabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.system(size: 11, weight: .semibold))
-                .frame(width: 24, height: 24).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).foregroundStyle(disabled ? Theme.ink3.opacity(0.5) : Theme.ink2)
-        .disabled(disabled).accessibilityLabel(label)
     }
 }
 
@@ -930,55 +898,6 @@ private struct LiveTVLoadingRows: NSViewRepresentable {
                 NSBezierPath(roundedRect: channel, xRadius: 3, yRadius: 3).fill()
                 if programme.width > 0 { NSBezierPath(roundedRect: programme, xRadius: 6, yRadius: 6).fill() }
             }
-        }
-    }
-}
-
-// AppKit draws all six ticks in one surface. It has no intrinsic document
-// width, so neither very long localized times nor a clipped tick can drive
-// the enclosing grid's geometry.
-private struct LiveTVTimeLabels: NSViewRepresentable {
-    let interval: LiveTVGuideWindow
-    let now: Date
-    let nowX: CGFloat?
-    let accent: NSColor
-
-    func makeNSView(context: Context) -> TimeView { TimeView() }
-    func updateNSView(_ view: TimeView, context: Context) {
-        if let old = view.values, old.interval == interval, old.now == now, old.nowX == nowX,
-           old.accent == accent { return }
-        view.values = self
-        view.needsDisplay = true
-    }
-
-    final class TimeView: NSView {
-        var values: LiveTVTimeLabels?
-        override var isFlipped: Bool { true }
-        override func draw(_ dirtyRect: NSRect) {
-            guard let values, bounds.width > 0 else { return }
-            let text: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: NSColor(Theme.ink3)
-            ]
-            let accent: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: values.accent
-            ]
-            let clock = liveTVTime(values.now) as NSString
-            var layout = LiveTVRulerLayout(width: bounds.width, nowX: values.nowX,
-                                           nowWidth: clock.size(withAttributes: accent).width)
-            func paint(_ label: NSString, _ x: CGFloat, _ style: [NSAttributedString.Key: Any]) {
-                let h = label.size(withAttributes: style).height
-                label.draw(at: NSPoint(x: x, y: (bounds.midY - h / 2).rounded()), withAttributes: style)
-            }
-            for tick in values.interval.ticks {
-                let x = values.interval.x(tick, width: bounds.width)
-                let label = liveTVTime(tick) as NSString
-                if layout.placeTick(at: x, labelWidth: label.size(withAttributes: text).width) {
-                    paint(label, x, text)
-                }
-            }
-            if let x = layout.now?.lowerBound { paint(clock, x, accent) }
         }
     }
 }

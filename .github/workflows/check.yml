@@ -98,12 +98,22 @@ jobs:
           echo "SCREENS=$screens" >> "$GITHUB_ENV"
           python3 -I .github/scripts/check_mac.py focus --filter "$focus"
       - name: Check search, library, sources and live video
+        id: screens
         if: always() && !cancelled() && steps.features.outcome != 'skipped'
         timeout-minutes: 8
         env:
           NSUnbufferedIO: 'YES'
           FASTIO_LIVE_TV_TRACE: '1'
         run: python3 -I .github/scripts/check_mac.py screens --filter "$SCREENS" --skip "$FOCUS"
+      - name: Collect a separate guide timing profile after a failed screen check
+        if: failure() && !cancelled() && steps.screens.outcome == 'failure'
+        timeout-minutes: 3
+        env:
+          NSUnbufferedIO: 'YES'
+        run: |
+          if grep -Eq 'LiveTVResponsivenessTests .*testLargeLineupOffscreen.*failed' "$RUNNER_TEMP/fastio-screens.log"; then
+            python3 -I .github/scripts/check_mac.py guide-profile --filter 'LiveTVResponsivenessTests.testLargeLineupOffscreen'
+          fi
       - name: Run the remaining macOS tests
         if: always() && !cancelled() && steps.features.outcome != 'skipped'
         timeout-minutes: 20

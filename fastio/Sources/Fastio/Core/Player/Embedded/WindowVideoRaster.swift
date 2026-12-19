@@ -14,26 +14,64 @@ struct WindowVideoRaster: Equatable, Sendable {
               ["bt.1886", "bt.709", "srgb"].contains(transfer) else { return nil }
     }
 
-    /// The node is borrowed from the current mpv event only. A single
-    /// notification keeps the dimensions paired during source changes.
+    /// A complete output notification always supersedes the track hint.
     init?(parameters: mpv_node) {
-        guard parameters.format == MPV_FORMAT_NODE_MAP, let fields = parameters.u.list?.pointee,
-              fields.num > 0, let keys = fields.keys, let values = fields.values else { return nil }
-        var dimensions: [String: Int64] = [:]
-        var transfer: String?
-        for slot in 0..<Int(fields.num) {
-            guard let key = keys[slot] else { continue }
-            let field = String(cString: key), value = values[slot]
-            if field == "gamma", value.format == MPV_FORMAT_STRING, let name = value.u.string {
-                transfer = String(cString: name)
-            } else if value.format == MPV_FORMAT_INT64 {
-                dimensions[field] = value.u.int64
-            }
-        }
-        guard let w = dimensions["w"], let h = dimensions["h"],
-              let dw = dimensions["dw"], let dh = dimensions["dh"], let transfer else { return nil }
+        guard let values = Fields(parameters),
+              let w = values.number("w"), let h = values.number("h"),
+              let dw = values.number("dw"), let dh = values.number("dh"),
+              let transfer = values.string("gamma") else { return nil }
         self.init(width: w, height: h, displayWidth: dw, displayHeight: dh,
-                  rotation: dimensions["rotate"] ?? 0, transfer: transfer)
+                  rotation: values.number("rotate") ?? 0, transfer: transfer)
+    }
+
+    /// The first drawable can be allocated before video-out-params arrives.
+    /// For square-pixel, 8-bit AVC use the selected track dimensions until
+    /// then. Never guess using the source name, bitrate or file extension.
+    init?(avcWidth: Int64, height: Int64, pixelAspect: Double, rotation: Int64, profile: String) {
+        guard rotation == 0, pixelAspect == 1, (1...1920).contains(avcWidth), (1...1080).contains(height),
+              ["Constrained Baseline", "Baseline", "Main", "High"].contains(profile) else { return nil }
+    }
+
+    static func initialTrack(_ handle: OpaquePointer) -> Self? {
+        var track = mpv_node()
+        guard mpv_get_property(handle, "current-tracks/video", MPV_FORMAT_NODE, &track) >= 0 else { return nil }
+        defer { mpv_free_node_contents(&track) }
+        guard let values = Fields(track), values.string("codec") == "h264",
+              let w = values.number("demux-w"), let h = values.number("demux-h"),
+              let profile = values.string("codec-profile"),
+              let aspect = values.field("demux-par"), aspect.format == MPV_FORMAT_DOUBLE else { return nil }
+        return Self(avcWidth: w, height: h, pixelAspect: aspect.u.double_,
+                    rotation: values.number("demux-rotation") ?? 0, profile: profile)
+    }
+
+    /// The pointers never escape the event callback or property read.
+    private struct Fields {
+        private let map: mpv_node_list
+
+        init?(_ node: mpv_node) {
+            guard node.format == MPV_FORMAT_NODE_MAP, let map = node.u.list?.pointee,
+                  map.num > 0, map.keys != nil, map.values != nil else { return nil }
+            self.map = map
+        }
+
+        func field(_ name: String) -> mpv_node? {
+            guard let keys = map.keys, let values = map.values else { return nil }
+            for i in 0..<Int(map.num) {
+                if let key = keys[i], String(cString: key) == name { return values[i] }
+            }
+            return nil
+        }
+
+        func number(_ name: String) -> Int64? {
+            guard let value = field(name), value.format == MPV_FORMAT_INT64 else { return nil }
+            return value.u.int64
+        }
+
+        func string(_ name: String) -> String? {
+            guard let value = field(name), value.format == MPV_FORMAT_STRING,
+                  let text = value.u.string else { return nil }
+            return String(cString: text)
+        }
     }
 
     func fit(_ drawable: Size) -> Size {

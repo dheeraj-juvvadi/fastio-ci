@@ -115,22 +115,39 @@ final class EmbeddedIPCStartup: @unchecked Sendable {
         Self.coordinator.queue.async { [self] in
             // An immediate close can precede the first event pump iteration.
             capture()
-            let (path, owned) = lock.withLock {
-                defer { self.path = nil; self.owned = nil }
-                return (self.path, self.owned)
-            }
-            guard let path, Self.coordinator.owners[path] == ObjectIdentifier(self) else { return }
-            if let owned { owned.removeIfCurrent(at: path) }
-            else {
+            guard let path = lock.withLock({ self.path }),
+                  Self.coordinator.owners[path] == ObjectIdentifier(self) else { return }
+            if lock.withLock({ self.owned == nil }) {
                 // A cancellation during IPC startup must not permit another
                 // bind until the old listener can no longer appear.
                 terminated.wait()
             }
+            let socket = lock.withLock {
+                defer { self.path = nil; self.owned = nil }
+                return self.owned
+            }
+            socket?.removeIfCurrent(at: path)
             Self.coordinator.owners[path] = nil
         }
     }
 
-    func didTerminate() { terminated.signal() }
+    func didTerminate() {
+        // A listener can finish binding while mpv is shutting down. The
+        // queue cannot hand this path on until this last capture is complete.
+        capture()
+        terminated.signal()
+    }
+
+    /// Once the last decoder and GL surface have drained, return free pages
+    /// outside the presentation thread. An episode handover reuses them.
+    static func trimWhenIdle() {
+        coordinator.queue.asyncAfter(deadline: .now() + .milliseconds(400)) {
+            guard coordinator.owners.isEmpty else { return }
+            DispatchQueue.global(qos: .utility).async {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+    }
 }
 
 /// In-process libmpv. All libmpv calls are serialized on `queue`; the event
@@ -552,6 +569,7 @@ final class EmbeddedMPV: @unchecked Sendable {
         renderGate.stop()
         mpv_terminate_destroy(handle)
         self.handle = nil
+        EmbeddedIPCStartup.trimWhenIdle()
     }
 
     // MARK: Plumbing
@@ -623,6 +641,9 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     // MARK: Event pump
 
+    /// Accessed only on this player's event thread.
+    private var awaitingVideoParams = false
+
     private func pump() {
         guard let handle else { return }
         var socketSettled = false
@@ -645,7 +666,13 @@ final class EmbeddedMPV: @unchecked Sendable {
                     handleProperty(event.pointee)
                 } else if id == MPV_EVENT_END_FILE {
                     handleEndFile(event.pointee)
+                } else if id == MPV_EVENT_START_FILE {
+                    awaitingVideoParams = true
+                    pipLock.withLock { windowSink }?.setWindowSource(nil)
                 } else if id == MPV_EVENT_FILE_LOADED {
+                    if awaitingVideoParams, let sink = pipLock.withLock({ windowSink }) {
+                        sink.setWindowSource(WindowVideoRaster.initialTrack(handle))
+                    }
                     emit("file-loaded", nil)
                 } else if id == MPV_EVENT_PLAYBACK_RESTART {
                     // The next time-pos notification can trail this event. Read
@@ -665,6 +692,8 @@ final class EmbeddedMPV: @unchecked Sendable {
         if name == "video-out-params" {
             let node = property.format == MPV_FORMAT_NODE
                 ? property.data?.assumingMemoryBound(to: mpv_node.self).pointee : nil
+            if node == nil && awaitingVideoParams { return }
+            awaitingVideoParams = false
             let source = node.flatMap { WindowVideoRaster(parameters: $0) }
             pipLock.withLock { windowSink }?.setWindowSource(source)
             return

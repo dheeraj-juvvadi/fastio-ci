@@ -34,15 +34,16 @@ def test_processes(owner):
                 break
 
 
-def sample_tests(owner, temporary):
+def sample_tests(owner, temporary, *, guide=False):
     """Only inspect the runner's own test executable. Do not emit an environment dump."""
     for pid in test_processes(owner):
         trace = temporary / ("sample-" + str(pid) + ".txt")
         try:
-            subprocess.run(["/usr/bin/sample", str(pid), "1", "10", "-file", str(trace)],
+            subprocess.run(["/usr/bin/sample", str(pid), "2" if guide else "1",
+                            "2" if guide else "10", "-file", str(trace)],
                            check=True, timeout=12, capture_output=True)
             lines = trace.read_text(errors="replace").partition("Call graph:")[2].splitlines()
-            for entry in lines[:135]:
+            for entry in lines[:500 if guide else 135]:
                 print(entry[:320])
         except (OSError, subprocess.SubprocessError):
             print("Could not sample the stalled test process.")
@@ -52,6 +53,8 @@ def sample_tests(owner, temporary):
 
 def run(suite, args):
     temporary = Path(os.environ["RUNNER_TEMP"])
+    profile = suite == "guide-profile"
+    recent = b""
     command = ["swift", "test", "--package-path", "fastio", "--skip-build", "-j", "3", *args]
     with (temporary / ("fastio-" + suite + ".log")).open("wb") as log, selectors.DefaultSelector() as ready:
         child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -67,6 +70,14 @@ def run(suite, args):
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                     log.write(chunk)
+                    if profile:
+                        # The original measurements have already failed and
+                        # retain their outcome. Only sample the isolated replay.
+                        recent = (recent + chunk)[-16384:]
+                        if b"PANEL LiveTV reopen CPU=" in recent:
+                            print("Diagnostic replay of Live TV source selection", flush=True)
+                            sample_tests(child.pid, temporary, guide=True)
+                            profile = False
                     last = time.monotonic()
                 else:
                     print("::error::No test output for three minutes in " + suite, flush=True)
