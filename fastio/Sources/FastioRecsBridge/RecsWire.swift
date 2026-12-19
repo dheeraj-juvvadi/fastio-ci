@@ -159,15 +159,62 @@ public struct RecsPage: Codable, Equatable, Sendable {
     public let version: Int?
     public let hero: Card?
     public let rows: [Row]
-    public let spotlight: Card?
     public let premium: Card?
+    private let picks: [Card]
+    private static let spotlightLimit = 12
+
+    public var spotlight: Card? { picks.first }
+    public var spotlights: [Card] { picks }
 
     public init(hero: Card?, rows: [Row], spotlight: Card?, premium: Card? = nil) {
+        self.init(hero: hero, rows: rows, spotlights: spotlight.map { [$0] } ?? [], premium: premium)
+    }
+
+    public init(hero: Card?, rows: [Row], spotlights: [Card], premium: Card? = nil) {
         version = Self.currentVersion
         self.hero = hero
         self.rows = rows
-        self.spotlight = spotlight
         self.premium = premium
+        var ordered: [Card] = []
+        for card in spotlights {
+            if !ordered.contains(where: { $0.id == card.id }) { ordered.append(card) }
+            if ordered.count == Self.spotlightLimit { break }
+        }
+        picks = ordered
+    }
+
+    // Older v2 readers still see the first pick. Single-pick pages keep
+    // their original shape and the optional tail never repeats the primary.
+    private enum CodingKeys: String, CodingKey {
+        case version, hero, rows, spotlight, moreSpotlights, premium
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decodeIfPresent(Int.self, forKey: .version)
+        hero = try values.decodeIfPresent(Card.self, forKey: .hero)
+        rows = try values.decode([Row].self, forKey: .rows)
+        premium = try values.decodeIfPresent(Card.self, forKey: .premium)
+        var ordered: [Card] = []
+        if let first = try values.decodeIfPresent(Card.self, forKey: .spotlight) { ordered.append(first) }
+        if values.contains(.moreSpotlights), try !values.decodeNil(forKey: .moreSpotlights) {
+            var tail = try values.nestedUnkeyedContainer(forKey: .moreSpotlights)
+            while !tail.isAtEnd, ordered.count < Self.spotlightLimit {
+                let card = try tail.decode(Card.self)
+                if !ordered.contains(where: { $0.id == card.id }) { ordered.append(card) }
+            }
+        }
+        picks = ordered
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encodeIfPresent(version, forKey: .version)
+        try values.encodeIfPresent(hero, forKey: .hero)
+        try values.encode(rows, forKey: .rows)
+        try values.encodeIfPresent(spotlight, forKey: .spotlight)
+        if picks.count > 1 { try values.encode(Array(picks.dropFirst()), forKey: .moreSpotlights) }
+        try values.encodeIfPresent(premium, forKey: .premium)
     }
 
     public var isEmpty: Bool { hero == nil && rows.isEmpty && spotlight == nil && premium == nil }

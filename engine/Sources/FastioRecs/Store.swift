@@ -71,7 +71,7 @@ public actor RecsStore {
     public func recordPage(_ page: Page, profile: String, week: String, day: String? = nil) throws {
         // Episode eligibility changes as soon as playback starts. Never pin a
         // profile's episode or its local artwork reference for the whole week.
-        let weekly = page.spotlights.filter { $0.template != "new-episode" }
+        let weekly = page.campaignSpotlights.filter { $0.template != "new-episode" }
         let saved: [Page.Spotlight]? = try database.get("spotlights", profile, week)
         if let saved {
             let templates = Set(saved.map(\.template))

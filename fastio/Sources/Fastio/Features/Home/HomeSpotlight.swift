@@ -100,19 +100,74 @@ struct HomeSpotlightFacts: Equatable, Sendable {
     }
 }
 
-/// The lead card itself, 640 × 252 on the For You grid (the approved size).
-struct HomeSpotlightCard: View {
+/// Preserve media kind in focus and scroll identifiers. TMDB uses the same
+/// number space for films and series.
+struct HomeSpotlightPick {
     let card: RecsPage.Card
     let facts: HomeSpotlightFacts
     let treatment: HomeSpotlightTreatment
+
+    var focusID: String { "\(HomeSpotlightLayout.rowID)/\(card.id.kind.rawValue)/\(card.id.tmdb)" }
+
+    @MainActor static func visible(_ cards: [RecsPage.Card]) -> [Self] {
+        guard !cards.isEmpty else { return [] }
+        return eligible(cards, known: Settings.shared.home.seriesMetadata, history: WatchHistory.shared.entries,
+                        identities: ForYouHost.shared.identities, now: .now)
+    }
+
+    static func eligible(_ cards: [RecsPage.Card], known: [String: MediaItem], history: [WatchHistoryEntry],
+                         identities: ForYouSpotlightIdentity, now: Date) -> [Self] {
+        cards.compactMap { card in
+            let series = identities.series(for: card, in: known).map { [$0] } ?? []
+            let facts = HomeSpotlightFacts.from(card: card, known: series, history: history,
+                                                now: now, identities: identities)
+            guard let treatment = facts.treatment else { return nil }
+            return Self(card: card, facts: facts, treatment: treatment)
+        }
+    }
+}
+
+/// A partial fifth cover invites horizontal scrolling. Shorter collections
+/// share the available width instead of leaving an empty half-shelf.
+struct HomeSpotlightLayout: Equatable {
+    static let rowID = "for-you/spotlight"
+    static let gap: CGFloat = 14
+    let size: CGSize
+    let panorama: Bool
+    let inset: CGFloat
+    let logoSize: CGSize
+
+    init(width: CGFloat, padding: CGFloat, count: Int) {
+        let available = width.isFinite && width > 2 * padding ? width - 2 * padding : 900
+        let full = max(1, ((available + Self.gap) / 288).rounded(.down))
+        let columns = CGFloat(max(1, count))
+        let slots = columns <= full ? columns : full + 0.34
+        let card = max(1, ((available + Self.gap) / slots - Self.gap).rounded(.down))
+        panorama = card > 720
+        size = CGSize(width: card, height: min(252, (card * 9 / 16).rounded()))
+        inset = min(28, max(12, (card * 0.048).rounded()))
+        logoSize = CGSize(width: min(260, (card * 0.48).rounded()), height: min(86, (size.height * 0.35).rounded()))
+    }
+}
+
+struct HomeSpotlightCard: View {
+    let pick: HomeSpotlightPick
+    let layout: HomeSpotlightLayout
+    let slot: Int
+    let rowFocus: FocusState<String?>.Binding
     let open: (MediaItem) -> Void
     let play: (MediaItem) -> Void
 
-    static let size = CGSize(width: 640, height: 252)
+    private var card: RecsPage.Card { pick.card }
+    private var facts: HomeSpotlightFacts { pick.facts }
+    private var treatment: HomeSpotlightTreatment { pick.treatment }
+    private var size: CGSize { layout.size }
+    private var isAnime: Bool { treatment == .animeTypeTitle || treatment == .animeBreakout }
+    private var artWidth: CGFloat { layout.panorama ? min(size.width * 0.77, size.height * 3.4) : size.width }
+    private var artSize: CGSize { CGSize(width: artWidth, height: size.height) }
 
     @State private var interaction = ForYouCardInteraction()
     @State private var hovering = false
-    @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -120,45 +175,46 @@ struct HomeSpotlightCard: View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         ZStack(alignment: .bottomLeading) {
             art
-                .frame(width: Self.size.width, height: Self.size.height)
+                .frame(width: size.width, height: size.height, alignment: isAnime ? .leading : .trailing)
+                .background(Color.black.opacity(0.72))
                 .clipShape(shape)
             if treatment == .animeBreakout, let cutout = facts.cutout {
                 // The subject rises out of the top edge only; sides and bottom
                 // stay clipped to the card.
-                CachedImage(url: cutout, contentMode: .fill, targetSize: Self.size,
+                CachedImage(url: cutout, contentMode: .fill, targetSize: artSize,
                             focus: UnitPoint(x: 0.6, y: 0.35), diskOnly: true) {
                     Color.clear
                 } failure: { Color.clear }
-                    .frame(width: Self.size.width, height: Self.size.height)
-                    .frame(height: Self.size.height + 44, alignment: .bottom)
-                    .offset(y: hovering && !reduceMotion ? -4 : 0)
+                    .frame(width: artWidth, height: size.height)
+                    .offset(y: hovering && !reduceMotion ? -3 : 0)
                     .mask(alignment: .bottom) {
-                        RoundedRectangle(cornerRadius: Radius.card).frame(height: Self.size.height + 44)
+                        RoundedRectangle(cornerRadius: Radius.card).frame(height: size.height + 16)
                     }
                     .allowsHitTesting(false)
             }
             copy(item)
         }
-        .frame(width: Self.size.width, height: Self.size.height, alignment: .bottomLeading)
+        .frame(width: size.width, height: size.height, alignment: .bottomLeading)
         .overlay { shape.strokeBorder(Theme.ink.opacity(0.08), lineWidth: 1) }
-        .scaleEffect(hovering && !reduceMotion ? 1.02 : 1)
+        .scaleEffect(hovering && !reduceMotion && !layout.panorama ? 1.015 : 1)
         .animation(reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.24), value: hovering)
         .contentShape(shape)
         .onTapGesture { select(item, action: open) }
         .onHover { hovering = $0; interaction.hover($0, item: item) }
         .onScrollVisibilityChange(threshold: 0.5) { visible in
-            interaction.visibility(visible, item: item, card: card, row: "spotlight", slot: 0)
+            interaction.visibility(visible, item: item, card: card, row: "spotlight", slot: slot)
         }
         .onDisappear { interaction.close(item) }
         .focusable()
-        .focused($focused)
+        .focused(rowFocus, equals: pick.focusID)
         .focusEffectDisabled()
-        .fFocusRing(shape, isFocused: focused)
+        .fFocusRing(shape, isFocused: rowFocus.wrappedValue == pick.focusID)
         .onKeyPress(.return) { select(item, action: open); return .handled }
         .onKeyPress(.space) { select(item, action: play); return .handled }
         .contextMenu { ForYouFeedbackMenu { interaction.feedback($0, item: item) } }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel(item))
+        .accessibilityIdentifier(pick.focusID)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { select(item, action: open) }
     }
@@ -166,20 +222,29 @@ struct HomeSpotlightCard: View {
     private var art: some View {
         // B moves the picture left so the type title has the dark side.
         let focus: UnitPoint = treatment == .animeTypeTitle ? UnitPoint(x: 0.25, y: 0.4) : UnitPoint(x: 0.6, y: 0.35)
-        return CachedImage(url: facts.backdrop, contentMode: .fill, targetSize: Self.size, focus: focus,
+        return CachedImage(url: facts.backdrop, contentMode: .fill, targetSize: artSize, focus: focus,
                            diskOnly: true) {
             HomeShimmer(corner: Radius.card)
         } failure: {
             HomeShimmer(corner: Radius.card)
         }
+        .frame(width: artWidth, height: size.height)
         .overlay {
             LinearGradient(stops: shadeStops, startPoint: .leading, endPoint: .trailing)
         }
-        .offset(x: hovering && !reduceMotion ? 6 : 0, y: hovering && !reduceMotion ? 4 : 0)
+        .mask {
+            if layout.panorama {
+                LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.36)],
+                               startPoint: isAnime ? .trailing : .leading, endPoint: isAnime ? .leading : .trailing)
+            } else {
+                Color.black
+            }
+        }
     }
 
     private var shadeStops: [Gradient.Stop] {
-        if treatment == .animeTypeTitle || treatment == .animeBreakout {
+        if layout.panorama { return [.init(color: .clear, location: 0), .init(color: .clear, location: 1)] }
+        if isAnime {
             return [.init(color: .clear, location: 0.42), .init(color: .black.opacity(0.72), location: 1)]
         }
         return [.init(color: .black.opacity(0.7), location: 0), .init(color: .clear, location: 0.58)]
@@ -190,13 +255,14 @@ struct HomeSpotlightCard: View {
         switch treatment {
         case .animeTypeTitle:
             Text(item.name)
-                .jbs(28, .bold)
+                .jbs(min(28, max(18, size.width * 0.065)), .bold)
                 .tracking(-0.4)
                 .foregroundStyle(Theme.ink)
                 .multilineTextAlignment(.trailing)
                 .lineLimit(2)
-                .frame(maxWidth: 260, alignment: .trailing)
-                .padding(24)
+                .minimumScaleFactor(0.72)
+                .frame(maxWidth: min(300, size.width * 0.55), alignment: .trailing)
+                .padding(layout.inset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         case .animeBreakout:
             titleArt(item, alignment: .bottomTrailing)
@@ -206,17 +272,17 @@ struct HomeSpotlightCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 if let episode = facts.newEpisode {
                     Text("New · S\(episode.season) E\(episode.episode)")
-                        .jbs(12, .semibold)
+                        .jbs(11, .semibold)
                         .monospacedDigit()
                         .foregroundStyle(Theme.canvas)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
                         .background(Capsule().fill(Theme.ink))
                 }
                 Spacer(minLength: 0)
                 titleArt(item, alignment: .bottomLeading, padded: false)
             }
-            .padding(20)
+            .padding(layout.inset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
@@ -225,18 +291,19 @@ struct HomeSpotlightCard: View {
     private func titleArt(_ item: MediaItem, alignment: Alignment, padded: Bool = true) -> some View {
         Group {
             if let logo = facts.logo {
-                CachedImage(url: logo, contentMode: .fit, targetSize: CGSize(width: 240, height: 84), diskOnly: true) {
+                CachedImage(url: logo, contentMode: .fit, targetSize: layout.logoSize, diskOnly: true) {
                     Color.clear
                 } failure: {
                     Text(item.name).jbs(24, .bold).foregroundStyle(Theme.ink).lineLimit(2)
                 }
-                .frame(maxWidth: 240, maxHeight: 84, alignment: alignment)
+                .frame(maxWidth: layout.logoSize.width, maxHeight: layout.logoSize.height, alignment: alignment)
             } else {
-                Text(item.name).jbs(24, .bold).foregroundStyle(Theme.ink).lineLimit(2)
-                    .frame(maxWidth: 260, alignment: alignment == .bottomTrailing ? .trailing : .leading)
+                Text(item.name).jbs(21, .bold).foregroundStyle(Theme.ink).lineLimit(2)
+                    .minimumScaleFactor(0.72)
+                    .frame(maxWidth: min(260, size.width * 0.66), alignment: alignment == .bottomTrailing ? .trailing : .leading)
             }
         }
-        .padding(padded ? 24 : 0)
+        .padding(padded ? layout.inset : 0)
         .frame(maxWidth: .infinity, maxHeight: padded ? .infinity : nil, alignment: alignment)
     }
 

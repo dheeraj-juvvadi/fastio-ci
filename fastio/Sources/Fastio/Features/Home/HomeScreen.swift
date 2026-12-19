@@ -231,7 +231,7 @@ struct HomeScreen: View {
         let separatesUpcoming = home.continueWatchingSort == .upcoming
         let mainEntries = separatesUpcoming ? rows.filter { $0.progress > 0 } : rows
         let upcomingEntries = separatesUpcoming ? upcomingEntries(in: rows, preferences: home) : []
-        LazyVStack(alignment: .leading, spacing: 36) {
+        LazyVStack(alignment: .leading, spacing: 26) {
             if !mainEntries.isEmpty {
                 HomeContinueWatchingSection(
                     entries: mainEntries,
@@ -253,7 +253,7 @@ struct HomeScreen: View {
             if path.isEmpty, collectionRequest == nil, shuffleTarget == nil,
                !showingContinueWatching {
                 HomeForYouSlot(snapshotPage: snapshotRecommendations, memory: forYouMemory,
-                               padding: padding, heroHeight: heroHeight,
+                               padding: padding, width: width, heroHeight: heroHeight,
                                focus: $focusedCard, open: open, play: playTitle, playEpisode: playFeaturedEpisode) {
                     if shelfPlan.ids.isEmpty { emptyState }
                 }
@@ -283,7 +283,7 @@ struct HomeScreen: View {
                 }
             }
         }
-        .onPreferenceChange(HomeRowItemsKey.self) { rowItems = $0 }
+        .onPreferenceChange(HomeRowItemsKey.self) { if rowItems != $0 { rowItems = $0 } }
         .onKeyPress(.upArrow) { moveRow(-1) }
         .onKeyPress(.downArrow) { moveRow(1) }
     }
@@ -291,7 +291,7 @@ struct HomeScreen: View {
     private func moveRow(_ direction: Int) -> KeyPress.Result {
         let page = snapshotRecommendations ?? ForYouHost.shared.page
         let forYou = page?.rows.map { "for-you/" + $0.id } ?? []
-        let order = ["continue-watching", "upcoming"] + forYou + displayedShelves.ids
+        let order = ["continue-watching", "upcoming", HomeSpotlightLayout.rowID] + forYou + displayedShelves.ids
         let rows = order.compactMap { rowItems[$0] }.filter { !$0.isEmpty }
         guard let current = focusedCard,
               let rowIndex = rows.firstIndex(where: { $0.contains(current) }),

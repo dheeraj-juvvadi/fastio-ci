@@ -114,10 +114,47 @@ struct DiscoverChip: View {
 
 // MARK: - Poster grid
 
-private struct SearchGridWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+/// Saved titles use an exact id and case-insensitive type. A display key
+/// would also trim ids and could point a menu at a different saved item.
+struct BrowseTitleKey: Hashable {
+    let id: String
+    let type: String
+
+    init(id: String, type: String) {
+        self.id = id
+        self.type = type.lowercased()
+    }
+
+    init(_ item: LibraryItem) { self.init(id: item.id, type: item.type) }
+    init(_ item: MediaItem) { self.init(id: item.id, type: item.type.rawValue) }
+}
+
+/// Mirror WatchedStore.isPosterWatched once for a grid. Tile hover, focus,
+/// menu labels and VoiceOver actions can then share the computed answers.
+struct DiscoverPosterMarks {
+    private var keys = Set<String>()
+    private var episodes = Set<BrowseTitleKey>()
+    private var completed = Set<String>()
+
+    init(watched: [WatchedItem], history: [WatchHistoryEntry]) {
+        for mark in watched {
+            keys.insert(mark.id)
+            if mark.isEpisode { episodes.insert(BrowseTitleKey(id: mark.itemID, type: mark.type)) }
+        }
+        for entry in history where entry.isEffectivelyCompleted {
+            completed.insert(entry.itemID)
+            keys.insert(watchedKey(type: entry.mediaType, id: entry.itemID,
+                                   season: entry.season, episode: entry.episode))
+        }
+    }
+
+    func contains(_ item: MediaItem) -> Bool {
+        if completed.contains(item.id) { return true }
+        guard !keys.isEmpty else { return false }
+        return watchedTypeAliases(item.type.rawValue).contains { type in
+            keys.contains(watchedKey(type: type, id: item.id)) ||
+                episodes.contains(BrowseTitleKey(id: item.id, type: type))
+        }
     }
 }
 
@@ -135,7 +172,33 @@ struct DiscoverPosterGrid: View {
     var onPlay: ((MediaItem) -> Void)? = nil
     var isWatched: ((MediaItem) -> Bool)? = nil
     var onToggleWatched: ((MediaItem) -> Void)? = nil
+    @ObservedObject private var settings = Settings.shared
+    @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var watched = WatchedStore.shared
+    @ObservedObject private var history = WatchHistory.shared
 
+    var body: some View {
+        let marks = isWatched == nil ? DiscoverPosterMarks(watched: watched.items, history: history.entries) : nil
+        DiscoverPosterRows(items: items, highlightedID: highlightedID, onOpenDetails: onOpenDetails,
+                           focusGeneration: focusGeneration, onPlay: onPlay, isWatched: isWatched,
+                           onToggleWatched: onToggleWatched, posters: settings.posters,
+                           profile: settings.activeProfileID, saved: Set(library.items.lazy.map(BrowseTitleKey.init)),
+                           marks: marks)
+    }
+}
+
+private struct DiscoverPosterRows: View {
+    let items: [MediaItem]
+    let highlightedID: String?
+    let onOpenDetails: ((MediaItem) -> Void)?
+    let focusGeneration: Int
+    let onPlay: ((MediaItem) -> Void)?
+    let isWatched: ((MediaItem) -> Bool)?
+    let onToggleWatched: ((MediaItem) -> Void)?
+    let posters: PosterCustomization
+    let profile: UUID?
+    let saved: Set<BrowseTitleKey>
+    let marks: DiscoverPosterMarks?
     @FocusState private var focusedID: String?
     @State private var gridWidth: CGFloat = 0
     @State private var playbackItem: MediaItem?
@@ -146,34 +209,32 @@ struct DiscoverPosterGrid: View {
 
     var body: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
-            ForEach(items, id: \.catalogIdentity) { item in
+            ForEach(items.enumerated(), id: \.element.catalogIdentity) { index, item in
                 SearchPosterTile(
                     item: item,
-                    highlighted: highlightedID == "\(item.type.rawValue)/\(item.id)" || focusedID == "\(item.type.rawValue)/\(item.id)",
+                    highlighted: highlightedID == item.catalogIdentity || focusedID == item.catalogIdentity,
                     onOpenDetails: onOpenDetails,
                     onPlay: play,
-                    isWatched: isWatched,
-                    onToggleWatched: onToggleWatched
+                    isWatched: isWatched?(item) ?? marks?.contains(item) ?? false,
+                    onToggleWatched: onToggleWatched,
+                    posters: posters, profile: profile, saved: saved.contains(BrowseTitleKey(item))
                 )
                 .focusable()
                 .focusEffectDisabled()
-                .focused($focusedID, equals: "\(item.type.rawValue)/\(item.id)")
+                .focused($focusedID, equals: item.catalogIdentity)
                 .onKeyPress(.return) {
                     onOpenDetails?(item)
                     return .handled
                 }
                 .onKeyPress(.space) { play(item); return .handled }
-                .onMoveCommand { direction in moveFocus(from: item, direction: direction) }
+                .onMoveCommand { direction in moveFocus(from: index, direction: direction) }
             }
         }
-        .background {
-            GeometryReader { geometry in
-                Color.clear.preference(key: SearchGridWidthKey.self, value: geometry.size.width)
-            }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+            if $0 > 0, gridWidth != $0 { gridWidth = $0 }
         }
-        .onPreferenceChange(SearchGridWidthKey.self) { gridWidth = $0 }
         .onChange(of: focusGeneration) { _, _ in
-            if let item = items.first { focusedID = "\(item.type.rawValue)/\(item.id)" }
+            if let item = items.first { focusedID = item.catalogIdentity }
         }
         .sheet(item: $playbackItem) { item in
             DetailSheetPage { NavigationStack { DetailScreen(item: item, autoPlay: true) } }
@@ -184,8 +245,7 @@ struct DiscoverPosterGrid: View {
         if let onPlay { onPlay(item) } else { playbackItem = item }
     }
 
-    private func moveFocus(from item: MediaItem, direction: MoveCommandDirection) {
-        guard let index = items.firstIndex(where: { $0.id == item.id && $0.type == item.type }) else { return }
+    private func moveFocus(from index: Int, direction: MoveCommandDirection) {
         let columnCount = max(1, Int(ceil((gridWidth + 18) / 198)))
         let nextIndex: Int
         switch direction {
@@ -196,7 +256,7 @@ struct DiscoverPosterGrid: View {
         @unknown default: return
         }
         guard items.indices.contains(nextIndex) else { return }
-        focusedID = "\(items[nextIndex].type.rawValue)/\(items[nextIndex].id)"
+        focusedID = items[nextIndex].catalogIdentity
     }
 }
 
@@ -223,12 +283,9 @@ struct DiscoverSkeletonGrid: View {
                 }
             }
         }
-        .background {
-            GeometryReader { geometry in
-                Color.clear.preference(key: SearchGridWidthKey.self, value: geometry.size.width)
-            }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+            if $0 > 0, gridWidth != $0 { gridWidth = $0 }
         }
-        .onPreferenceChange(SearchGridWidthKey.self) { gridWidth = $0 }
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Loading titles")
@@ -240,16 +297,16 @@ private struct SearchPosterTile: View {
     var highlighted: Bool
     var onOpenDetails: ((MediaItem) -> Void)?
     var onPlay: ((MediaItem) -> Void)? = nil
-    var isWatched: ((MediaItem) -> Bool)? = nil
+    let isWatched: Bool
     var onToggleWatched: ((MediaItem) -> Void)? = nil
-    @ObservedObject private var settings = Settings.shared
-    @ObservedObject private var library = LibraryStore.shared
-    @ObservedObject private var watched = WatchedStore.shared
+    let posters: PosterCustomization
+    let profile: UUID?
+    let saved: Bool
     @State private var hovering = false
 
     private var showsCaption: Bool {
-        settings.posters.artSource != .pictorium &&
-            (settings.posters.labels == .always || (settings.posters.labels == .hover && hovering))
+        posters.artSource != .pictorium &&
+            (posters.labels == .always || (posters.labels == .hover && hovering))
     }
 
     var body: some View {
@@ -259,7 +316,7 @@ private struct SearchPosterTile: View {
                     .customPoster(for: item, size: geometry.size)
             }
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
-            .posterPreview(item: item, hovered: hovering, preferences: settings.posters.previews, profile: settings.activeProfileID)
+            .posterPreview(item: item, hovered: hovering, preferences: posters.previews, profile: profile)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(alignment: .topTrailing) {
                 if let badgeText {
@@ -273,9 +330,8 @@ private struct SearchPosterTile: View {
             .onTapGesture { onOpenDetails?(item) }
             .contextMenu {
                 Button("Play", systemImage: "play.fill", action: play)
-                Button(library.isSaved(id: item.id, type: item.type.rawValue)
-                       ? "Remove from library" : "Add to library", systemImage: "plus") {
-                    library.toggle(item)
+                Button(saved ? "Remove from library" : "Add to library", systemImage: "plus") {
+                    LibraryStore.shared.toggle(item)
                 }
                 Button(watchedTitle, systemImage: "checkmark", action: toggleWatched)
                 Button("Info", systemImage: "info.circle") { onOpenDetails?(item) }
@@ -299,18 +355,16 @@ private struct SearchPosterTile: View {
         .accessibilityAction { onOpenDetails?(item) }
         .accessibilityAction(named: Text("Play"), play)
         .accessibilityAction(named: Text(watchedTitle), toggleWatched)
-        .accessibilityAction(named: library.isSaved(id: item.id, type: item.type.rawValue)
-                             ? "Remove from library" : "Add to library") { library.toggle(item) }
+        .accessibilityAction(named: saved ? "Remove from library" : "Add to library") { LibraryStore.shared.toggle(item) }
         .accessibilityAction(named: "Info") { onOpenDetails?(item) }
     }
 
     private var watchedTitle: String {
-        let marked = isWatched?(item) ?? watched.isPosterWatched(id: item.id, type: item.type.rawValue)
-        return marked ? "Mark unwatched" : "Mark watched"
+        isWatched ? "Mark unwatched" : "Mark watched"
     }
 
     private func toggleWatched() {
-        if let onToggleWatched { onToggleWatched(item) } else { watched.toggle(item) }
+        if let onToggleWatched { onToggleWatched(item) } else { WatchedStore.shared.toggle(item) }
     }
 
     private func play() {
@@ -319,9 +373,9 @@ private struct SearchPosterTile: View {
 
     @ViewBuilder private func poster(size: CGSize) -> some View {
         let fallback = (item.poster ?? item.background).flatMap(URL.init(string:))
-        if settings.posters.artSource == .pictorium {
+        if posters.artSource == .pictorium {
             PictoriumPosterArt(item: item, fallbackURL: fallback, targetSize: size,
-                               instance: settings.posters.pictoriumInstance,
+                               instance: posters.pictoriumInstance,
                                language: EnrichmentStore.shared.settings.tmdbLanguage)
         } else {
             CachedImage(url: fallback, contentMode: .fill, targetSize: size,
@@ -337,7 +391,7 @@ private struct SearchPosterTile: View {
     }
 
     private var badgeText: String? {
-        switch settings.posters.badgeSource {
+        switch posters.badgeSource {
         case .none: return nil
         case .rating: return item.rating.map { String(format: "%.1f", $0) }
         case .year: return item.year.map(String.init)

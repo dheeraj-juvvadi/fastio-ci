@@ -74,12 +74,21 @@ struct DiscoverScreen: View {
 
 
     @Environment(\.mountsBrowseContent) private var mountsBrowseContent
+    @Environment(\.artworkIsVisible) private var tabVisible
+    @Environment(\.screenIsActive) private var active
     @State private var scrollMemory = BrowseScrollMemory()
+    @State private var filterScroll = BrowseHorizontalScrollMemory()
+    @State private var recentScroll = BrowseHorizontalScrollMemory()
+    @State private var needsCatalog = true
+
+    private var mayLoad: Bool { mountsBrowseContent && (tabVisible ?? true) }
 
     var body: some View {
         NavigationStack(path: $path) {
             Group {
-                if mountsBrowseContent {
+                // A live query owns its scope, selection and presented sheets.
+                // The results pane retires its scroll content independently.
+                if mountsBrowseContent || !trimmed.isEmpty {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
                             header
@@ -90,7 +99,9 @@ struct DiscoverScreen: View {
                         .padding(.bottom, 44)
                     }
                     .restoreBrowseScroll(scrollMemory)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+                        if $0 > 0, width != $0 { width = $0 }
+                    }
                     // The next page is asked for by scrolling towards it. A marker view
                     // under the grid "appears" after every page, so the whole catalog
                     // (4,164 titles) loaded itself and re-diffed the grid each time.
@@ -99,11 +110,11 @@ struct DiscoverScreen: View {
                             geometry.contentOffset.y + geometry.containerSize.height > geometry.contentSize.height - 900
                     } action: { _, near in
                         nearEnd = near
-                        if near, trimmed.isEmpty { discover.loadMore() }
+                        if near, mayLoad, trimmed.isEmpty { discover.loadMore() }
                     }
-                    .task(id: discover.isLoading) {
+                    .task(id: mayLoad && trimmed.isEmpty && !discover.isLoading) {
                         // A short page can leave the end still in view once laid out.
-                        guard !discover.isLoading else { return }
+                        guard mayLoad, trimmed.isEmpty, !discover.isLoading else { return }
                         try? await Task.sleep(for: .milliseconds(250))
                         if !Task.isCancelled, nearEnd, trimmed.isEmpty { discover.loadMore() }
                     }
@@ -113,7 +124,7 @@ struct DiscoverScreen: View {
                         Button("Play top hit") { playItem = resultTargets.first }
                             .keyboardShortcut(.return, modifiers: .command)
                             .frame(width: 0, height: 0).opacity(0)
-                            .disabled(trimmed.isEmpty || resultTargets.isEmpty)
+                            .disabled(!active || trimmed.isEmpty || resultTargets.isEmpty)
                             .accessibilityHidden(true)
                     }
                 }
@@ -132,16 +143,23 @@ struct DiscoverScreen: View {
             AppNavigator.shared.requestedQuery = nil
             query = requested
         }
-        .onAppear {
-            discover.refresh(addons: settings.addons)
-            if let initialType { discover.selectType(initialType) }
-            applyFocusRequest()
+        .onChange(of: mayLoad, initial: true) { _, visible in
+            guard visible else { searchTask?.cancel(); return }
+            if needsCatalog {
+                discover.refresh(addons: settings.addons, initialType: initialType)
+                needsCatalog = false
+            }
+            if trimmed.count >= 2, lastRequested != trimmed { scheduleSearch() }
         }
+        .onChange(of: active, initial: true) { _, _ in applyFocusRequest() }
         .onChange(of: focusRequest.generation) { _, _ in applyFocusRequest() }
         .onChange(of: settings.addons) { _, _ in
-            discover.refresh(addons: settings.addons, force: true)
-            if let initialType { discover.selectType(initialType) }
-            if !trimmed.isEmpty { searchStore.search(query: trimmed, addons: settings.addons) }
+            if mayLoad {
+                discover.refresh(addons: settings.addons, initialType: initialType)
+            } else {
+                needsCatalog = true
+            }
+            if !trimmed.isEmpty { scheduleSearch() }
         }
         .onChange(of: settings.activeProfileID) { _, _ in scrollMemory.reset() }
         .onChange(of: query) { _, _ in
@@ -151,7 +169,9 @@ struct DiscoverScreen: View {
         }
         .onChange(of: focused) { _, isFocused in
             if !isFocused { keyboardSelection.clear() }
-            else { TitleIndexWarmer.shared.warmConnections(settings.addons) }
+            else if active && mayLoad && !SnapshotHarness.isActive {
+                TitleIndexWarmer.shared.warmConnections(settings.addons)
+            }
         }
         .onChange(of: searchStore.isLoading) { _, _ in recordIfSettled() }
         .onDisappear { searchTask?.cancel() }
@@ -182,7 +202,7 @@ struct DiscoverScreen: View {
                     }
                     return moved
                 },
-                selectAllGeneration: focusRequest.generation
+                selectAllGeneration: initialType == nil ? focusRequest.generation : 0
             )
             // Browsing pages keep search to hand; the search page is made of it.
             .frame(maxWidth: initialType != nil && trimmed.isEmpty ? 340 : .infinity, alignment: .leading)
@@ -205,7 +225,8 @@ struct DiscoverScreen: View {
                         highlightedQuery: highlightedRecentQuery,
                         onSelect: { query = $0; submit() },
                         onRemove: { history.remove($0) },
-                        horizontalPadding: padding
+                        horizontalPadding: padding,
+                        scrollMemory: recentScroll
                     )
                 }
                 discoverBrowse
@@ -219,7 +240,8 @@ struct DiscoverScreen: View {
                 onRetry: { searchStore.search(query: trimmed, addons: settings.addons) },
                 horizontalPadding: padding,
                 query: trimmed,
-                topHitFocusGeneration: topHitFocusGeneration
+                topHitFocusGeneration: topHitFocusGeneration,
+                onFocusField: { focused = true }
             )
         }
     }
@@ -274,6 +296,7 @@ struct DiscoverScreen: View {
             }
             .padding(.vertical, 4)
         }
+        .restoreHorizontalBrowseScroll(filterScroll)
         .padding(.horizontal, padding)
         .fMotion(Motion.snap, value: discover.selectedType)
     }
@@ -398,19 +421,19 @@ struct DiscoverScreen: View {
     }
 
     private func applyFocusRequest() {
-        guard focusRequest.generation != lastFocusGeneration else { return }
+        guard initialType == nil, active, mayLoad, focusRequest.generation != lastFocusGeneration else { return }
         lastFocusGeneration = focusRequest.generation
         focused = true
     }
 
     private func scheduleSearch() {
         searchTask?.cancel()
-        searchStore.preview(query: trimmed, addons: settings.addons)
-        if trimmed.count < 2 {
+        lastRequested = nil
+        guard mayLoad, trimmed.count >= 2 else {
             searchStore.clear()
-            lastRequested = nil
             return
         }
+        searchStore.preview(query: trimmed, addons: settings.addons)
         searchTask = Task {
             try? await Task.sleep(for: DiscoverSearchStore.typingPause)
             guard !Task.isCancelled else { return }
@@ -425,12 +448,12 @@ struct DiscoverScreen: View {
         let value = trimmed
         guard !value.isEmpty else { return }
         lastRequested = value
-        history.record(value)
+        if !SnapshotHarness.isActive { history.record(value) }
         searchStore.search(query: value, addons: settings.addons)
     }
 
     private func recordIfSettled() {
-        guard let lastRequested,
+        guard active, mayLoad, !SnapshotHarness.isActive, let lastRequested,
               lastRequested == trimmed,
               !searchStore.isLoading,
               !searchStore.sections.isEmpty else { return }

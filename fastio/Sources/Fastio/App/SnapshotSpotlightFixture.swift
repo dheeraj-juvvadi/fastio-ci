@@ -9,13 +9,43 @@ enum SnapshotSpotlightFixture: String, Sendable {
     case typeTitle = "home-spotlight-b"
     case film = "home-spotlight-c"
     case episode = "home-spotlight-d"
+    case shelf = "home-spotlight-shelf"
+    case posters = "home-spotlight-posters"
+
+    var usesFullCatalog: Bool { self == .shelf || self == .posters }
+
+    static let fullCatalogRequested: Bool = {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("--fastio-snapshots"), let index = args.firstIndex(of: "--fastio-snapshot-only"),
+              args.indices.contains(index + 1) else { return false }
+        return args[index + 1].split(separator: ",").contains { Self(rawValue: String($0))?.usesFullCatalog == true }
+    }()
+
+    /// A separate, deterministic provider response for populated shelf screenshots.
+    /// All IDs, dates, and artwork keys belong exclusively to the offline fixture.
+    static func catalog(series: Bool) -> [MediaItem] {
+        let names = series
+            ? ["Severance", "One Piece", "Tulsa King", "Arcane", "The Terminal List", "Panchayat",
+               "Crystal Lake", "MobLand", "VisionQuest", "Carrie", "Where the Mask Ends"]
+            : ["Spider-Man: Across the Spider-Verse", "Inception", "The Grand Budapest Hotel",
+               "Interstellar", "Her", "The Matrix", "Chhichhore", "Star Wars: Episode III - Revenge of the Sith",
+               "Back to the Future", "35 - Chinna Katha Kaadu", "The Prestige", "Gravity",
+               "Guardians of the Galaxy", "Sammohanam", "Whalefall", "Eternal Sunshine of the Spotless Mind",
+               "Street Fighter", "Arrival"]
+        let type: MediaType = series ? .series : .movie
+        let firstID = series ? 94_000_100 : 94_000_000
+        return names.enumerated().map { index, name in
+            MediaItem(id: "tmdb:\(firstID + index)", type: type, name: name,
+                      poster: "https://art.fastio-snapshot.invalid/home-spotlight-shelf/\(type.rawValue)-\(index)/poster")
+        }
+    }
 
     private var sample: (id: TitleID, name: String, template: String, expected: HomeSpotlightTreatment) {
         switch self {
         case .breakout: (TitleID(.tv, 93_000_001), "The Apothecary Diaries", "anime-of-the-week", .animeBreakout)
         case .typeTitle: (TitleID(.tv, 93_000_002), "Cyberpunk: Edgerunners", "anime-of-the-week", .animeTypeTitle)
         case .film: (TitleID(.movie, 93_000_003), "The Odyssey", "film-title-art", .filmTitleArt)
-        case .episode: (TitleID(.tv, 93_000_004), "LINK CLICK", "new-episode", .newEpisode)
+        case .episode, .shelf, .posters: (TitleID(.tv, 93_000_004), "LINK CLICK", "new-episode", .newEpisode)
         }
     }
 
@@ -40,7 +70,7 @@ enum SnapshotSpotlightFixture: String, Sendable {
             PersistenceWriter.shared.enqueue { DispatchQueue.main.async { ready.resume() } }
         }
         let history = WatchHistory.shared.entries
-        if self == .episode {
+        if self == .episode || usesFullCatalog {
             let previous = Self.previousEpisode
             guard history.contains(where: { $0.id == previous.id && $0.watched }) else {
                 throw SnapshotHarness.Failure(message: "The previous synthetic episode is missing.")
@@ -63,6 +93,9 @@ enum SnapshotSpotlightFixture: String, Sendable {
     }
 
     private func prepare(in directory: URL, now: Date) -> RecsPage? {
+        if usesFullCatalog {
+            return Self.fullPage(in: directory, now: now)
+        }
         let record = sample
         var title = Title(id: record.id, name: record.name)
         title.anime = self == .breakout || self == .typeTitle
@@ -76,5 +109,27 @@ enum SnapshotSpotlightFixture: String, Sendable {
         let cache = RecsArtworkCache(directory: directory)
         guard let card = cache.spotlight(candidate, title: title, metadata: metadata, now: now) else { return nil }
         return RecsPage(hero: nil, rows: [], spotlight: card).cached(in: directory, now: now)
+    }
+
+    private static func fullPage(in directory: URL, now: Date) -> RecsPage? {
+        let cache = RecsArtworkCache(directory: directory)
+        let films = ["Dune: Part Two", "Project Hail Mary", "Clayface"]
+        var cards = [RecsPage.Card]()
+        for variant in [Self.breakout, .typeTitle, .film, .episode] {
+            guard let card = variant.prepare(in: directory, now: now)?.spotlight else { return nil }
+            cards.append(card)
+        }
+        for (index, name) in films.enumerated() {
+            let title = Title(id: TitleID(.movie, 93_000_005 + index), name: name)
+            let base = "https://art.fastio-snapshot.invalid/home-spotlight-shelf/film-\(index)/"
+            let metadata = RecsSpotlightMetadata(id: title.id, poster: base + "poster",
+                backdrop: base + "backdrop", logo: base + "logo")
+            let subject = Page.Spotlight(template: "film-title-art", title: title.id, subject: name)
+            guard let card = cache.spotlight(subject, title: title, metadata: metadata, now: now) else { return nil }
+            cards.append(card)
+        }
+        let page = RecsPage(hero: nil, rows: [], spotlights: [3, 4, 0, 5, 1, 2, 6].map { cards[$0] })
+        guard let result = page.cached(in: directory, now: now), result.spotlights.count == cards.count else { return nil }
+        return result
     }
 }

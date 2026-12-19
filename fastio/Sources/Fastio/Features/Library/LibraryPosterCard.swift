@@ -8,6 +8,8 @@ struct LibraryPosterCard: View {
     var isSaved = true
     let status: String
     var collections: [UserCollection] = []
+    let posters: PosterCustomization
+    let profile: UUID?
     var focus: FocusState<String?>.Binding
     var onOpen: () -> Void
     var onPlay: () -> Void
@@ -19,7 +21,6 @@ struct LibraryPosterCard: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.screenIsActive) private var screenIsActive
-    @ObservedObject private var settings = Settings.shared
     @State private var hovered = false
 
     private var key: String { "\(item.type.rawValue):\(item.id)" }
@@ -84,16 +85,16 @@ struct LibraryPosterCard: View {
                         .customPoster(for: item, on: posterSurface, size: CGSize(width: width ?? 176, height: (width ?? 176) * 1.5))
                 }
             }
-            .posterPreview(item: item, hovered: hovered && screenIsActive, preferences: settings.posters.previews, profile: settings.activeProfileID)
+            .posterPreview(item: item, hovered: hovered && screenIsActive, preferences: posters.previews, profile: profile)
             .clipShape(RoundedRectangle(cornerRadius: Radius.artwork))
     }
 
     @ViewBuilder private var posterImage: some View {
         let fallbackURL = (item.poster ?? item.background).flatMap(URL.init(string:))
         let targetSize = CGSize(width: width ?? 176, height: (width ?? 176) * 1.5)
-        if settings.posters.artSource == .pictorium {
+        if posters.artSource == .pictorium {
             PictoriumPosterArt(item: item, fallbackURL: fallbackURL, targetSize: targetSize,
-                               instance: settings.posters.pictoriumInstance,
+                               instance: posters.pictoriumInstance,
                                language: EnrichmentStore.shared.settings.tmdbLanguage)
                 .environment(\.screenIsActive, screenIsActive && !reduceMotion)
         } else {

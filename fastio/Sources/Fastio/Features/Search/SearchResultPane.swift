@@ -1,10 +1,40 @@
 import SwiftUI
 
+/// Owned above the retiring pane. Only the pane observes keyboard movement.
+/// Keep a single inspector offset, not a history of every result inspected.
+@MainActor
+final class SearchPaneMemory: ObservableObject {
+    @Published var selectionID: String?
+    let list = BrowseScrollMemory()
+    let filters = BrowseHorizontalScrollMemory()
+    let people = BrowseHorizontalScrollMemory()
+    let legend = BrowseHorizontalScrollMemory()
+    let recents = BrowseHorizontalScrollMemory()
+    private var inspectorID: String?
+    private var inspectorOffset = BrowseScrollMemory()
+
+    func inspector(for id: String) -> BrowseScrollMemory {
+        if inspectorID != id {
+            inspectorID = id
+            // Late geometry callbacks still reference the outgoing inspector.
+            inspectorOffset = BrowseScrollMemory()
+        }
+        return inspectorOffset
+    }
+
+    func resetSelection() {
+        if selectionID != nil { selectionID = nil }
+        list.reset()
+        inspectorID = nil
+    }
+}
+
 struct SearchResultPane<Trailing: View>: View {
     let projection: SearchProjection
     let query: String
     let order: [SearchScope]
     @Binding var scope: SearchScope
+    @ObservedObject var memory: SearchPaneMemory
     let fieldCommand: SearchFieldCommand?
     let focusGeneration: Int
     let highlightedID: String?
@@ -19,7 +49,10 @@ struct SearchResultPane<Trailing: View>: View {
 
     @Environment(\.screenIsActive) private var active
     @FocusState private var focused: Bool
-    @State private var selectionID: String?
+    private var selectionID: String? {
+        get { memory.selectionID }
+        nonmutating set { memory.selectionID = newValue }
+    }
     private var selected: SearchHit? { projection.selection(selectionID) }
 
     var body: some View {
@@ -30,6 +63,7 @@ struct SearchResultPane<Trailing: View>: View {
                     results(compact: compact)
                     if !compact, let selected {
                         ScrollView { inspector(selected).padding(.bottom, 24) }
+                            .restoreBrowseScroll(memory.inspector(for: selected.id))
                             .frame(width: min(440, max(280, geometry.size.width * 0.346)))
                             .scrollIndicators(.hidden)
                             .id(selected.id)
@@ -38,8 +72,6 @@ struct SearchResultPane<Trailing: View>: View {
             }
             if let selected { legend(person: selected.person != nil) }
         }
-        .onChange(of: query) { _, _ in selectionID = nil }
-        .onChange(of: scope) { _, _ in selectionID = nil }
         .onChange(of: active) { _, now in if !now { focused = false } }
         .onChange(of: highlightedID) { _, value in
             if let value, let hit = projection.hits.first(where: {
@@ -83,6 +115,7 @@ struct SearchResultPane<Trailing: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 24)
             }
+            .restoreBrowseScroll(memory.list)
             .focusable()
             .focused($focused)
             .focusEffectDisabled()
@@ -188,6 +221,7 @@ struct SearchResultPane<Trailing: View>: View {
                     }
                 }
             }
+            .restoreHorizontalBrowseScroll(memory.people)
             .frame(height: 50)
             .onChange(of: selected?.person?.id) { _, key in if let key { reader.scrollTo(key) } }
         }
@@ -204,6 +238,7 @@ struct SearchResultPane<Trailing: View>: View {
             }
             .padding(.vertical, 11)
         }
+        .restoreHorizontalBrowseScroll(memory.legend)
         .overlay(alignment: .top) { Rectangle().fill(Theme.fill2).frame(height: 1) }
         .foregroundStyle(Theme.ink2)
     }

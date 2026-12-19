@@ -26,6 +26,7 @@ struct SearchFilterRow: View {
     var languages: [String] = []
     var showsPeople = false
     var showsCounts = true
+    var scrollMemory: BrowseHorizontalScrollMemory? = nil
 
     /// The chips in order, for ⇥ / ⇧⇥ from the results list.
     static func order(languages: [String], showsPeople: Bool) -> [SearchScope] {
@@ -54,6 +55,7 @@ struct SearchFilterRow: View {
                 }
                 .padding(.vertical, 4)
             }
+            .restoreHorizontalBrowseScroll(scrollMemory)
             .onChange(of: scope) { _, value in reader.scrollTo(value) }
         }
     }

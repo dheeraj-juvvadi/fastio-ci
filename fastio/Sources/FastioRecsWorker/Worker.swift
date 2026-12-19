@@ -146,17 +146,17 @@ enum RecsWorker {
                 guard cards.count >= minimum else { return nil }
                 return RecsPage.Row(id: row.id, label: row.label, cards: cards)
             }
-            let spotlight = result.page.spotlights.lazy.compactMap { subject -> RecsPage.Card? in
+            let spotlights = result.page.spotlights.compactMap { subject -> RecsPage.Card? in
                 let id = subject.title
                 guard let title = ranked[id]?.title ?? catalog[id] else { return nil }
                 return localArt.spotlight(subject, title: title, metadata: metadata[id],
                     lane: ranked[id]?.lane, propensity: ranked[id]?.propensity, era: result.page.periods?[id], now: now)
-            }.first
+            }
             let premium = result.page.premium.flatMap { pick -> RecsPage.Card? in
                 guard let title = ranked[pick.title]?.title ?? catalog[pick.title] else { return nil }
                 return localArt.premium(pick, title: title, metadata: metadata[pick.title], now: now)
             }
-            page = RecsPage(hero: hero.flatMap(feature), rows: preparedRows, spotlight: spotlight, premium: premium)
+            page = RecsPage(hero: hero.flatMap(feature), rows: preparedRows, spotlights: spotlights, premium: premium)
             if attempt == 1 || rejected.isEmpty { break }
         }
         if !page.isEmpty {

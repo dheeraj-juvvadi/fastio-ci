@@ -19,21 +19,67 @@ struct SearchResultsView: View {
     var highlightedRecent: String?
 
     @Environment(\.screenIsActive) private var active
+    @Environment(\.mountsBrowseContent) private var mounted
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @ObservedObject private var settings = Settings.shared
-    @ObservedObject private var enrichment = EnrichmentStore.shared
     @ObservedObject private var searches = SearchHistoryStore.shared
-    @ObservedObject private var history = WatchHistory.shared
-    @ObservedObject private var library = LibraryStore.shared
-    @ObservedObject private var watched = WatchedStore.shared
+    private let enrichment = EnrichmentStore.shared
+    private let history = WatchHistory.shared
+    private let library = LibraryStore.shared
+    @State private var preservePane = false
     @State private var scope = SearchScope.all
     @State private var metadata = SearchFactSnapshot()
     @State private var playItem: MediaItem?
     @State private var person: SearchPerson?
     @State private var recent: [MediaItem] = []
+    @State private var memory = SearchPaneMemory()
 
     private var working: Bool { store.isLoading || store.isPending || !store.loadingGroups.isEmpty }
 
+    /// Freeze this decision on departure so enabling a provider in Settings
+    /// cannot mount an inactive pane. Preserve provider and VoiceOver state.
+    private var preservation: Bool? {
+        guard mounted else { return nil }
+        let posters = settings.posters
+        return voiceOver || posters.artSource == .pictorium || posters.usesTemplate(on: .search)
+    }
+
     var body: some View {
+        // Retire the list and inspector only after the outgoing transition.
+        // The field, typed scope, in-flight store, sheets and offsets survive.
+        VStack(spacing: 0) {
+            if mounted || preservePane {
+                SearchLiveResults(history: history, library: library, enrichment: enrichment) { playback in
+                    results(playback: playback)
+                }
+            }
+            else { Color.clear }
+        }
+        .frame(height: onDiscover == nil ? 560 : nil, alignment: .top)
+        .padding(.horizontal, horizontalPadding)
+        .environment(\.customPosterSurface, .search)
+        .onChange(of: preservation, initial: true) { _, keep in
+            if let keep, preservePane != keep { preservePane = keep }
+        }
+        .onChange(of: scope) { _, _ in memory.resetSelection() }
+        .onChange(of: query) { _, _ in memory.resetSelection() }
+        .onChange(of: searches.enabled) { _, _ in updateRecent() }
+        .sheet(item: $playItem) { item in
+            DetailSheetPage { NavigationStack { DetailScreen(item: item, autoPlay: true) } }
+        }
+        .sheet(item: $person) { credit in
+            if let id = credit.tmdbID {
+                DetailSheetPage {
+                    PersonDetailScreen(personID: id, onOpenDetails: { item in
+                        person = nil
+                        onOpenDetails?(item)
+                    }, onClose: { person = nil })
+                }
+            }
+        }
+    }
+
+    private func results(playback: SearchPlaybackIndex) -> some View {
         let display = query.isEmpty ? recent : store.displayItems
         let known = query.isEmpty || store.selectedAddon != nil ? [] : recent
         let sections = query.isEmpty ? [] : store.visibleSections
@@ -50,32 +96,29 @@ struct SearchResultsView: View {
         let showsPeople = projection.counts.people > 0 || scope == .people ||
             (request.configured && request.modules.contains(.credits))
         let order = SearchFilterRow.order(languages: languages, showsPeople: showsPeople)
-        VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: 16) {
             SearchFilterRow(store: store, scope: $scope, counts: projection.counts, languages: languages,
-                            showsPeople: showsPeople, showsCounts: !query.isEmpty && (!waiting || !display.isEmpty))
-            SearchResultPane(projection: projection, query: query, order: order, scope: $scope,
+                            showsPeople: showsPeople, showsCounts: !query.isEmpty && (!waiting || !display.isEmpty),
+                            scrollMemory: memory.filters)
+            SearchResultPane(projection: projection, query: query, order: order, scope: $scope, memory: memory,
                              fieldCommand: fieldCommand, focusGeneration: topHitFocusGeneration,
                              highlightedID: highlightedID, onFocusField: onFocusField, onClear: onClear, onRetry: onRetry,
                              onOpen: { onOpenDetails?($0) }, onPlay: { playItem = $0 }, onPerson: { person = $0 },
-                             state: { state(for: $0, facts: facts) },
+                             state: { playback.state(for: $0, facts: facts) },
                              trailing: {
                                  SearchResultFooter(store: store, query: query, scope: $scope,
                                                     empty: projection.hits.isEmpty, loading: waiting,
                                                     hasFallback: projection.fallbackMessage != nil,
                                                     onRetry: onRetry, onSeeAll: onSeeAll, onFocusField: onFocusField,
                                                     onSelectRecent: onSelectRecent, onDiscover: onDiscover,
-                                                    highlightedRecent: highlightedRecent)
+                                                    highlightedRecent: highlightedRecent, recentScroll: memory.recents)
                              })
         }
-        .frame(height: onDiscover == nil ? 560 : nil, alignment: .top)
-        .padding(.horizontal, horizontalPadding)
-        .environment(\.customPosterSurface, .search)
-        .onChange(of: active, initial: true) { _, _ in updateRecent() }
-        .onChange(of: searches.enabled) { _, _ in updateRecent() }
+        .onChange(of: active && mounted, initial: true) { _, _ in updateRecent() }
         .onChange(of: history.entries) { _, _ in updateRecent() }
         .onChange(of: library.items) { _, _ in updateRecent() }
-        .task(id: active ? request : nil) {
-            guard active, !store.isPending else { return }
+        .task(id: active && mounted ? request : nil) {
+            guard active, mounted, !store.isPending else { return }
             guard !display.isEmpty || !known.isEmpty else {
                 metadata = SearchFactSnapshot(request: request)
                 return
@@ -84,19 +127,6 @@ struct SearchResultsView: View {
             let values = await cache.read(query: query, items: display + known, sections: sections)
             guard !Task.isCancelled, active, settings.activeProfileID == request.profile else { return }
             metadata = SearchFactSnapshot(request: request, facts: values)
-        }
-        .sheet(item: $playItem) { item in
-            DetailSheetPage { NavigationStack { DetailScreen(item: item, autoPlay: true) } }
-        }
-        .sheet(item: $person) { credit in
-            if let id = credit.tmdbID {
-                DetailSheetPage {
-                    PersonDetailScreen(personID: id, onOpenDetails: { item in
-                        person = nil
-                        onOpenDetails?(item)
-                    }, onClose: { person = nil })
-                }
-            }
         }
     }
 
@@ -109,16 +139,71 @@ struct SearchResultsView: View {
 
     private func updateRecent() {
         guard searches.enabled else { recent = []; return }
-        guard active else { return }
+        guard active, mounted else { return }
+        guard !history.entries.isEmpty else {
+            if !recent.isEmpty { recent = [] }
+            return
+        }
         let saved = Array(settings.home.seriesMetadata.values) + library.items.map(\.mediaItem)
-        recent = SearchProjection.recent(entries: history.entries, saved: saved, enabled: true)
+        let next = SearchProjection.recent(entries: history.entries, saved: saved, enabled: true)
+        if next != recent { recent = next }
+    }
+}
+
+/// These subscriptions and the playback index go away with the result rows.
+/// Projecting new provider pages never rebuilds unchanged watch history.
+private struct SearchLiveResults<Content: View>: View {
+    @ObservedObject var history: WatchHistory
+    @ObservedObject var library: LibraryStore
+    @ObservedObject var enrichment: EnrichmentStore
+    @ObservedObject private var watched = WatchedStore.shared
+    @State private var cache = SearchPlaybackCache()
+    let render: (SearchPlaybackIndex) -> Content
+
+    var body: some View {
+        render(cache.index(history: history.entries, watched: watched.items, library: library.items))
+    }
+}
+
+private final class SearchPlaybackCache {
+    private var history: [WatchHistoryEntry] = []
+    private var watched: [WatchedItem] = []
+    private var library: [LibraryItem] = []
+    private var value = SearchPlaybackIndex(history: [], watched: [], library: [])
+
+    func index(history: [WatchHistoryEntry], watched: [WatchedItem], library: [LibraryItem]) -> SearchPlaybackIndex {
+        guard self.history != history || self.watched != watched || self.library != library else { return value }
+        self.history = history
+        self.watched = watched
+        self.library = library
+        value = SearchPlaybackIndex(history: history, watched: watched, library: library)
+        return value
+    }
+}
+
+/// A row looks up only its own episodes, watched types and exact saved key.
+struct SearchPlaybackIndex {
+    private let history: [WatchHistoryEntry]
+    private let entriesByID: [String: [Int]]
+    private let watchedByID: [String: Set<String>]
+    private let saved: Set<BrowseTitleKey>
+
+    init(history: [WatchHistoryEntry], watched: [WatchedItem], library: [LibraryItem]) {
+        self.history = history
+        entriesByID = Dictionary(grouping: history.indices) { history[$0].itemID }
+        var types: [String: Set<String>] = [:]
+        for item in watched { types[item.itemID, default: []].insert(item.type) }
+        watchedByID = types
+        saved = Set(library.lazy.map(BrowseTitleKey.init))
     }
 
-    private func state(for item: MediaItem, facts: [String: SearchTitleFacts]) -> SearchTitleState {
+    func state(for item: MediaItem, facts: [String: SearchTitleFacts]) -> SearchTitleState {
         let type = item.type.rawValue
         let aliases = watchedTypeAliases(type)
-        let entries = history.entries.filter { $0.itemID == item.id && aliases.contains($0.mediaType) }
-        let marked = watched.items.contains { $0.itemID == item.id && aliases.contains($0.type) } ||
+        let entries = (entriesByID[item.id] ?? []).compactMap { offset in
+            aliases.contains(history[offset].mediaType) ? history[offset] : nil
+        }
+        let marked = watchedByID[item.id]?.isDisjoint(with: aliases) == false ||
             entries.contains(where: \.isEffectivelyCompleted)
         var progress = HomeHeroProgress.progress(for: item, entries: entries.filter { $0.progress > 0 || $0.watched })
         if item.type == .movie, progress.runtimeMinutes == nil,
@@ -127,7 +212,7 @@ struct SearchResultsView: View {
             progress.runtimeMinutes = Int((seconds / 60).rounded())
         }
         return SearchTitleState(item: item, facts: facts[SearchFactsLogic.key(item)] ?? SearchTitleFacts(),
-                                progress: progress, watched: marked, saved: library.isSaved(id: item.id, type: type))
+                                progress: progress, watched: marked, saved: saved.contains(BrowseTitleKey(item)))
     }
 }
 

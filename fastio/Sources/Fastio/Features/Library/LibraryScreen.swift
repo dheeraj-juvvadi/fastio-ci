@@ -45,11 +45,58 @@ private struct LibraryRemoval: Identifiable {
     let profileID: UUID?
 }
 
-struct LibraryWidthKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+private struct LibraryViewOptions: Equatable {
+    let filters: LibraryFilters
+    let type: String?
+    let quick: LibraryQuickFilter
+    let sort: LibrarySortOption
+    let shuffleSeed: Int
+    let extraSort: LibraryExtraSort?
+    let shelves: Bool
+}
+
+/// Group changes made by the same action (for example a watched override
+/// plus a history merge) into one projection while the wall is mounted.
+struct LibraryWallInputs: Equatable {
+    struct Playback: Equatable {
+        let watched: [WatchedItem]
+        let entries: [WatchHistoryEntry]
+        let overrides: [String: Bool]
+        let remoteWatched: Set<String>
+        let dismissed: [String: Date]
+        let furthest: Bool
     }
+
+    let playback: Playback
+    let local: [LibraryItem]
+    let remote: [LibraryItem]
+    let hidden: Set<String>
+}
+
+/// The stores remain owned outside the scroll view. Their high-frequency
+/// notifications only affect the wall, never a hidden tab or a sheet owner.
+private struct LibraryLiveContent<Content: View>: View {
+    @ObservedObject var history: WatchHistory
+    @ObservedObject var watched: WatchedStore
+    @ObservedObject var cloud: DebridStore
+    let render: () -> Content
+
+    var body: some View { render() }
+}
+
+private protocol LibraryPosterRow {
+    var libraryPosterKey: String { get }
+    var posterMedia: MediaItem { get }
+}
+
+extension LibraryItem: LibraryPosterRow {
+    fileprivate var libraryPosterKey: String { "\((MediaType(rawValue: type) ?? .movie).rawValue):\(id)" }
+    fileprivate var posterMedia: MediaItem { mediaItem }
+}
+
+private struct LibraryPosterMenus {
+    let saved: Set<BrowseTitleKey>
+    let collections: [UserCollection]
 }
 
 /// Keep destinations on a stable navigation root. The inactive branch keeps
@@ -97,11 +144,11 @@ final class LibraryHorizontalOffsets {
 struct LibraryScreen: View {
     @ObservedObject var store = LibraryStore.shared
     @ObservedObject var display = LibraryDisplaySettings.shared
-    @ObservedObject private var history = WatchHistory.shared
-    @ObservedObject var watched = WatchedStore.shared
+    private let history = WatchHistory.shared
+    private let watched = WatchedStore.shared
     @ObservedObject var collections = CollectionStore.shared
     @ObservedObject var settings = Settings.shared
-    @ObservedObject private var cloudSettings = DebridStore.shared
+    private let cloudSettings = DebridStore.shared
     @ObservedObject var credentials = TrackingCredentialStore.shared
     @ObservedObject var servers = MediaServerStore.shared
     @StateObject var remote = RemoteLibraryStore()
@@ -174,6 +221,20 @@ struct LibraryScreen: View {
 
     private var canRefreshLibrary: Bool { mountsBrowseContent && screenIsActive }
 
+    private var wallOptions: LibraryViewOptions {
+        LibraryViewOptions(filters: filters, type: selectedType, quick: quickFilter, sort: display.sortOption,
+                           shuffleSeed: shuffleSeed, extraSort: extraSort, shelves: usingShelves)
+    }
+
+    private var wallInputs: LibraryWallInputs {
+        let snapshot = source != .local && remote.identity == sourceIdentity ? remote.snapshot : nil
+        let playback = LibraryWallInputs.Playback(watched: watched.items, entries: history.entries,
+            overrides: watchedOverrides, remoteWatched: snapshot?.watchedKeys ?? [],
+            dismissed: settings.home.dismissedEntries, furthest: settings.home.upNextFromFurthest)
+        return LibraryWallInputs(playback: playback, local: store.items, remote: snapshot?.items ?? [],
+                                 hidden: hiddenRemovalKeys)
+    }
+
     private var libraryScrollContent: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -197,27 +258,21 @@ struct LibraryScreen: View {
         }
         // Do not retain previous collections for SwiftUI equality checks
         // while hidden. The activation task refreshes from current stores.
-        .onChange(of: remote.snapshot?.items) { _, _ in refreshSections() }
-        .onChange(of: remote.snapshot?.watchedKeys) { _, _ in refreshSections() }
-        .onChange(of: watchedOverrides) { _, _ in refreshSections() }
-        .onChange(of: hiddenRemovalKeys) { _, _ in refreshSections() }
-        .onChange(of: watched.items) { _, _ in refreshSections() }
-        .onChange(of: history.entries) { _, _ in refreshSections() }
-        .onChange(of: store.items) { _, _ in refreshSections() }
-        .onChange(of: settings.home.dismissedEntries) { _, _ in refreshSections() }
-        .onChange(of: settings.home.upNextFromFurthest) { _, _ in refreshSections() }
+        .onChange(of: wallInputs) { previous, next in
+            if previous.playback != next.playback { refreshSections() }
+            else { refreshProjection() }
+        }
     }
 
     private var libraryRoot: some View {
-        BrowseScrollHost(mounted: mountsBrowseContent) { libraryScrollContent }
+        BrowseScrollHost(mounted: mountsBrowseContent) {
+            LibraryLiveContent(history: history, watched: watched, cloud: cloudSettings) { libraryScrollContent }
+        }
         .background(Theme.canvas)
         .environment(\.artContext, false)
-        .background(
-            GeometryReader { geo in
-                Color.clear.preference(key: LibraryWidthKey.self, value: geo.size.width)
-            }
-        )
-        .onPreferenceChange(LibraryWidthKey.self) { width = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+            if $0 > 0, width != $0 { width = $0 }
+        }
         .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
         .navigationDestination(for: LibraryPlayRequest.self) { DetailScreen(item: $0.item, autoPlay: true) }
         .navigationDestination(for: LibraryBrowseRoute.self) { route in
@@ -266,21 +321,15 @@ struct LibraryScreen: View {
                 loadedRemoteTaskID = nil
                 refreshSections()
             }
-            .onChange(of: filters) { _, _ in refreshSections(); resetGrid() }
-            .onChange(of: selectedType) { _, _ in refreshSections(); resetGrid() }
-            .onChange(of: quickFilter) { _, _ in refreshSections(); resetGrid() }
+            .onChange(of: wallOptions) { _, _ in refreshProjection(); resetGrid() }
             .onChange(of: source) { _, _ in resetForSourceChange() }
     }
 
     private var libraryContent: some View {
         libraryContentWithProfileObservers
-            .onChange(of: display.sortOption) { _, _ in refreshSections(); resetGrid() }
-            .onChange(of: shuffleSeed) { _, _ in refreshSections(); resetGrid() }
-            .onChange(of: extraSort) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: tab) { _, _ in resetGrid() }
             .onChange(of: expandedSection) { _, _ in resetGrid() }
             .onChange(of: selectedCollectionID) { _, _ in resetGrid() }
-            .onChange(of: usingShelves) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: screenIsActive) { _, isActive in
                 if !isActive {
                     focusedPoster = nil
@@ -304,7 +353,7 @@ struct LibraryScreen: View {
         )
         guard !Task.isCancelled, canRefreshLibrary, requested == remoteTaskID else { return }
         loadedRemoteTaskID = requested
-        refreshSections()
+        // The mounted snapshot observer refreshes the projection on change.
     }
 
     private func resetForProfileChange() {
@@ -346,7 +395,6 @@ struct LibraryScreen: View {
 
     private func resetForSourceChange() {
         expandedSection = nil
-        refreshSections()
         filters.listID = nil
         tab = .saved
         selectedCollectionID = nil
@@ -621,15 +669,28 @@ struct LibraryScreen: View {
         }
     }
 
-    private func posterGrid(_ items: [MediaItem]) -> some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
-            ForEach(items.filter { !hiddenRemovalKeys.contains($0.libraryPosterKey) }, id: \.libraryPosterKey) { item in
-                posterCard(item, width: wallLayout.cardWidth)
+    private var posterMenus: LibraryPosterMenus {
+        LibraryPosterMenus(saved: Set(store.items.lazy.map(BrowseTitleKey.init)), collections: collections.ordered)
+    }
+
+    /// Only build MediaItem values for the cells SwiftUI actually requests.
+    /// The keyboard uses the same filtered indices as the rendered grid.
+    private func posterGrid<Row: LibraryPosterRow>(_ items: [Row]) -> some View {
+        let rows = hiddenRemovalKeys.isEmpty ? items : items.filter { !hiddenRemovalKeys.contains($0.libraryPosterKey) }
+        let layout = wallLayout
+        let menus = posterMenus
+        return LazyVGrid(columns: layout.columns, alignment: .leading, spacing: 18) {
+            ForEach(rows.enumerated(), id: \.element.libraryPosterKey) { index, row in
+                posterCard(row.posterMedia, width: layout.cardWidth, menus: menus) { direction in
+                    if let next = layout.destination(from: index, direction: direction, total: rows.count) {
+                        focusedPoster = rows[next].libraryPosterKey
+                    }
+                }
                     .onAppear {
                         guard screenIsActive, initialFocusPending, path.isEmpty, tab == .saved,
-                              items.first?.libraryPosterKey == item.libraryPosterKey else { return }
+                              index == 0 else { return }
                         initialFocusPending = false
-                        focusedPoster = item.libraryPosterKey
+                        focusedPoster = row.libraryPosterKey
                     }
             }
         }
@@ -806,7 +867,12 @@ struct LibraryScreen: View {
                                          overrides: watchedOverrides, remoteWatched: remoteMarks ?? [],
                                          preferences: settings.home)
         playbackIndex = index
-        let projected = projectItems(using: index)
+        refreshProjection()
+    }
+
+    private func refreshProjection() {
+        guard canRefreshLibrary else { return }
+        let projected = projectItems(using: playbackIndex)
         visibleItems = projected
         wallReady = true
         if usingShelves {
@@ -829,22 +895,23 @@ struct LibraryScreen: View {
         } else if usingShelves {
             horizontalShelves
         } else {
-            posterGrid(matches.map(\.mediaItem))
+            posterGrid(matches)
         }
     }
 
     private var horizontalShelves: some View {
-        VStack(alignment: .leading, spacing: 26) {
+        let menus = posterMenus
+        return VStack(alignment: .leading, spacing: 26) {
             ForEach(sortedSections) { section in
-                let items = section.items.filter { !hiddenRemovalKeys.contains($0.displayKey) }
+                let items = hiddenRemovalKeys.isEmpty ? section.items : section.items.filter { !hiddenRemovalKeys.contains($0.displayKey) }
                 if !items.isEmpty {
-                    shelf(LibrarySection(type: section.type, displayTitle: section.displayTitle, items: items))
+                    shelf(LibrarySection(type: section.type, displayTitle: section.displayTitle, items: items), menus: menus)
                 }
             }
         }
     }
 
-    private func shelf(_ section: LibrarySection) -> some View {
+    private func shelf(_ section: LibrarySection, menus: LibraryPosterMenus) -> some View {
         let preview = Array(section.items.prefix(Self.previewLimit))
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -859,7 +926,9 @@ struct LibraryScreen: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(preview) { item in
-                        posterCard(item.mediaItem, width: min(176, max(128, settings.posters.width)))
+                        posterCard(item.mediaItem, width: min(176, max(128, settings.posters.width)), menus: menus) {
+                            moveFocus(from: item.mediaItem, direction: $0)
+                        }
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
@@ -878,12 +947,13 @@ struct LibraryScreen: View {
             }
             .padding(.horizontal, horizontalPadding)
 
-            posterGrid(items.map(\.mediaItem))
+            posterGrid(items)
         }
     }
 
-    private func posterCard(_ item: MediaItem, width cardWidth: CGFloat) -> some View {
-        let saved = store.isSaved(id: item.id, type: item.type.rawValue)
+    private func posterCard(_ item: MediaItem, width cardWidth: CGFloat, menus: LibraryPosterMenus,
+                            onMove: @escaping (MoveCommandDirection) -> Void) -> some View {
+        let saved = menus.saved.contains(BrowseTitleKey(item))
         let metadata = item.type == .series || item.type == .tv ? settings.home.seriesMetadata[item.id] : nil
         return LibraryPosterCard(
             item: item,
@@ -892,11 +962,13 @@ struct LibraryScreen: View {
             isWatched: titleIsWatched(item.toLibraryItem()),
             isSaved: saved,
             status: playbackIndex.caption(for: item, metadata: metadata, saved: saved),
-            collections: collections.ordered,
+            collections: menus.collections,
+            posters: settings.posters,
+            profile: settings.activeProfileID,
             focus: $focusedPoster,
             onOpen: { open(item) },
             onPlay: { play(item) },
-            onMove: { moveFocus(from: item, direction: $0) },
+            onMove: onMove,
             onToggleLibrary: { toggleLibrary(item) },
             onToggleWatched: { toggleWatched(item) },
             onToggleCollection: { collectionID in
@@ -983,16 +1055,17 @@ struct LibraryScreen: View {
     private var watchedPosterItems: [MediaItem] {
         var seen = Set<String>()
         var result: [MediaItem] = []
+        let saved = Dictionary(store.items.lazy.map { (BrowseTitleKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         for item in watched.items.sorted(by: { $0.markedAt > $1.markedAt }) {
             let key = "\(item.type):\(item.itemID)"
             if seen.contains(key) { continue }
             seen.insert(key)
-            result.append(store.item(id: item.itemID, type: item.type)?.mediaItem ?? item.mediaItem)
+            result.append(saved[BrowseTitleKey(id: item.itemID, type: item.type)]?.mediaItem ?? item.mediaItem)
         }
         for entry in history.entries where entry.isEffectivelyCompleted || watchedOverrides["\(entry.mediaType):\(entry.itemID)"] == true {
             let key = "\(entry.mediaType):\(entry.itemID)"
             if seen.insert(key).inserted {
-                result.append(store.item(id: entry.itemID, type: entry.mediaType)?.mediaItem ?? entry.mediaItem)
+                result.append(saved[BrowseTitleKey(id: entry.itemID, type: entry.mediaType)]?.mediaItem ?? entry.mediaItem)
             }
         }
         return result.filter { watchedOverrides[$0.libraryPosterKey] != false }
@@ -1137,7 +1210,7 @@ struct LibraryScreen: View {
                     message: "Use a poster's context menu to add titles."
                 )
             } else {
-                posterGrid(collection.items.map(\.mediaItem))
+                posterGrid(collection.items)
             }
         }
     }
@@ -1212,8 +1285,9 @@ struct LibraryScreen: View {
     }
 }
 
-private extension MediaItem {
-    var libraryPosterKey: String { "\(type.rawValue):\(id)" }
+extension MediaItem: LibraryPosterRow {
+    fileprivate var libraryPosterKey: String { "\(type.rawValue):\(id)" }
+    fileprivate var posterMedia: MediaItem { self }
 }
 
 struct CollectionFolderRoute: Hashable {

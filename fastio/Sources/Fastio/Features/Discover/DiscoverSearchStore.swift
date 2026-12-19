@@ -63,9 +63,13 @@ final class DiscoverSearchStore: ObservableObject {
     }
 
     var visibleSections: [DiscoverSearchSection] {
-        sections.filter { section in
+        guard selectedType != nil || selectedAddon != nil else { return sections }
+        let allowed = selectedAddon.map { addon in
+            Set(requests.lazy.filter { $0.addon.id == addon }.map(\.id))
+        }
+        return sections.filter { section in
             (selectedType == nil || section.type == selectedType) &&
-            (selectedAddon == nil || requests.first { $0.id == section.id }?.addon.id == selectedAddon)
+            (allowed?.contains(section.id) ?? true)
         }
     }
 
@@ -83,35 +87,52 @@ final class DiscoverSearchStore: ObservableObject {
 
     /// What is on screen, in order, once each: the keyboard walks this.
     var displayItems: [MediaItem] {
-        var seen = Set<String>()
-        let rows = visibleBest + (combined ? combinedItems : visibleSections.flatMap(\.items))
-        return rows.filter { seen.insert("\($0.type.rawValue):\($0.id)").inserted }
+        Self.orderedItems(best: visibleBest, sections: visibleSections, combinedQuery: combined ? query : nil)
     }
 
     var combinedItems: [MediaItem] {
-        var seen = Set<String>()
-        let unique = visibleSections.flatMap(\.items).filter {
-            seen.insert("\($0.type.rawValue):\($0.id)").inserted
+        Self.orderedItems(best: [], sections: visibleSections, combinedQuery: query)
+    }
+
+    /// Stable three-way partition. Dedupe before ranking, keeping the first
+    /// provider's metadata and the existing keyboard order within each rank.
+    nonisolated static func orderedItems(best: [MediaItem], sections: [DiscoverSearchSection],
+                                         combinedQuery: String?) -> [MediaItem] {
+        let query = combinedQuery?.lowercased()
+        var seen = Set<BrowseTitleKey>()
+        var result = best.filter { seen.insert(BrowseTitleKey($0)).inserted }
+        var prefixes: [MediaItem] = []
+        var remaining: [MediaItem] = []
+        for section in sections {
+            for item in section.items where seen.insert(BrowseTitleKey(item)).inserted {
+                guard let query else { result.append(item); continue }
+                let name = item.name.lowercased()
+                if name == query { result.append(item) }
+                else if name.hasPrefix(query) { prefixes.append(item) }
+                else { remaining.append(item) }
+            }
         }
-        let value = query.lowercased()
-        func rank(_ item: MediaItem) -> Int {
-            let name = item.name.lowercased()
-            return name == value ? 0 : (name.hasPrefix(value) ? 1 : 2)
-        }
-        return unique.enumerated().sorted {
-            rank($0.element) == rank($1.element) ? $0.offset < $1.offset : rank($0.element) < rank($1.element)
-        }.map(\.element)
+        result.append(contentsOf: prefixes)
+        result.append(contentsOf: remaining)
+        return result
     }
 
     func clear() {
         generation = UUID()
         searchTask?.cancel()
+        searchTask = nil
         pageTasks.values.forEach { $0.cancel() }
         pageTasks = [:]
         requests = []; query = ""; duplicatePages = [:]
-        sections = []; failures = []; nextOffsets = [:]; loadingGroups = []
-        isLoading = false; emptyReason = nil; errorMessage = nil
-        best = []; isPending = false
+        if !sections.isEmpty { sections = [] }
+        if !failures.isEmpty { failures = [] }
+        if !nextOffsets.isEmpty { nextOffsets = [:] }
+        if !loadingGroups.isEmpty { loadingGroups = [] }
+        if isLoading { isLoading = false }
+        if emptyReason != nil { emptyReason = nil }
+        if errorMessage != nil { errorMessage = nil }
+        if !best.isEmpty { best = [] }
+        if isPending { isPending = false }
     }
 
     /// Called on every keystroke. Answers from what is known, at once.

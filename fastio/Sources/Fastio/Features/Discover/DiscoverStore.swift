@@ -54,7 +54,7 @@ final class DiscoverStore: ObservableObject {
 
     // MARK: Refresh
 
-    func refresh(addons: [InstalledAddon], force: Bool = false) {
+    func refresh(addons: [InstalledAddon], force: Bool = false, initialType: String? = nil) {
         let enabled = addons.filter(\.enabled)
         let active = enabled.filter { $0.manifest != nil }
         if active.isEmpty {
@@ -71,25 +71,25 @@ final class DiscoverStore: ObservableObject {
             applyEmpty(.noDiscoverCatalogs, message: nil)
             return
         }
+        // Returning to a retained feed must not throw away its pages, search
+        // position or a user-selected genre. A changed transport is a new feed.
+        if !force, built == sources, selectedCatalog != nil { return }
+        let current = selectedCatalog
         sources = built
-
-        let preferred = Self.loadPreferredCatalogKey()
-        let current = selectedCatalogKey
-        guard let selected = Self.resolveSource(built, preferred: preferred, current: current) else {
+        guard let selected = Self.initialSource(built, initialType: initialType,
+                                                preferred: Self.loadPreferredCatalogKey(), current: current) else {
             applyEmpty(.noDiscoverCatalogs, message: nil)
             return
         }
 
-        typeOptions = built.map(\.type).deduplicated()
-        selectedType = selected.type
-        catalogOptions = built.filter { $0.type == selected.type }
-        selectedCatalogKey = selected.key
-        selectedGenre = selected.resolveGenre(selectedGenre)
-        items = []
-        nextSkip = nil
-        canLoadMore = false
-        emptyReason = nil
-        errorMessage = nil
+        let types = built.map(\.type).deduplicated()
+        let options = built.filter { $0.type == selected.type }
+        let genre = selected.resolveGenre(current?.key == selected.key ? selectedGenre : nil)
+        if typeOptions != types { typeOptions = types }
+        if selectedType != selected.type { selectedType = selected.type }
+        if catalogOptions != options { catalogOptions = options }
+        if selectedCatalogKey != selected.key { selectedCatalogKey = selected.key }
+        if selectedGenre != genre { selectedGenre = genre }
         loadFeed(reset: true)
     }
 
@@ -112,10 +112,6 @@ final class DiscoverStore: ObservableObject {
         catalogOptions = options
         selectedCatalogKey = first.key
         selectedGenre = first.resolveGenre(nil)
-        items = []
-        canLoadMore = false
-        emptyReason = nil
-        errorMessage = nil
         Self.savePreferredCatalogKey(first.key)
         loadFeed(reset: true)
     }
@@ -125,10 +121,6 @@ final class DiscoverStore: ObservableObject {
               let catalog = catalogOptions.first(where: { $0.key == key }) else { return }
         selectedCatalogKey = catalog.key
         selectedGenre = catalog.resolveGenre(nil)
-        items = []
-        canLoadMore = false
-        emptyReason = nil
-        errorMessage = nil
         Self.savePreferredCatalogKey(catalog.key)
         loadFeed(reset: true)
     }
@@ -138,10 +130,6 @@ final class DiscoverStore: ObservableObject {
         let normalized = catalog.resolveGenre(genre)
         guard selectedGenre != normalized else { return }
         selectedGenre = normalized
-        items = []
-        canLoadMore = false
-        emptyReason = nil
-        errorMessage = nil
         loadFeed(reset: true)
     }
 
@@ -157,15 +145,19 @@ final class DiscoverStore: ObservableObject {
         guard let catalog = selectedCatalog else { return }
         let requestedSkip = reset ? 0 : (nextSkip ?? 0)
 
-        isLoading = true
-        canLoadMore = false
-        emptyReason = nil
-        errorMessage = nil
-        if reset { items = []; duplicatePages = 0 }
+        if !isLoading { isLoading = true }
+        if canLoadMore { canLoadMore = false }
+        if emptyReason != nil { emptyReason = nil }
+        if errorMessage != nil { errorMessage = nil }
+        if reset {
+            if !items.isEmpty { items = [] }
+            nextSkip = nil
+            duplicatePages = 0
+        }
 
         let genre = selectedGenre
         loadTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             do {
                 let metas = try await fetchPage(catalog, genre, requestedSkip)
                 guard !Task.isCancelled else { return }
@@ -194,18 +186,17 @@ final class DiscoverStore: ObservableObject {
         reset: Bool
     ) {
         let previous = reset ? [] : items
-        var seen = Set(previous.map { "\($0.type.rawValue):\($0.id)" })
+        var seen = Set(previous.lazy.map { "\($0.type.rawValue):\($0.id)" })
         let fresh = metas.filter { seen.insert("\($0.type.rawValue):\($0.id)").inserted }
-        let merged = previous + fresh
         duplicatePages = fresh.isEmpty ? duplicatePages + 1 : 0
-        items = merged
+        if reset { items = fresh }
+        else if !fresh.isEmpty { items.append(contentsOf: fresh) }
         isLoading = false
 
         let paginates = catalog.supportsPagination && duplicatePages < 3
         nextSkip = (paginates && !metas.isEmpty) ? requestedSkip + metas.count : nil
-        canLoadMore = nextSkip != nil
-        emptyReason = merged.isEmpty ? .noResults : nil
-        errorMessage = nil
+        if canLoadMore != (nextSkip != nil) { canLoadMore = nextSkip != nil }
+        if items.isEmpty { emptyReason = .noResults }
     }
 
     // MARK: Helpers
@@ -255,6 +246,23 @@ final class DiscoverStore: ObservableObject {
         sources.first { $0.key == preferred }
             ?? sources.first { $0.key == current }
             ?? sources.first
+    }
+
+    /// Pick the route's type before starting a request. Previously opening
+    /// Series could launch the Movies feed first, then cancel and replace it.
+    static func initialSource(_ sources: [DiscoverCatalogOption], initialType: String?,
+                              preferred: @autoclosure () -> String?, current: DiscoverCatalogOption?) -> DiscoverCatalogOption? {
+        if let current, let match = sources.first(where: { $0.key == current.key }) { return match }
+        let candidates: [DiscoverCatalogOption]
+        if let current, sources.contains(where: { $0.type == current.type }) {
+            candidates = sources.filter { $0.type == current.type }
+        } else if let initialType {
+            candidates = sources.filter { $0.type == initialType }
+        } else {
+            candidates = sources
+        }
+        guard candidates.count > 1 else { return candidates.first }
+        return resolveSource(candidates, preferred: preferred(), current: nil)
     }
 
     private static let preferredKeyStoragePrefix = "fastio.discover.catalogKey."

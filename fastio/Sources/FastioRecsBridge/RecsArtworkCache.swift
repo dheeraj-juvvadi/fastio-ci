@@ -210,7 +210,8 @@ public struct RecsArtworkCache: RecommendationArtwork {
             guard cards.count >= minimum else { return nil }
             return RecsPage.Row(id: row.id, label: row.label, cards: cards)
         }
-        let spotlight = page.spotlight.flatMap(feature).flatMap { card -> RecsPage.Card? in
+        let spotlights = page.spotlights.compactMap { candidate -> RecsPage.Card? in
+            guard let card = feature(candidate) else { return nil }
             if card.template == nil { return card } // Legacy v2 cards may still match Home's local metadata.
             guard card.spotlightStyle != nil, card.era != .nostalgia, card.lane != .event,
                   let poster = card.poster, let backdrop = card.backdrop, !Self.sameArtwork(poster, backdrop) else { return nil }
@@ -226,7 +227,7 @@ public struct RecsArtworkCache: RecommendationArtwork {
                   let expiry = card.premiumUntil, expiry > now else { return nil }
             return feature(card)
         }
-        let prepared = RecsPage(hero: page.hero.flatMap(feature), rows: rows, spotlight: spotlight, premium: premium)
+        let prepared = RecsPage(hero: page.hero.flatMap(feature), rows: rows, spotlights: spotlights, premium: premium)
         return prepared.isEmpty ? nil : prepared
     }
 }

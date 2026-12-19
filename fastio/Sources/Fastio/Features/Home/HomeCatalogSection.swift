@@ -152,6 +152,7 @@ struct HomeHorizontalRow<Content: View>: View {
     var sectionPadding: CGFloat = 24
     var spacing: CGFloat = 18
     var rowFocus: FocusState<String?>.Binding? = nil
+    let trailingPadding: CGFloat?
     @ViewBuilder var content: (FocusState<String?>.Binding) -> Content
     @FocusState private var localFocus: String?
     @State private var hovering = false
@@ -166,11 +167,12 @@ struct HomeHorizontalRow<Content: View>: View {
 
     init(id: String, itemIDs: [String], sectionPadding: CGFloat = 24, spacing: CGFloat = 18,
          rowFocus: FocusState<String?>.Binding? = nil,
-         releasesPosters: Bool = false,
+         releasesPosters: Bool = false, trailingPadding: CGFloat? = nil,
          @ViewBuilder content: @escaping (FocusState<String?>.Binding) -> Content) {
         self.id = id
         self.itemIDs = itemIDs
         self.releasesPosters = releasesPosters
+        self.trailingPadding = trailingPadding
         self.sectionPadding = sectionPadding
         self.spacing = spacing
         self.rowFocus = rowFocus
@@ -247,7 +249,7 @@ struct HomeHorizontalRow<Content: View>: View {
     private var cards: some View {
         LazyHStack(alignment: .top, spacing: spacing) { content(focus) }
             .padding(.leading, sectionPadding)
-            .padding(.trailing, edges.trailingPadding)
+            .padding(.trailing, trailingPadding ?? edges.trailingPadding)
             .padding(.vertical, 20)
     }
 
@@ -357,6 +359,7 @@ struct HomeCatalogSectionView: View {
     var rowFocus: FocusState<String?>.Binding? = nil
 
     @StateObject private var loader = HomeCatalogLoader()
+    @State private var retryID = 0
     @ObservedObject private var settings = Settings.shared
     @Environment(\.artworkIsVisible) private var tabVisible
     @Environment(\.screenIsActive) private var screenActive
@@ -368,6 +371,9 @@ struct HomeCatalogSectionView: View {
 
     var body: some View {
         let visible = tabVisible ?? screenActive
+        let request = HomeCatalogShelfRequest(visible: visible, section: section,
+            profile: settings.activeProfileID, isTop10: isTop10,
+            hideUnreleased: settings.home.hideUnreleased, retryID: retryID)
         Group {
             if let loaded = loader.items {
                 let home = settings.home
@@ -406,10 +412,7 @@ struct HomeCatalogSectionView: View {
                 placeholderRow
             }
         }
-        .task(id: BrowseRowRequest(visible: visible, section: section)) {
-            guard visible, !Task.isCancelled else { return }
-            await loader.load(section)
-        }
+        .task(id: request) { await loader.load(section, shelf: request) }
         .environment(\.artContext, false)
     }
 
@@ -447,7 +450,7 @@ struct HomeCatalogSectionView: View {
                     .jbs(13, .regular)
                     .foregroundStyle(Theme.textSecondary)
                 PillButton(title: "Retry", icon: "arrow.clockwise", height: 32) {
-                    Task { await loader.retry(section) }
+                    retryID += 1
                 }
             }
             .padding(18)

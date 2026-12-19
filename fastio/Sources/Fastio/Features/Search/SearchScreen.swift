@@ -87,6 +87,7 @@ struct SearchRecentSearchesView: View {
     var onSelect: (String) -> Void
     var onRemove: (String) -> Void
     var horizontalPadding: CGFloat = 24
+    var scrollMemory: BrowseHorizontalScrollMemory? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -128,6 +129,7 @@ struct SearchRecentSearchesView: View {
                 }
                 .padding(.vertical, 4)
             }
+            .restoreHorizontalBrowseScroll(scrollMemory)
         }
         .padding(.horizontal, horizontalPadding)
     }

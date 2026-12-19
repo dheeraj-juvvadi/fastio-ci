@@ -7,6 +7,22 @@ public struct RecommendationOutput: Codable, Sendable {
     public let retention: RetentionMetrics
 }
 
+extension Page {
+    /// Additional films are a projection of today's available artwork. Only
+    /// the first title-art winner participates in weekly campaign retention.
+    var campaignSpotlights: [Spotlight] { Self.campaignWinners(spotlights) }
+
+    fileprivate static func campaignWinners(_ subjects: [Spotlight]) -> [Spotlight] {
+        var hasFilm = false
+        return subjects.filter { subject in
+            guard subject.template == "film-title-art" else { return true }
+            guard !hasFilm else { return false }
+            hasFilm = true
+            return true
+        }
+    }
+}
+
 extension Recommender {
     @concurrent public func page(_ snapshot: Snapshot, now: Date = .now, tuning: Tuning = Tuning(),
                                  priorHero: TitleID? = nil, currentHero: TitleID? = nil,
@@ -249,7 +265,7 @@ extension Recommender {
         let hasAnimeTaste = index.taste.items.values.contains {
             $0.title.anime && $0.score > 0 && !$0.rejected && !$0.snoozed && !$0.eventOnly
         }
-        let existing = (savedSpotlights ?? []).filter { spotlight in
+        let existing = Page.campaignWinners(savedSpotlights ?? []).filter { spotlight in
             guard let title = snapshot.titles[spotlight.title], spotlightDisplayable(title), index.supportsFormat(title),
                   index.periods[title.id] != .nostalgia,
                   eligible(title, in: index, allowUpcoming: true, allowRepeat: false),
@@ -286,9 +302,10 @@ extension Recommender {
         }
         let generated = spotlights(live: spotlightLive, future: future, index: index, retained: existing,
                                    requiresArtwork: requiresPoster, hasAnimeTaste: hasAnimeTaste,
+                                   collectFilms: artwork != nil,
                                    hasFilmArt: hasFilmArt, canFeature: canFeature)
         let episode = episodeSpotlight(in: index, metadata: metadata, canDisplay: spotlightDisplayable, canFeature: canFeature)
-        let subjects = [episode].compactMap { $0 } + existing + generated.filter { !occupiedTemplates.contains($0.template) }
+        var subjects = [episode].compactMap { $0 } + existing + generated.winners.filter { !occupiedTemplates.contains($0.template) }
         let spotlightTitles = Set(subjects.map(\.title))
         let evening = Taste.weekend(now) && (17...23).contains(Calendar.current.component(.hour, from: now))
         func timely(_ pick: Recommendation) -> Bool {
@@ -365,7 +382,22 @@ extension Recommender {
                 if hero != nil { break }
             }
         }
-        let presented = Set(rows.flatMap(\.titles)).union(spotlightTitles).union([hero].compactMap { $0 })
+        var presented = Set(rows.flatMap(\.titles)).union(spotlightTitles).union([hero].compactMap { $0 })
+        // The hero may have reclaimed a card or an entire shelf. Only now is
+        // it safe to spend the remaining places, without displacing either.
+        if let artwork, subjects.count < Self.maximumSpotlights, !generated.remainingFilms.isEmpty {
+            let released = Set(live.map { $0.title.id })
+            for id in generated.remainingFilms {
+                guard !Task.isCancelled, subjects.count < Self.maximumSpotlights else { break }
+                guard !presented.contains(id), premium?.title != id, released.contains(id),
+                      let title = snapshot.titles[id],
+                      eligible(title, in: index, allowUpcoming: false, allowRepeat: false) else { continue }
+                let subject = Page.Spotlight(template: "film-title-art", title: id, subject: title.name)
+                guard artwork.hasSpotlight(subject, for: title, metadata: metadata[id], now: now) else { continue }
+                subjects.append(subject)
+                presented.insert(id)
+            }
+        }
         let periods = index.periods.filter { presented.contains($0.key) }
         return Page(hero: hero, rows: rows, spotlights: subjects, premium: premium, periods: periods.isEmpty ? nil : periods)
     }
@@ -373,6 +405,7 @@ extension Recommender {
     /// Home renders each row as a full-width rail: 10 is the fewest that fills it, 20 the most worth scrolling.
     public static let minimumRowTitles = 10
     public static let maximumRowTitles = 20
+    private static let maximumSpotlights = 12
 
     static func rowTitles(_ titles: [Title], limit: Int, subject: String? = nil) -> [Title] {
         var selected = [Title]()
@@ -391,24 +424,36 @@ extension Recommender {
         return selected
     }
 
-    func spotlights(live: [Recommendation], future: [Recommendation], index: FeatureIndex,
-                    retained: [Page.Spotlight], requiresArtwork: Bool, hasAnimeTaste: Bool, hasFilmArt: (Title) -> Bool,
-                    canFeature: (Page.Spotlight, Title) -> Bool) -> [Page.Spotlight] {
+    private func spotlights(live: [Recommendation], future: [Recommendation], index: FeatureIndex,
+                            retained: [Page.Spotlight], requiresArtwork: Bool, hasAnimeTaste: Bool,
+                            collectFilms: Bool, hasFilmArt: (Title) -> Bool,
+                            canFeature: (Page.Spotlight, Title) -> Bool)
+        -> (winners: [Page.Spotlight], remainingFilms: [TitleID]) {
         var subjects = [Page.Spotlight]()
+        var remainingFilms = [TitleID]()
         var used = Set(retained.map(\.title))
         let occupied = Set(retained.map(\.template))
         func choose(_ kind: String, from entries: [(Title, Double)]) {
             let sorted = entries.sorted { a, b in a.1 == b.1 ? a.0.id < b.0.id : a.1 > b.1 }
-            for (title, _) in sorted {
+            // Reuse the exact campaign fit, quality, score and tie-breaks.
+            // A retained winner already passed its own artwork check.
+            let keepRest = collectFilms && kind == "film-title-art"
+            if keepRest && occupied.contains(kind) {
+                remainingFilms = sorted.map { $0.0.id }
+                return
+            }
+            for (position, entry) in sorted.enumerated() {
+                let title = entry.0
                 let subject = Page.Spotlight(template: kind, title: title.id, subject: title.name)
                 guard canFeature(subject, title) else { continue }
                 used.insert(title.id)
                 subjects.append(subject)
+                if keepRest { remainingFilms = sorted.dropFirst(position + 1).map { $0.0.id } }
                 return
             }
         }
         func pick(_ kind: String, from entries: [Recommendation], score: (Recommendation) -> Double) {
-            guard !occupied.contains(kind) else { return }
+            guard !occupied.contains(kind) || (collectFilms && kind == "film-title-art") else { return }
             let candidates = entries.filter {
                 !used.contains($0.title.id) && !$0.known && $0.lane != .event && $0.title.quality >= index.qualityFloor($0.title)
             }.compactMap { entry -> (Title, Double)? in
@@ -446,7 +491,7 @@ extension Recommender {
         pick("big-screen-night", from: films.filter { index.bigScreen($0.title) }, score: momentum)
         pick("film-title-art", from: films.filter { hasFilmArt($0.title) }, score: { $0.score })
         pick("coming-soon", from: future.filter { hasFilmArt($0.title) }, score: momentum)
-        return subjects
+        return (subjects, remainingFilms)
     }
 }
 

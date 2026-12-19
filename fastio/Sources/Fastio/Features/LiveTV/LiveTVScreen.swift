@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import CoreFoundation
 import Observation
+import QuartzCore
 import SwiftUI
 
 struct LiveTVScreen: View {
@@ -258,7 +259,7 @@ private enum LiveTVStage: Int, CaseIterable, Comparable {
 
 private struct VisibleLiveTV: View {
     @ObservedObject var store: IPTVStore
-    @ObservedObject var playback: LiveChannelPlayer
+    let playback: LiveChannelPlayer
     let filters: LiveTVFilters
     let clock: LiveTVGuideClock
     let playbackActivity: Published<PlaybackState>.Publisher?
@@ -273,20 +274,20 @@ private struct VisibleLiveTV: View {
     var body: some View {
         let _ = probe?.evaluated(stage.rawValue)
         let interval = clock.activeInterval(hasGuide: !store.guide.schedules.isEmpty, cadence: probe?.guideInterval ?? 60)
-        // Use the pane proposal directly. Measuring the picture after mount
-        // would feed a second width back into the entire first layout.
-        GeometryReader { pane in
-            VStack(alignment: .leading, spacing: 16) {
-                header
-                if stage >= .hero, store.selected != nil {
-                    page(width: pane.size.width.rounded())
-                } else if stage >= .header, store.selected == nil {
-                    LiveTVEmptySource()
-                    Spacer(minLength: 0)
-                } else { Spacer(minLength: 0) }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // Neither the title nor the menus depend on the listing viewport.
+        // Keep their identity as the picture and guide acquire that space.
+        VStack(alignment: .leading, spacing: 16) {
+            header
+            if stage >= .hero, store.selected != nil {
+                LiveTVListings(store: store, playback: playback, filters: filters, clock: clock,
+                               stage: stage, probe: probe, problem: $problem)
+                    .transition(.identity)
+            } else if stage >= .header, store.selected == nil {
+                LiveTVEmptySource()
+                Spacer(minLength: 0)
+            } else { Spacer(minLength: 0) }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.horizontal, 36).padding(.top, 54).padding(.bottom, 20)
         .foregroundStyle(Theme.ink).background(Theme.canvas)
         .task {
@@ -313,7 +314,8 @@ private struct VisibleLiveTV: View {
             filters.group = ""
             filters.favorites = false
             filters.invalidate()
-            playback.stop()
+            // A different provider cannot reuse the outgoing HLS item.
+            playback.stop(retiringPlayer: true)
             guideTask?.cancel()
         }
         .onDisappear {
@@ -337,7 +339,7 @@ private struct VisibleLiveTV: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 14) {
-                Text(verbatim: String(localized: "Live TV")).font(FFont.page).fixedSize()
+                Text(verbatim: NSLocalizedString("Live TV", comment: "Live TV page heading")).font(FFont.page).fixedSize()
                 if stage >= .header, let source = store.selected {
                     LiveTVSourceMetadata(label: sourceLine(source))
                 } else { Spacer(minLength: 12) }
@@ -358,6 +360,7 @@ private struct VisibleLiveTV: View {
                                        guideTask?.cancel()
                                        guideTask = Task { await store.loadGuide() }
                                    })
+                    .transition(.identity)
             }
         }
     }
@@ -366,8 +369,27 @@ private struct VisibleLiveTV: View {
         guard let summary = store.summary, !store.awaitingLineup else { return source.kind.rawValue }
         return source.kind.rawValue + " · " + summary.label
     }
+}
 
-    // MARK: Page
+/// Playback and pane size only affect the area below the source controls.
+/// Read the width directly from its proposal, without a second layout pass.
+private struct LiveTVListings: View {
+    @ObservedObject var store: IPTVStore
+    @ObservedObject var playback: LiveChannelPlayer
+    let filters: LiveTVFilters
+    let clock: LiveTVGuideClock
+    let stage: LiveTVStage
+    let probe: LiveTVRenderProbe?
+    @Binding var problem: String?
+
+    var body: some View {
+        GeometryReader { pane in
+            VStack(alignment: .leading, spacing: 16) {
+                page(width: pane.size.width.rounded())
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
 
     @ViewBuilder private func page(width: CGFloat) -> some View {
         let index = store.channelIndex
@@ -431,19 +453,22 @@ private struct LiveTVSourceStatus: View {
 
     var body: some View {
         if loading {
-            let label = String(localized: "Loading channels…")
+            let label = NSLocalizedString("Loading channels…", comment: "Live TV lineup status")
             HStack(spacing: 6) {
                 LiveTVLoadingSpinner(active: !ArtworkVisibility.shared.suspended)
                     .frame(width: 16, height: 16).accessibilityLabel(label)
                 Text(verbatim: label).font(FFont.caption).accessibilityHidden(true)
             }
+            .transition(.identity)
         }
         if let error { retryRow(error, action: retry) }
         if let guideError {
             retryRow(guideError, action: retryGuide)
         } else if guideLoading {
-            Text(verbatim: String(localized: "Loading programme guide…")).font(FFont.caption).foregroundStyle(Theme.ink2)
+            Text(verbatim: NSLocalizedString("Loading programme guide…", comment: "Live TV schedule status"))
+                .font(FFont.caption).foregroundStyle(Theme.ink2)
                 .frame(minHeight: 16)
+                .transition(.identity)
         }
     }
 
@@ -600,7 +625,7 @@ private struct LiveTVHero: View {
             }
         } else {
             shape.fill(Theme.surface)
-                .overlay { Text(verbatim: String(localized: "Select a channel to watch.")).font(FFont.body).foregroundStyle(Theme.ink2) }
+                .overlay { Text(verbatim: NSLocalizedString("Select a channel to watch.", comment: "Live TV idle player")).font(FFont.body).foregroundStyle(Theme.ink2) }
         }
     }
 
@@ -812,6 +837,7 @@ private struct LiveTVGuideGrid: View {
                             LiveTVLoadingRows(column: column)
                                 .frame(width: width, height: min(viewport, 6 * Self.rowHeight))
                                 .allowsHitTesting(false)
+                                .transition(.identity)
                         }
                     }
             case .empty(let message):
@@ -836,22 +862,12 @@ private struct LiveTVGuideGrid: View {
     }
 }
 
-/// Keep the loading status the same height through the lineup and guide
-/// requests. Only an active lineup request needs an indeterminate spinner.
-private struct LiveTVLoadingSpinner: NSViewRepresentable {
+/// The compositor rotates a single eight-spoke wheel. Loading a source
+/// requires no timer or repeated AppKit draws on the UI thread.
+struct LiveTVLoadingSpinner: NSViewRepresentable {
     let active: Bool
 
-    func makeNSView(context: Context) -> Ring {
-        let ring = Ring(frame: .zero)
-        ring.controlSize = .small
-        ring.style = .spinning
-        ring.isIndeterminate = true
-        // Parsing already runs off the UI thread. Use AppKit's timer so
-        // switching to the loaded guide needn't retire an animation thread.
-        ring.usesThreadedAnimation = false
-        ring.isDisplayedWhenStopped = true
-        return ring
-    }
+    func makeNSView(context: Context) -> Ring { Ring(frame: .zero) }
 
     func updateNSView(_ ring: Ring, context: Context) {
         ring.updateAnimation(active && !context.environment.accessibilityReduceMotion)
@@ -859,48 +875,109 @@ private struct LiveTVLoadingSpinner: NSViewRepresentable {
 
     static func dismantleNSView(_ ring: Ring, coordinator: ()) { ring.updateAnimation(false) }
 
-    final class Ring: NSProgressIndicator {
-        private var running = false
+    final class Ring: NSView {
+        private let wheel = CAReplicatorLayer()
+        private var requested = false
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            let host = CALayer()
+            layer = host
+            wantsLayer = true
+            wheel.bounds = CGRect(x: 0, y: 0, width: 16, height: 16)
+            wheel.position = CGPoint(x: 8, y: 8)
+            wheel.instanceCount = 8
+            wheel.instanceTransform = CATransform3DMakeRotation(.pi / 4, 0, 0, 1)
+            wheel.instanceAlphaOffset = -0.055
+            let spoke = CALayer()
+            spoke.frame = CGRect(x: 7, y: 12, width: 2, height: 4)
+            spoke.cornerRadius = 1
+            spoke.backgroundColor = NSColor(Theme.ink2).cgColor
+            spoke.opacity = 0.5
+            wheel.addSublayer(spoke)
+            host.addSublayer(wheel)
+            setAccessibilityElement(true)
+            setAccessibilityRole(.progressIndicator)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+        override var intrinsicContentSize: NSSize { NSSize(width: 16, height: 16) }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); synchronize() }
+        override func viewDidHide() { super.viewDidHide(); wheel.removeAnimation(forKey: "spin") }
+        override func viewDidUnhide() { super.viewDidUnhide(); synchronize() }
+
         func updateAnimation(_ next: Bool) {
-            guard next != running else { return }
-            running = next
-            if next { startAnimation(nil) } else { stopAnimation(nil) }
+            guard requested != next else { return }
+            requested = next
+            synchronize()
+        }
+
+        private func synchronize() {
+            guard requested, window != nil, !isHiddenOrHasHiddenAncestor else {
+                wheel.removeAnimation(forKey: "spin")
+                return
+            }
+            guard wheel.animation(forKey: "spin") == nil else { return }
+            let spin = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+            spin.values = (0..<8).map { -Double($0) * Double.pi / 4 }
+            spin.calculationMode = .discrete
+            spin.duration = 0.8
+            spin.repeatCount = .infinity
+            wheel.add(spin, forKey: "spin")
         }
     }
 }
 
-/// One static drawing for the loading state. The eventual channel list owns
-/// the viewport throughout a source switch.
-private struct LiveTVLoadingRows: NSViewRepresentable {
+/// Solid rounded fills need no bitmap backing the full width of the guide.
+/// The scroll host beneath them retains its focus throughout a source switch.
+struct LiveTVLoadingRows: NSViewRepresentable {
     let column: CGFloat
 
-    func makeNSView(context: Context) -> Strip {
-        let view = Strip(frame: .zero)
-        view.clipsToBounds = true
-        view.setAccessibilityElement(true)
-        view.setAccessibilityRole(.staticText)
-        view.setAccessibilityLabel(String(localized: "Loading channels"))
-        return view
-    }
+    func makeNSView(context: Context) -> Strip { Strip(frame: .zero) }
 
     func updateNSView(_ view: Strip, context: Context) {
-        if view.column != column { view.column = column; view.needsDisplay = true }
+        if view.column != column { view.column = column }
     }
 
     final class Strip: NSView {
-        var column: CGFloat = 0
-        override var isFlipped: Bool { true }
+        private static let widths: [CGFloat] = [112, 84, 128, 96, 104, 72]
+        var column: CGFloat = 0 { didSet { needsLayout = true } }
 
-        override func draw(_ dirtyRect: NSRect) {
-            NSColor(Theme.surface).setFill()
-            let widths: [CGFloat] = [112, 84, 128, 96, 104, 72]
-            for (slot, width) in widths.enumerated() {
-                let y = CGFloat(slot) * LiveTVGuideGrid.rowHeight
-                guard y < bounds.height else { break }
-                let channel = CGRect(x: 36, y: y + 17, width: width, height: 10)
-                let programme = CGRect(x: column + 2, y: y + 4, width: max(0, bounds.width - column - 4), height: 36)
-                NSBezierPath(roundedRect: channel, xRadius: 3, yRadius: 3).fill()
-                if programme.width > 0 { NSBezierPath(roundedRect: programme, xRadius: 6, yRadius: 6).fill() }
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            clipsToBounds = true
+            setAccessibilityElement(true)
+            setAccessibilityRole(.staticText)
+            setAccessibilityLabel(NSLocalizedString("Loading channels", comment: "Live TV placeholders"))
+            let host = CALayer()
+            host.masksToBounds = true
+            let surface = NSColor(Theme.surface).cgColor
+            for _ in Self.widths {
+                for radius in [CGFloat(3), CGFloat(6)] {
+                    let bar = CALayer()
+                    bar.cornerRadius = radius
+                    bar.backgroundColor = surface
+                    host.addSublayer(bar)
+                }
+            }
+            layer = host
+            wantsLayer = true
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        override func layout() {
+            super.layout()
+            guard let bars = layer?.sublayers, bars.count == Self.widths.count * 2 else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            // A layer-hosting NSView's origin is at the bottom leading corner.
+            for (slot, width) in Self.widths.enumerated() {
+                let top = bounds.height - CGFloat(slot) * LiveTVGuideGrid.rowHeight
+                bars[slot * 2].frame = CGRect(x: 36, y: top - 27, width: width, height: 10)
+                bars[slot * 2 + 1].frame = CGRect(x: column + 2, y: top - 40,
+                                                  width: max(0, bounds.width - column - 4), height: 36)
             }
         }
     }

@@ -48,21 +48,23 @@ final class HomeForYouMemory {
         if height.isFinite && height > 0 { self.height = height }
     }
 
-    func positions(for page: RecsPage?) -> [String: BrowseHorizontalScrollMemory] {
+    func positions(for page: RecsPage?, visibleSpotlights: [TitleID]? = nil) -> [String: BrowseHorizontalScrollMemory] {
         guard let page else {
             rails.removeAll()
             height = nil
             return [:]
         }
         var current: [String: Rail] = [:]
-        for row in page.rows {
-            let titles = row.cards.map(\.id)
-            if let existing = rails[row.id], existing.titles == titles {
-                current[row.id] = existing
+        func remember(_ id: String, _ titles: [TitleID]) {
+            if let existing = rails[id], existing.titles == titles {
+                current[id] = existing
             } else {
-                current[row.id] = Rail(titles: titles, position: BrowseHorizontalScrollMemory())
+                current[id] = Rail(titles: titles, position: BrowseHorizontalScrollMemory())
             }
         }
+        for row in page.rows { remember(row.id, row.cards.map(\.id)) }
+        let spotlights = visibleSpotlights ?? page.spotlights.map(\.id)
+        if !spotlights.isEmpty { remember(HomeSpotlightLayout.rowID, spotlights) }
         rails = current
         return current.mapValues(\.position)
     }
@@ -73,6 +75,7 @@ struct HomeForYouSlot<Fallback: View>: View {
     let snapshotPage: RecsPage?
     let memory: HomeForYouMemory
     let padding: CGFloat
+    let width: CGFloat
     let heroHeight: CGFloat
     let focus: FocusState<String?>.Binding
     let open: (MediaItem) -> Void
@@ -86,9 +89,11 @@ struct HomeForYouSlot<Fallback: View>: View {
     var body: some View {
         if screenActive && (mounted || focus.wrappedValue?.hasPrefix("for-you/") == true) {
             let page = snapshotPage ?? ForYouHost.shared.page
-            let positions = memory.positions(for: page)
-            if let page {
-                HomeForYou(page: page, positions: positions, padding: padding, heroHeight: heroHeight,
+            let picks = HomeSpotlightPick.visible(page?.spotlights ?? [])
+            let positions = memory.positions(for: page, visibleSpotlights: picks.map(\.card.id))
+            if let page, page.hero != nil || !picks.isEmpty || !page.rows.isEmpty || page.premium != nil {
+                HomeForYou(page: page, picks: picks, positions: positions,
+                           padding: padding, width: width, heroHeight: heroHeight,
                            focus: focus, open: open, play: play, playEpisode: playEpisode)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { memory.record(height: $0) }
             } else {
@@ -104,8 +109,10 @@ struct HomeForYouSlot<Fallback: View>: View {
 
 struct HomeForYou: View {
     let page: RecsPage
+    let picks: [HomeSpotlightPick]
     let positions: [String: BrowseHorizontalScrollMemory]
     let padding: CGFloat
+    let width: CGFloat
     let heroHeight: CGFloat
     let focus: FocusState<String?>.Binding
     let open: (MediaItem) -> Void
@@ -113,20 +120,24 @@ struct HomeForYou: View {
     let playEpisode: (MediaItem, Video) -> Void
 
     var body: some View {
-        // Home A, one grid: the header, the lead feature, every row and the
-        // Spotlight card all start at the shelf padding. The lead feature is
-        // an inset card, never a second full-bleed hero mid-page.
-        LazyVStack(alignment: .leading, spacing: 36) {
-            RowHeader(title: "For You", action: nil) { EmptyView() }
-                .padding(.horizontal, padding)
-            if let hero = page.hero {
-                feature(hero, row: "hero", height: min(420, (heroHeight * 0.7).rounded()))
-                    .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                            .strokeBorder(Theme.ink.opacity(0.08), lineWidth: 1)
-                    }
+        LazyVStack(alignment: .leading, spacing: 26) {
+            VStack(alignment: .leading, spacing: 12) {
+                RowHeader(title: "For You", action: nil) { EmptyView() }
                     .padding(.horizontal, padding)
+                if let hero = page.hero {
+                    feature(hero, row: "hero", height: min(420, (heroHeight * 0.7).rounded()))
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                                .strokeBorder(Theme.ink.opacity(0.08), lineWidth: 1)
+                        }
+                        .padding(.horizontal, padding)
+                }
+                if !picks.isEmpty {
+                    spotlightRow
+                        .environment(\.horizontalBrowseMemory, positions[HomeSpotlightLayout.rowID])
+                        .id(HomeSpotlightLayout.rowID)
+                }
             }
             ForEach(page.rows, id: \.id) { row in
                 HomeCatalogRowSection(title: row.label, items: row.cards.map(\.mediaItem),
@@ -140,29 +151,28 @@ struct HomeForYou: View {
                     .padding(.horizontal, padding)
                     .id(premium.id)
             }
-            if let spotlight = page.spotlight {
-                let facts = spotlightFacts(spotlight)
-                if let treatment = facts.treatment {
-                    HomeSpotlightCard(card: spotlight, facts: facts, treatment: treatment, open: open) { item in
-                        if let target = facts.newEpisode {
-                            guard spotlightFacts(spotlight).newEpisode == target else { open(item); return }
-                            let ids = ForYouHost.shared.identities
-                            let series = ids.series(for: spotlight, in: Settings.shared.home.seriesMetadata) ?? item
-                            playEpisode(series, spotlight.sourceVideo(for: target, in: series, identities: ids))
-                        } else { play(item) }
-                    }
-                        .padding(.horizontal, padding)
-                        .padding(.top, treatment == .animeBreakout ? 44 : 0)
-                        .id("spotlight/" + spotlight.mediaItem.id)
-                }
+        }
+    }
+
+    private var spotlightRow: some View {
+        let layout = HomeSpotlightLayout(width: width, padding: padding, count: picks.count)
+        return HomeHorizontalRow(id: HomeSpotlightLayout.rowID, itemIDs: picks.map(\.focusID),
+                                 sectionPadding: padding, spacing: HomeSpotlightLayout.gap,
+                                 rowFocus: focus, trailingPadding: padding) { binding in
+            ForEach(picks.enumerated(), id: \.element.card.id) { index, pick in
+                HomeSpotlightCard(pick: pick, layout: layout, slot: index, rowFocus: binding,
+                                  open: open) { item in playSpotlight(pick, item: item) }
+                    .id(pick.focusID)
             }
         }
     }
 
-    private func spotlightFacts(_ card: RecsPage.Card) -> HomeSpotlightFacts {
+    private func playSpotlight(_ pick: HomeSpotlightPick, item: MediaItem) {
+        guard let target = pick.facts.newEpisode else { play(item); return }
+        guard HomeSpotlightPick.visible([pick.card]).first?.facts.newEpisode == target else { open(item); return }
         let ids = ForYouHost.shared.identities
-        let known = ids.series(for: card, in: Settings.shared.home.seriesMetadata).map { [$0] } ?? []
-        return HomeSpotlightFacts.from(card: card, known: known, history: WatchHistory.shared.entries, identities: ids)
+        let series = ids.series(for: pick.card, in: Settings.shared.home.seriesMetadata) ?? item
+        playEpisode(series, pick.card.sourceVideo(for: target, in: series, identities: ids))
     }
 
     private func feature(_ card: RecsPage.Card, row: String, height: CGFloat) -> some View {

@@ -130,6 +130,10 @@ enum SnapshotHarness {
                 guard parsed.names.allSatisfy({ SnapshotSpotlightFixture(rawValue: $0) != nil }) else {
                     throw Failure(message: "Capture the private Spotlight comparisons separately from other screens.")
                 }
+                guard parsed.names.allSatisfy({ SnapshotSpotlightFixture(rawValue: $0)?.usesFullCatalog ==
+                    SnapshotSpotlightFixture.fullCatalogRequested }) else {
+                    throw Failure(message: "Run the full and sparse catalogue captures in separate processes.")
+                }
                 guard let path = environment["FASTIO_SNAPSHOT_SPOTLIGHT_ART"], path.hasPrefix("/") else {
                     throw Failure(message: "Set FASTIO_SNAPSHOT_SPOTLIGHT_ART to the isolated Spotlight cache.")
                 }
@@ -281,7 +285,8 @@ extension SnapshotHarness {
             row("fixture:bare", "movie", "The Assassination of Jesse James by the Coward Robert Ford",
                 at: 900, of: 9600, age: 300)
         ]
-        if configuration?.names.contains(SnapshotSpotlightFixture.episode.rawValue) == true {
+        if configuration?.names.contains(SnapshotSpotlightFixture.episode.rawValue) == true
+            || SnapshotSpotlightFixture.fullCatalogRequested {
             history.append(SnapshotSpotlightFixture.previousEpisode)
         }
         let historyDirectory = directory.appendingPathComponent("history", isDirectory: true)
@@ -360,7 +365,9 @@ private final class SnapshotProtocol: URLProtocol, @unchecked Sendable {
             if url.host == "fastio-snapshot.invalid", request.httpMethod == "GET" {
                 let series = url.path.contains("/series/")
                 if url.path.contains("/catalog/") {
-                    var titles = SnapshotHarness.titles.filter { ($0.type == .series) == series }
+                    var titles = SnapshotSpotlightFixture.fullCatalogRequested
+                        ? SnapshotSpotlightFixture.catalog(series: series)
+                        : SnapshotHarness.titles.filter { ($0.type == .series) == series }
                     if url.path.contains("search=") { titles = titles.filter { $0.name.lowercased().contains("dune") } }
                     if url.path.contains("skip=") { titles = [] }
                     data = try encoder.encode(CatalogResponse(metas: titles))
@@ -618,10 +625,12 @@ extension SnapshotHarness {
                 try await Task.sleep(nanoseconds: 900_000_000)
             }
         }
-        if spotlight != nil {
-            // This page contains a single qualified lead, directly after Keep watching.
+        if let spotlight {
+            // Align the full row and individual treatments with the same
+            // Keep watching position for direct comparison.
             hosting.layoutSubtreeIfNeeded()
-            scroll(hosting, by: HeroMetrics.height(viewport: size.height) + 180)
+            let offset: CGFloat = spotlight == .posters ? 490 : 180
+            scroll(hosting, by: HeroMetrics.height(viewport: size.height) + offset)
             try await Task.sleep(for: .seconds(2))
         }
         if name == "home-for-you" || name == "home-for-you-rows" || name == "home-for-you-spotlight" {
@@ -666,7 +675,9 @@ extension SnapshotHarness {
         report += "renderer \(captureMethod)\n"
         if let spotlight {
             report += "Spotlight \(spotlight.rawValue), isolated synthetic profile and offline artwork\n"
-            if spotlight == .episode { report += "Episode number, release time and preceding completion are synthetic.\n" }
+            if spotlight == .episode || spotlight.usesFullCatalog {
+                report += "Episode number, release time and preceding completion are synthetic.\n"
+            }
         }
         if flatControls { report += "FASTIO_SNAPSHOT_FLAT_CONTROLS=1: glass controls drawn flat (diagnostic, not production)\n" }
         report += "views: " + Coverage.viewClasses(hosting) + "\n"

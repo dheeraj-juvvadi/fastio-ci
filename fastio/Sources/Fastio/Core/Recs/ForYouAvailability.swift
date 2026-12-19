@@ -23,7 +23,7 @@ struct ForYouAvailability {
     }
 
     static func withoutPremium(_ page: RecsPage) -> RecsPage? {
-        let result = RecsPage(hero: page.hero, rows: page.rows, spotlight: page.spotlight)
+        let result = RecsPage(hero: page.hero, rows: page.rows, spotlights: page.spotlights)
         return result.isEmpty ? nil : result
     }
 

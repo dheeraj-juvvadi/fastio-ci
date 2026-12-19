@@ -80,7 +80,8 @@ struct ForYouSpotlight: Sendable {
             add(item)
         }
         if let page {
-            for card in [page.spotlight, page.hero, page.premium].compactMap({ $0 }) { include(card.id) }
+            for card in page.spotlights { include(card.id) }
+            for card in [page.hero, page.premium].compactMap({ $0 }) { include(card.id) }
             for row in page.rows.prefix(4) {
                 for card in row.cards.prefix(5) where order.count < 20 && card.id.kind == .movie { include(card.id) }
             }
