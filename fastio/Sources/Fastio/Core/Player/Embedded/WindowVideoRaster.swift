@@ -44,6 +44,27 @@ struct WindowVideoRaster: Equatable, Sendable {
                     rotation: values.number("demux-rotation") ?? 0, profile: profile)
     }
 
+    /// mpv can post the first video reconfiguration before it coalesces the
+    /// observed properties. Read only on the event pump, never in a render
+    /// callback. A filtered or ambiguous output must use the full drawable.
+    static func initialOutput(_ handle: OpaquePointer) -> Self? {
+        var output = mpv_node()
+        if mpv_get_property(handle, "video-out-params", MPV_FORMAT_NODE, &output) >= 0 {
+            defer { mpv_free_node_contents(&output) }
+            return Self(parameters: output)
+        }
+        // No output yet. Decoder dimensions are only a safe temporary hint
+        // if the player has no video filters that could change them.
+        var filters = mpv_node()
+        guard mpv_get_property(handle, "vf", MPV_FORMAT_NODE, &filters) >= 0 else { return nil }
+        defer { mpv_free_node_contents(&filters) }
+        guard filters.format == MPV_FORMAT_NODE_ARRAY, filters.u.list?.pointee.num == 0 else { return nil }
+        var decoded = mpv_node()
+        guard mpv_get_property(handle, "video-params", MPV_FORMAT_NODE, &decoded) >= 0 else { return nil }
+        defer { mpv_free_node_contents(&decoded) }
+        return Self(parameters: decoded)
+    }
+
     /// The pointers never escape the event callback or property read.
     private struct Fields {
         private let map: mpv_node_list

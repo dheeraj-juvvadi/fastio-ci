@@ -643,6 +643,7 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     /// Accessed only on this player's event thread.
     private var awaitingVideoParams = false
+    private var readStartupOutput = false
 
     private func pump() {
         guard let handle else { return }
@@ -668,12 +669,17 @@ final class EmbeddedMPV: @unchecked Sendable {
                     handleEndFile(event.pointee)
                 } else if id == MPV_EVENT_START_FILE {
                     awaitingVideoParams = true
+                    readStartupOutput = false
                     pipLock.withLock { windowSink }?.setWindowSource(nil)
                 } else if id == MPV_EVENT_FILE_LOADED {
-                    if awaitingVideoParams, let sink = pipLock.withLock({ windowSink }) {
+                    if awaitingVideoParams, !readStartupOutput, let sink = pipLock.withLock({ windowSink }) {
                         sink.setWindowSource(WindowVideoRaster.initialTrack(handle))
                     }
                     emit("file-loaded", nil)
+                } else if id == MPV_EVENT_VIDEO_RECONFIG, awaitingVideoParams, !readStartupOutput,
+                          let sink = pipLock.withLock({ windowSink }) {
+                    readStartupOutput = true
+                    sink.setWindowSource(WindowVideoRaster.initialOutput(handle))
                 } else if id == MPV_EVENT_PLAYBACK_RESTART {
                     // The next time-pos notification can trail this event. Read
                     // the landed time on the event pump before reporting a seek.

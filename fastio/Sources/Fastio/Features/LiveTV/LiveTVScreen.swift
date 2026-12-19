@@ -565,7 +565,11 @@ private struct LiveTVHero: View {
                 picture.frame(width: pictureWidth, height: pictureHeight)
                 facts(wide: wide).padding(.top, wide ? 8 : 0)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .frame(height: wide ? pictureHeight : nil, alignment: .topLeading)
+                    // In a short window the programme and its actions can
+                    // be taller than the video. Reserve their actual height
+                    // so Next never paints into the channel filters.
+                    .frame(minHeight: wide ? pictureHeight : nil, alignment: .topLeading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

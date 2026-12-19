@@ -199,10 +199,115 @@ struct IPTVProvider: Sendable {
         let ns = line as NSString
         var result: [String:String] = [:]
         for match in attribute.matches(in: line, range: NSRange(location: 0, length: ns.length)) {
-            let value = (2...4).map { match.range(at: $0) }.first { $0.location != NSNotFound }
-            if let value { result[ns.substring(with: match.range(at: 1)).lowercased()] = ns.substring(with: value) }
+            for capture in 2...4 {
+                let value = match.range(at: capture)
+                guard value.location != NSNotFound else { continue }
+                result[ns.substring(with: match.range(at: 1)).lowercased()] = ns.substring(with: value)
+                break
+            }
         }
         return result
+    }
+
+    private struct Entry {
+        var name = ""
+        var guideID = ""
+        var group = ""
+    }
+
+    /// Accept only an integer duration and space-separated, quoted ASCII
+    /// attributes here. The general parser below retains the playlist's
+    /// permissive rules for unusual keys, unquoted values and broken quotes.
+    private static func quotedEntry(_ bytes: UnsafeBufferPointer<UInt8>) -> Entry? {
+        var field = Entry()
+        var i = 8 // after "#EXTINF:"
+        let end = bytes.count
+        if i < end, bytes[i] == 45 { i += 1 }
+        let duration = i
+        while i < end, bytes[i] >= 48, bytes[i] <= 57 { i += 1 }
+        guard i > duration else { return nil }
+        while i < end {
+            let before = i
+            while i < end, bytes[i] == 32 || bytes[i] == 9 { i += 1 }
+            guard i < end else { return nil }
+            if bytes[i] == 44 {
+                i += 1
+                // A non-ASCII scalar can combine with the comma. Preserve
+                // the Character-based separator rule for those titles.
+                if i < end {
+                    guard bytes[i] < 128 else { return nil }
+                    var title = String(decoding: bytes[i..<end], as: UTF8.self)
+                    if bytes[i] <= 32 { title = title.trimmingCharacters(in: .whitespaces) }
+                    if !title.isEmpty { field.name = title }
+                }
+                return field
+            }
+            guard i > before else { return nil }
+            let key = i
+            while i < end, bytes[i] != 61 {
+                switch bytes[i] {
+                case 45, 48...57, 65...90, 95, 97...122: i += 1
+                default: return nil
+                }
+            }
+            guard i > key, i + 1 < end else { return nil }
+            let keyRange = key..<i
+            let quote = bytes[i + 1]
+            guard quote == 34 || quote == 39 else { return nil }
+            let value = i + 2
+            i = value
+            while i < end, bytes[i] != quote {
+                guard bytes[i] < 128 else { return nil }
+                i += 1
+            }
+            guard i < end else { return nil }
+            switch String(decoding: bytes[keyRange], as: UTF8.self).lowercased() {
+            case "tvg-id": field.guideID = String(decoding: bytes[value..<i], as: UTF8.self)
+            case "tvg-name": field.name = String(decoding: bytes[value..<i], as: UTF8.self)
+            case "group-title": field.group = String(decoding: bytes[value..<i], as: UTF8.self)
+            default: break
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func entry(_ line: inout String) -> Entry {
+        if let fast = line.withUTF8(quotedEntry) { return fast }
+        var quote: Character?
+        let comma = line.firstIndex { char in
+            if char == "\"" || char == "'" {
+                if quote == char { quote = nil } else if quote == nil { quote = char }
+            }
+            return char == "," && quote == nil
+        }
+        let attrs = attributes(comma.map { String(line[..<$0]) } ?? line)
+        let label = comma.map { String(line[line.index(after: $0)...]).trimmingCharacters(in: .whitespaces) } ?? ""
+        return Entry(name: label.isEmpty ? attrs["tvg-name"] ?? "" : label,
+                     guideID: attrs["tvg-id"] ?? "", group: attrs["group-title"] ?? "")
+    }
+
+    /// Scan a validated UTF-8 buffer once. The newline set is LF, VT, FF,
+    /// CR (including CRLF), NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR.
+    private static func nextLine(_ bytes: UnsafeBufferPointer<UInt8>, cursor: inout Int) -> Range<Int> {
+        let start = cursor, end = bytes.count
+        while cursor < end {
+            let i = cursor
+            cursor += 1
+            switch bytes[i] {
+            case 10, 11, 12, 13:
+                if bytes[i] == 13, cursor < end, bytes[cursor] == 10 { cursor += 1 }
+            case 0xc2 where cursor < end && bytes[cursor] == 0x85:
+                cursor += 1
+            case 0xe2 where cursor + 1 < end && bytes[cursor] == 0x80 &&
+                    (bytes[cursor + 1] == 0xa8 || bytes[cursor + 1] == 0xa9):
+                cursor += 2
+            default:
+                continue
+            }
+            return start..<i
+        }
+        return start..<end
     }
 
     private static let hex = Array("0123456789abcdef".utf8)
@@ -220,19 +325,24 @@ struct IPTVProvider: Sendable {
     }
 
     static func parseM3U(_ data: Data, base: URL, guideOverride: URL?) throws -> IPTVLineup {
-        guard let text = String(data: data, encoding: .utf8) else { throw IPTVError.response }
+        guard var text = String(data: data, encoding: .utf8) else { throw IPTVError.response }
+        return try text.withUTF8 { try parsePlaylist($0, base: base, guideOverride: guideOverride) }
+    }
+
+    private static func parsePlaylist(_ bytes: UnsafeBufferPointer<UInt8>, base: URL, guideOverride: URL?) throws -> IPTVLineup {
         var channels: [IPTVChannel] = [], guide = guideOverride, skipped = 0, seen = Set<String>()
-        var header = false, name: String?, attrs: [String:String] = [:], extraGroup = "", needsOptions = false
+        var header = false, pending: Entry?, extraGroup = "", needsOptions = false
         let trim = CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\u{feff}"))
-        // Advance a single slice, avoiding a second collection containing
-        // every line of a large playlist until the entire parse completes.
-        var cursor = text.startIndex
-        while cursor < text.endIndex {
+        var cursor = 0
+        while cursor < bytes.count {
             try Task.checkCancellation()
-            let end = text[cursor...].firstIndex(where: \.isNewline) ?? text.endIndex
-            let line = text[cursor..<end].trimmingCharacters(in: trim)
-            cursor = end == text.endIndex ? end : text.index(after: end)
-            if line.isEmpty { continue }
+            let range = nextLine(bytes, cursor: &cursor)
+            guard !range.isEmpty else { continue }
+            var line = String(decoding: bytes[range], as: UTF8.self)
+            if !(33...126).contains(bytes[range.lowerBound]) || !(33...126).contains(bytes[range.upperBound - 1]) {
+                line = line.trimmingCharacters(in: trim)
+                if line.isEmpty { continue }
+            }
             if !header {
                 guard line.hasPrefix("#EXTM3U") else { throw IPTVError.response }
                 let a = attributes(line)
@@ -244,30 +354,22 @@ struct IPTVProvider: Sendable {
             }
             if line.hasPrefix("#EXT-X-") { throw IPTVError.response }
             if line.hasPrefix("#EXTINF:") {
-                if name != nil { needsOptions = false; extraGroup = "" }
-                var quote: Character?
-                let comma = line.firstIndex { char in
-                    if char == "\"" || char == "'" {
-                        if quote == char { quote = nil } else if quote == nil { quote = char }
-                    }
-                    return char == "," && quote == nil
-                }
-                attrs = attributes(comma.map { String(line[..<$0]) } ?? line)
-                name = comma.map { String(line[line.index(after: $0)...]).trimmingCharacters(in: .whitespaces) } ?? ""
+                if pending != nil { needsOptions = false; extraGroup = "" }
+                pending = entry(&line)
             } else if line.hasPrefix("#EXTGRP:") { extraGroup = String(line.dropFirst(8)).trimmingCharacters(in: .whitespaces) }
             else if line.hasPrefix("#EXTHTTP:") || line.hasPrefix("#EXTVLCOPT:") || line.hasPrefix("#KODIPROP:") { needsOptions = true }
             else if !line.hasPrefix("#") {
-                defer { name = nil; attrs = [:]; extraGroup = ""; needsOptions = false }
-                guard let label = name else { continue }
+                defer { pending = nil; extraGroup = ""; needsOptions = false }
+                guard let info = pending else { continue }
                 guard !needsOptions, !line.contains("|"), let url = IPTVConnection.webURL(line, relativeTo: base) else { skipped += 1; continue }
                 let path = url.path.lowercased()
                 if path.contains("/movie/") || path.contains("/series/") || path.hasSuffix(".mp4") || path.hasSuffix(".mkv") {
                     skipped += 1; continue
                 }
-                let title = label.isEmpty ? attrs["tvg-name"] ?? "" : label
+                let title = info.name
                 guard !title.isEmpty else { skipped += 1; continue }
-                let group = attrs["group-title"].flatMap { $0.isEmpty ? nil : $0 } ?? (extraGroup.isEmpty ? "Other" : extraGroup)
-                let guideID = attrs["tvg-id"] ?? ""
+                let group = info.group.isEmpty ? (extraGroup.isEmpty ? "Other" : extraGroup) : info.group
+                let guideID = info.guideID
                 var id = guideID
                 if id.isEmpty || seen.contains(id) {
                     id = channelID(group + "\n" + title + "\n" + url.path)

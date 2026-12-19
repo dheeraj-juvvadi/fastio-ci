@@ -39,11 +39,13 @@ def sample_tests(owner, temporary, *, guide=False):
     for pid in test_processes(owner):
         trace = temporary / ("sample-" + str(pid) + ".txt")
         try:
-            subprocess.run(["/usr/bin/sample", str(pid), "2" if guide else "1",
+            subprocess.run(["/usr/bin/sample", str(pid), "5" if guide else "1",
                             "2" if guide else "10", "-file", str(trace)],
                            check=True, timeout=12, capture_output=True)
             lines = trace.read_text(errors="replace").partition("Call graph:")[2].splitlines()
-            for entry in lines[:500 if guide else 135]:
+            # Include the first layout and the post-parse layout. A sample
+            # started at selection missed the first turn in the replay.
+            for entry in lines[:650 if guide else 135]:
                 print(entry[:320])
         except (OSError, subprocess.SubprocessError):
             print("Could not sample the stalled test process.")
@@ -74,8 +76,8 @@ def run(suite, args):
                         # The original measurements have already failed and
                         # retain their outcome. Only sample the isolated replay.
                         recent = (recent + chunk)[-16384:]
-                        if b"PANEL LiveTV reopen CPU=" in recent:
-                            print("Diagnostic replay of Live TV source selection", flush=True)
+                        if b"PANEL LiveTV inactive CPU=" in recent:
+                            print("Diagnostic replay of Live TV reopen and source selection", flush=True)
                             sample_tests(child.pid, temporary, guide=True)
                             profile = False
                     last = time.monotonic()
