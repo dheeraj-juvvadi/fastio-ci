@@ -347,7 +347,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         currentURL = proxy
         timeline?.record("proxy URL ready (not media bytes)")
         timeline?.record("loadfile submitted proxy")
-        player.loadFile(url: proxy.absoluteString, start: position)
+        player.loadFile(url: proxy.absoluteString, start: position,
+                        proxyMemory: .init(sizeBytes: identity.sizeBytes, durationSeconds: identity.durationSeconds))
     }
 
     func rejectPlaceholderSource(cacheKey observed: String?) {
@@ -1137,7 +1138,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         switching = true
         currentURL = proxy
         timeline?.record(String(format: "switching to %@ at %.1f s", target.label, at))
-        player.loadFile(url: proxy.absoluteString, start: at)
+        player.loadFile(url: proxy.absoluteString, start: at,
+                        proxyMemory: .init(sizeBytes: target.sizeBytes, durationSeconds: identity.durationSeconds))
     }
 
     private func finishSwitch() {
@@ -1164,7 +1166,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             return
         }
         currentURL = proxy
-        player.loadFile(url: proxy.absoluteString, start: position)
+        player.loadFile(url: proxy.absoluteString, start: position,
+                        proxyMemory: .init(sizeBytes: identity.sizeBytes, durationSeconds: identity.durationSeconds))
     }
 
     private func pushMetadata() {

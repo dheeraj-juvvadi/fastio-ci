@@ -13,7 +13,7 @@ final class EmbeddedMPV: @unchecked Sendable {
         var value: Any?
     }
 
-    private let queue = DispatchQueue(label: "com.fastio.embedded-mpv")
+    private let queue = DispatchQueue(label: "com.fastio.embedded-mpv", autoreleaseFrequency: .workItem)
     private var handle: OpaquePointer?
     private var running = false
     private var eventThread: Thread?
@@ -430,12 +430,8 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     private static let noopUpdate: mpv_render_update_fn = { _ in }
 
-    func loadFile(url: String, start: Double) {
-        if start >= 1 {
-            command(["loadfile", url, "replace", "-1", String(format: "start=%.3f", start)])
-        } else {
-            command(["loadfile", url, "replace"])
-        }
+    func loadFile(url: String, start: Double, proxyMemory: EmbeddedPlaybackMemory? = nil) {
+        command(EmbeddedPlaybackMemory.loadCommand(url: url, start: start, proxyMemory: proxyMemory))
     }
 
     func quit() { command(["quit"]) }
@@ -455,18 +451,22 @@ final class EmbeddedMPV: @unchecked Sendable {
                 DispatchQueue.main.async { [weak self] in self?.onShutdown?() }
                 return
             }
-            if id == MPV_EVENT_PROPERTY_CHANGE {
-                handleProperty(event.pointee)
-            } else if id == MPV_EVENT_END_FILE {
-                handleEndFile(event.pointee)
-            } else if id == MPV_EVENT_FILE_LOADED {
-                emit("file-loaded", nil)
-            } else if id == MPV_EVENT_PLAYBACK_RESTART {
-                // The next time-pos notification can trail this event. Read
-                // the landed time on the event pump before reporting a seek.
-                var seconds = Double.nan
-                let result = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &seconds)
-                emit("playback-restart", result >= 0 && seconds.isFinite && seconds >= 0 ? seconds : nil)
+            // This Thread outlives all frames. Drain bridged temporaries
+            // without holding an autorelease pool across the next wait.
+            autoreleasepool {
+                if id == MPV_EVENT_PROPERTY_CHANGE {
+                    handleProperty(event.pointee)
+                } else if id == MPV_EVENT_END_FILE {
+                    handleEndFile(event.pointee)
+                } else if id == MPV_EVENT_FILE_LOADED {
+                    emit("file-loaded", nil)
+                } else if id == MPV_EVENT_PLAYBACK_RESTART {
+                    // The next time-pos notification can trail this event. Read
+                    // the landed time on the event pump before reporting a seek.
+                    var seconds = Double.nan
+                    let result = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &seconds)
+                    emit("playback-restart", result >= 0 && seconds.isFinite && seconds >= 0 ? seconds : nil)
+                }
             }
         }
     }

@@ -298,7 +298,7 @@ public final class AddonClient: Sendable {
         let permitsStale: Bool
         if case .streams = kind { permitsStale = false } else { permitsStale = true }
         var refreshExpiredLinks = false
-        if let entry = await ResponseCache.shared.lookup(key) {
+        if let entry = await ResponseCache.shared.lookup(key, retainInMemory: kind.keepsEncodedBytesInMemory) {
             let fresh = entry.isFresh(ttl: kind.ttl)
             if fresh || permitsStale {
                 if let decoded: T = try? decode(entry.data, url: url) {
@@ -330,7 +330,7 @@ public final class AddonClient: Sendable {
         } catch {
             try Task.checkCancellation()
             if cachesFailures { await ResponseCache.shared.markFailure(key) }
-            if permitsStale, let entry = await ResponseCache.shared.lookup(key),
+            if permitsStale, let entry = await ResponseCache.shared.lookup(key, retainInMemory: kind.keepsEncodedBytesInMemory),
                let decoded: T = try? decode(entry.data, url: url) {
                 return decoded
             }
@@ -361,7 +361,7 @@ public final class AddonClient: Sendable {
                     }
                 }
                 try Task.checkCancellation()
-                await ResponseCache.shared.store(key, data: data)
+                await ResponseCache.shared.store(key, data: data, retainInMemory: kind.keepsEncodedBytesInMemory)
                 return data
             } catch let error as AddonError {
                 throw error

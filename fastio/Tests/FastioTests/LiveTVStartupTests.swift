@@ -4,6 +4,106 @@ import Testing
 import XCTest
 @testable import Fastio
 
+struct LiveTVGroupWindowTests {
+    @Test func measuresOnlyTheVisibleRunEvenAfterJumpingToTheEnd() {
+        var viewport = LiveTVGroupWindow()
+        var measured = Set<Int>()
+        let initial = viewport.layout(count: 30_000, viewport: 316) { measured.insert($0); return 100 }
+        #expect(initial.map(\.index) == [0, 1, 2])
+        #expect(measured == [0, 1, 2])
+        #expect(initial.last?.frame.maxX == 316)
+        measured.removeAll()
+        viewport.jump(to: 29_999)
+        let tail = viewport.layout(count: 30_000, viewport: 316) { measured.insert($0); return 100 }
+        #expect(tail.map(\.index) == [29_997, 29_998, 29_999])
+        #expect(measured == [29_997, 29_998, 29_999])
+        #expect(tail.last?.frame.maxX == 316)
+        #expect(tail.first?.frame.minX == 0)
+    }
+
+    @Test func smoothScrollingBackfillAndSmallerLineupsPreserveBounds() {
+        var viewport = LiveTVGroupWindow()
+        let widths: [CGFloat] = [100, 60, 81, 92, 74]
+        let scrolled = viewport.layout(count: widths.count, viewport: 170, delta: 126) { widths[$0] }
+        #expect(scrolled.map(\.index) == [1, 2, 3])
+        #expect(scrolled.first?.frame.minX == -18)
+        let beginning = viewport.layout(count: widths.count, viewport: 170, delta: -350) { widths[$0] }
+        #expect(beginning.first?.index == 0)
+        #expect(beginning.first?.frame.minX == 0)
+        let end = viewport.layout(count: widths.count, viewport: 170, delta: 700) { widths[$0] }
+        #expect(end.last?.index == 4)
+        #expect(end.last?.frame.maxX == 170)
+        let resized = viewport.layout(count: 2, viewport: 380) { widths[$0] }
+        #expect(resized.map(\.index) == [0, 1])
+        #expect(resized.first?.frame.minX == 0)
+        let empty = viewport.layout(count: 0, viewport: 380) { _ in Issue.record("Unexpected measurement"); return 0 }
+        #expect(empty.isEmpty)
+    }
+}
+
+@MainActor struct LiveTVGroupStripTests {
+    @Test func accessibleButtonsSelectAndToggleWithoutBuildingEveryGroup() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let url = URL(fileURLWithPath: "/dev/null")
+        let index = IPTVChannelIndex(channels: (0..<300).map {
+            IPTVChannel(id: "c\($0)", name: "Station", group: "Group \($0)", guideID: "", url: url)
+        })
+        let filters = LiveTVFilters()
+        let strip = LiveTVGroupStrip.Strip(frame: NSRect(x: 0, y: 0, width: 520, height: 36))
+        func update() {
+            strip.update(LiveTVGroupStrip(index: index, favoriteCount: 1, group: filters.group,
+                                          favorites: filters.favorites, filters: filters))
+        }
+        update()
+        #expect(strip.subviews.count < 12)
+        let first = try #require(strip.subviews.first { $0.accessibilityLabel() == "Group 0" })
+        #expect(first.acceptsFirstResponder)
+        #expect(first.accessibilityPerformPress())
+        update()
+        #expect(filters.group == "Group 0")
+        #expect(first.isAccessibilitySelected())
+        let favorites = try #require(strip.subviews.first { $0.accessibilityLabel() == "Favourites" })
+        #expect(favorites.accessibilityPerformPress())
+        #expect(filters.favorites)
+        let all = try #require(strip.subviews.first { $0.accessibilityLabel() == "All" })
+        #expect(all.accessibilityPerformPress())
+        #expect(filters.group.isEmpty && filters.favorites)
+        strip.focus(301)
+        let last = try #require(strip.subviews.first { $0.accessibilityLabel() == "Group 299" })
+        #expect(last.accessibilityPerformPress())
+        #expect(filters.group == "Group 299")
+        #expect(strip.subviews.count < 12)
+        let restored = LiveTVGroupStrip.Strip(frame: strip.frame)
+        restored.update(LiveTVGroupStrip(index: index, favoriteCount: 1, group: filters.group,
+                                         favorites: filters.favorites, filters: filters))
+        let selected = try #require(restored.subviews.first { $0.accessibilityLabel() == "Group 299" })
+        #expect(selected.isAccessibilitySelected())
+        #expect(restored.subviews.count < 12)
+    }
+}
+
+struct LiveTVGuideViewportTests {
+    @Test func channelCountDoesNotChangeTheViewport() {
+        let pane = CGSize(width: 1_268.75, height: 421.5)
+        let layout = LiveTVGuideViewport(pane: pane, hasGuide: true)
+        #expect(layout.width == 1_268)
+        #expect(layout.rowsHeight == 388)
+        #expect(LiveTVGuideViewport(pane: pane, hasGuide: false).rowsHeight == 421)
+        let first = LiveTVRowWindow(offset: 0, viewport: layout.rowsHeight, rowHeight: 44, total: 30_000)
+        #expect(first.range == 0..<13)
+        let middle = LiveTVRowWindow(offset: 660_000, viewport: layout.rowsHeight, rowHeight: 44, total: 30_000)
+        #expect(middle.range == 14_996..<15_013)
+    }
+
+    @Test func transientLayoutCannotProduceInvalidRowCounts() {
+        for size in [CGSize.zero, CGSize(width: -CGFloat.infinity, height: CGFloat.infinity), CGSize(width: -2, height: 18)] {
+            let layout = LiveTVGuideViewport(pane: size, hasGuide: true)
+            #expect(layout.width == 0)
+            #expect(layout.rowsHeight == 0)
+        }
+    }
+}
+
 struct LiveTVRulerLayoutTests {
     @Test(arguments: [CGFloat(436), 1_044])
     func `the PM clock keeps clear of adjacent half hour labels`(width: CGFloat) {
@@ -58,6 +158,25 @@ struct LiveTVProgrammeStripTests {
 }
 
 @MainActor struct LiveTVSourceMenuTests {
+    @Test func boundedLabelPreservesTheFullAccessibleSourceName() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let button = LiveTVSourceMenu.MenuButton(frame: .zero)
+        let name = String(repeating: "Provider name ", count: 50)
+        button.title = name
+        let maximum = button.intrinsicContentSize
+        #expect(maximum.width <= 198)
+        #expect(button.accessibilityLabel() == name)
+        #expect(button.toolTip == name)
+        #expect(button.acceptsFirstResponder)
+        button.title = "Home"
+        #expect(button.intrinsicContentSize.width < maximum.width)
+        #expect(button.toolTip == nil)
+        #expect(button.accessibilityLabel() == "Home")
+        button.isEnabled = false
+        #expect(!button.acceptsFirstResponder)
+        #expect(!button.accessibilityPerformPress())
+    }
+
     @Test func `a closed source menu builds no items and each opening uses the latest lineup`() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let button = LiveTVSourceMenu.MenuButton(frame: .zero)
@@ -131,6 +250,22 @@ struct LiveTVProgrammeStripTests {
 }
 
 @MainActor final class LiveTVPlayerRetirementTests: XCTestCase {
+    func testAnUnresolvedTuneCannotReplaceTheNextPreview() async {
+        let model = LiveChannelPlayer()
+        let local = URL(fileURLWithPath: "/dev/null")
+        let first = IPTVChannel(id: "first", name: "First", group: "", guideID: "", url: local)
+        let second = IPTVChannel(id: "second", name: "Second", group: "", guideID: "", url: local)
+        model.tune(first)
+        XCTAssertFalse(model.ready)
+        model.showPreview(second)
+        await Task.yield()
+        XCTAssertEqual(model.channel, second)
+        XCTAssertTrue(model.ready)
+        XCTAssertFalse(model.failed)
+        model.stop()
+        XCTAssertFalse(model.ready)
+    }
+
     func testLeavingDetachesOnlyTheOutgoingPlayerEvenAfterAnImmediateRetune() async throws {
         let model = LiveChannelPlayer()
         defer { model.stop() }

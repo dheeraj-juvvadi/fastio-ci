@@ -67,28 +67,30 @@ struct DetailArtwork: View {
     let height: CGFloat
     let panelSpace: CGFloat
 
-    @Environment(\.screenIsActive) private var active
+    @VisibleArtworkRevision private var revision
     @Environment(\.railWidth) private var railWidth
     @Environment(\.displayScale) private var scale
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var choice = DetailArtworkChoice()
     @State private var picture: CGImage?
+    @State private var loaded: DirectArtworkRequest?
     @State private var fallbackReady = false
 
-    private var request: URL? {
-        guard active else { return nil }
-        return choice.candidate(remembered: DetailArtworkHistory.shared[key], catalog: catalog, metadata: metadata,
-                                localized: localized, poster: poster, allowPoster: allowPoster || fallbackReady)
+    private var request: DirectArtworkRequest? {
+        guard let revision else { return nil }
+        let url = choice.candidate(remembered: DetailArtworkHistory.shared[key], catalog: catalog, metadata: metadata,
+                                   localized: localized, poster: poster, allowPoster: allowPoster || fallbackReady)
+        return DirectArtworkRequest(url, revision: revision)
     }
 
     var body: some View {
         let width = max(1, viewport.width + railWidth)
-        let target = request
+        let request = request
         // A syntactically valid catalog URL can still fail to decode. Start
         // the grace period whenever the last wide candidate is exhausted.
-        let waitingForWideArt = active && target == nil && picture == nil && !allowPoster && !fallbackReady
+        let waitingForWideArt = request == nil && picture == nil && !allowPoster && !fallbackReady ? revision : nil
         ZStack(alignment: .topLeading) {
-            if active, let picture {
+            if let request, loaded == request, let picture {
                 let portrait = picture.width < picture.height
                 Image(decorative: picture, scale: scale)
                     .resizable()
@@ -123,28 +125,33 @@ struct DetailArtwork: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .task(id: waitingForWideArt) {
-            guard waitingForWideArt else { return }
+            guard let waitingForWideArt else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            guard !Task.isCancelled, picture == nil else { return }
+            guard !Task.isCancelled, revision == waitingForWideArt, picture == nil else { return }
             fallbackReady = true
         }
-        .task(id: target) {
-            guard let target else {
-                if picture != nil { picture = nil }
-                return
-            }
-            guard picture == nil else { return }
+        .task(id: request) {
+            guard !Task.isCancelled else { return }
+            guard let request else { release(); return }
+            guard request.isCurrent, picture == nil || request != loaded else { return }
+            if request != loaded { release() }
+            let target = request.url
             let size = CGSize(width: min(1920, max(1280, width)), height: height)
             let box = await ImagePipeline.shared.imageBox(for: target, targetSize: size, scale: scale)
-            guard !Task.isCancelled else { return }
+            guard request.isCurrent else { return }
             guard let box else {
                 choice.failed.insert(target)
                 return
             }
             choice.displayed = target
+            loaded = request
             picture = box.image
             DetailArtworkHistory.shared.remember(target, for: key)
         }
-        .onDisappear { if picture != nil { picture = nil } }
+        .onDisappear(perform: release)
+    }
+
+    private func release() {
+        if picture != nil { picture = nil }
     }
 }

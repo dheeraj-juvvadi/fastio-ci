@@ -16,6 +16,15 @@ public enum CacheKind: Sendable {
     case requestLink
     case general
 
+    // Catalogs and metadata are already kept as parsed items by the views.
+    // Leave their encoded copies on disk, including for stale fallback.
+    var keepsEncodedBytesInMemory: Bool {
+        switch self {
+        case .catalog, .meta: false
+        default: true
+        }
+    }
+
     public var ttl: TimeInterval {
         switch self {
         case .catalog: return 6 * 3600
@@ -62,6 +71,7 @@ public actor ResponseCache {
     }
 
     private var memory: [String: CachedEntry] = [:]
+    private var memoryOnly: Set<String> = []
     private var negatives: [String: Date] = [:]
     private let maxMemoryEntries = 512
     private let maxMemoryBytes = 32 * 1024 * 1024
@@ -82,23 +92,41 @@ public actor ResponseCache {
             .appendingPathComponent("fastio/http", isDirectory: true)
     }
 
-    public func lookup(_ key: String) -> CachedEntry? {
+    public func lookup(_ key: String, retainInMemory: Bool = true) -> CachedEntry? {
         if let entry = memory[key] { return entry }
         guard let entry = readDisk(key) else { return nil }
-        memory[key] = entry
-        memoryBytes += entry.data.count
-        trim()
+        if retainInMemory {
+            memory[key] = entry
+            memoryBytes += entry.data.count
+            trim()
+        }
         return entry
     }
 
-    public func store(_ key: String, data: Data) {
+    public func store(_ key: String, data: Data, retainInMemory: Bool = true) {
         let entry = CachedEntry(data: data, fetchedAt: Date())
-        if let old = memory[key] { memoryBytes -= old.data.count }
-        memory[key] = entry
-        memoryBytes += data.count
+        let saved = writeDisk(key: key, entry: entry)
+        removeMemoryEntry(key)
+        if retainInMemory || !saved {
+            memory[key] = entry
+            memoryBytes += data.count
+            if !saved { memoryOnly.insert(key) }
+            trim()
+        }
         negatives[key] = nil
-        trim()
-        writeDisk(key: key, entry: entry)
+    }
+
+    /// While browsing is suspended, discard only responses we saved to disk.
+    /// If a write failed the in-memory entry is the only copy.
+    func evictMemory() {
+        for key in memory.keys where !memoryOnly.contains(key) {
+            removeMemoryEntry(key)
+        }
+    }
+
+    private func removeMemoryEntry(_ key: String) {
+        if let entry = memory.removeValue(forKey: key) { memoryBytes -= entry.data.count }
+        memoryOnly.remove(key)
     }
 
     /// Short negative cache so one dead addon is not retried on every open.
@@ -118,8 +146,7 @@ public actor ResponseCache {
     }
 
     public func invalidate(_ key: String) {
-        if let old = memory[key] { memoryBytes -= old.data.count }
-        memory[key] = nil
+        removeMemoryEntry(key)
         negatives[key] = nil
         if let url = fileURL(key) { try? FileManager.default.removeItem(at: url) }
     }
@@ -128,6 +155,7 @@ public actor ResponseCache {
     /// are fetched again on the next request.
     public func clearAll() {
         memory.removeAll()
+        memoryOnly.removeAll()
         memoryBytes = 0
         negatives.removeAll()
         if let directory {
@@ -153,8 +181,8 @@ public actor ResponseCache {
         return CachedEntry(data: disk.data, fetchedAt: disk.fetchedAt)
     }
 
-    private func writeDisk(key: String, entry: CachedEntry) {
-        guard let directory, let url = fileURL(key) else { return }
+    private func writeDisk(key: String, entry: CachedEntry) -> Bool {
+        guard let directory, let url = fileURL(key) else { return false }
         do {
             try FileManager.default.createDirectory(
                 at: directory,
@@ -163,8 +191,9 @@ public actor ResponseCache {
             let disk = DiskEntry(key: key, fetchedAt: entry.fetchedAt, data: entry.data)
             let data = try JSONEncoder().encode(disk)
             try data.write(to: url, options: .atomic)
+            return true
         } catch {
-            // Cache writes are best effort; a miss just means a network fetch.
+            return false
         }
     }
 
@@ -174,8 +203,7 @@ public actor ResponseCache {
             guard let oldest = memory.min(by: { $0.value.fetchedAt < $1.value.fetchedAt }) else {
                 break
             }
-            memoryBytes -= oldest.value.data.count
-            memory.removeValue(forKey: oldest.key)
+            removeMemoryEntry(oldest.key)
         }
     }
 
@@ -190,6 +218,7 @@ public actor ResponseCache {
 
     func resetForTests() {
         memory.removeAll()
+        memoryOnly.removeAll()
         negatives.removeAll()
         memoryBytes = 0
         memoryBytesForTests = nil

@@ -58,10 +58,12 @@ struct LiveTVSourceMenu: NSViewRepresentable {
             focusRingType = .exterior
         }
 
-        required init?(coder: NSCoder) { nil }
+        required init?(coder: NSCoder) { return nil }
         override var acceptsFirstResponder: Bool { isEnabled }
         override var isFlipped: Bool { true }
         override var intrinsicContentSize: NSSize { NSSize(width: labelWidth + 22, height: 28) }
+        override var firstBaselineOffsetFromTop: CGFloat { 19 }
+        override var lastBaselineOffsetFromBottom: CGFloat { 9 }
         override var focusRingMaskBounds: NSRect { bounds }
         override func drawFocusRingMask() {
             NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
@@ -71,7 +73,7 @@ struct LiveTVSourceMenu: NSViewRepresentable {
             let ink = isEnabled ? Self.ink : Self.ink.withAlphaComponent(0.4)
             let rect = NSRect(x: 2, y: bounds.midY - 8, width: max(0, bounds.width - 22), height: 17)
             (label as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                                     attributes: [.font: Self.font, .foregroundColor: ink])
+                                     attributes: [.font: Self.font, .foregroundColor: ink], context: nil)
             let chevron = NSBezierPath()
             chevron.move(to: NSPoint(x: bounds.maxX - 12, y: bounds.midY - 2))
             chevron.line(to: NSPoint(x: bounds.maxX - 8, y: bounds.midY + 2))

@@ -6,16 +6,18 @@ struct DetailHeroHeader: View {
     let box: CGSize
 
     @Environment(\.displayScale) private var scale
-    @Environment(\.screenIsActive) private var active
+    @VisibleArtworkRevision private var revision
     @ObservedObject private var appearance = AppearanceStore.shared
     @State private var prepared: TitleLogo.PreparedLogo?
-    @State private var loadedURL: URL?
+    @State private var loaded: DirectArtworkRequest?
 
     var body: some View {
         let preferred = DetailArtworkChoice.url(appearance.settings.titleDisplay.artwork(item.logo))
-        let requested = active && appearance.settings.titleDisplay == .logo ? (loadedURL ?? preferred) : nil
+        let remembered = loaded?.revision == revision ? loaded?.url : nil
+        let url = appearance.settings.titleDisplay == .logo ? (remembered ?? preferred) : nil
+        let requested = DirectArtworkRequest(url, revision: revision)
         ZStack(alignment: .bottomLeading) {
-            if let prepared, requested != nil {
+            if let requested, loaded == requested, let prepared {
                 let size = CGSize(width: prepared.image.width, height: prepared.image.height)
                 let fitted = TitleLogo.fit(size, in: box)
                 Image(decorative: prepared.image, scale: 1)
@@ -35,20 +37,23 @@ struct DetailHeroHeader: View {
         .accessibilityLabel(item.name)
         .accessibilityAddTraits(.isHeader)
         .task(id: requested) {
-            guard let requested else {
-                if prepared != nil { prepared = nil }
-                return
-            }
-            guard prepared == nil else { return }
+            guard !Task.isCancelled else { return }
+            guard let requested else { release(); return }
+            guard requested.isCurrent, prepared == nil || loaded != requested else { return }
+            if loaded != requested { release() }
             let size = CGSize(width: box.width * 1.4, height: box.height)
-            guard let box = await ImagePipeline.shared.imageBox(for: requested, targetSize: size, scale: scale),
-                  !Task.isCancelled else { return }
-            let logo = await Task.detached(priority: .userInitiated) { TitleLogo.prepare(box.image) }.value
-            guard !Task.isCancelled, let logo else { return }
-            loadedURL = requested
+            guard let box = await ImagePipeline.shared.imageBox(for: requested.url, targetSize: size, scale: scale),
+                  requested.isCurrent else { return }
+            let logo = await TitleLogo.prepareForDisplay(box)
+            guard requested.isCurrent, let logo else { return }
+            loaded = requested
             prepared = logo
         }
-        .onDisappear { if prepared != nil { prepared = nil } }
+        .onDisappear(perform: release)
+    }
+
+    private func release() {
+        if prepared != nil { prepared = nil }
     }
 }
 

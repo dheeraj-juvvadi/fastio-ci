@@ -677,6 +677,12 @@ extension SnapshotHarness {
         guard let graphics = NSGraphicsContext(bitmapImageRep: frame) else { return nil }
         let context = graphics.cgContext
         context.clear(view.bounds)
+        // NSHostingView's origin is at the top. A bitmap context starts at
+        // the bottom, unlike cacheDisplay which handles the flip itself.
+        if view.isFlipped {
+            context.translateBy(x: 0, y: view.bounds.height)
+            context.scaleBy(x: 1, y: -1)
+        }
         layer.render(in: context)
         graphics.flushGraphics()
         return frame

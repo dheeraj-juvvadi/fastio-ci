@@ -1,6 +1,21 @@
 import CoreGraphics
 import Foundation
 
+/// The document can be millions of points tall. Only the parent's proposed
+/// space determines how many channel rows are materialized at any time.
+struct LiveTVGuideViewport: Equatable {
+    static let rulerHeight: CGFloat = 32
+    let width: CGFloat
+    let height: CGFloat
+    let rowsHeight: CGFloat
+
+    init(pane: CGSize, hasGuide: Bool) {
+        width = pane.width.isFinite ? max(0, pane.width.rounded(.down)) : 0
+        height = pane.height.isFinite ? max(0, pane.height.rounded(.down)) : 0
+        rowsHeight = max(0, height - (hasGuide ? Self.rulerHeight + 1 : 0))
+    }
+}
+
 /// The guide's visible time range. The ruler, every programme cell and the
 /// now line use this one minutes→x mapping, so they cannot drift apart.
 struct LiveTVGuideWindow: Equatable, Sendable {

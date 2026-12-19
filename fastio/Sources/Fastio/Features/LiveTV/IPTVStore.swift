@@ -102,6 +102,7 @@ final class IPTVChannelIndex: Sendable {
     func contains(id: String) -> Bool { positions[id] != nil }
     /// Zero-based lineup position, the basis of the displayed channel number.
     func position(of id: String) -> Int? { positions[id].map(Int.init) }
+    func groupPosition(_ name: String) -> Int? { groupSlots[name] }
 
     func channels(in group: String) -> IPTVChannelRows {
         if group.isEmpty { return IPTVChannelRows(index: self) }

@@ -233,6 +233,7 @@ struct AppShell: View {
             }
         }
         .background { WindowLayoutMarker(name: "shell") }
+        .background { BrowseWindowAnchor().allowsHitTesting(false).accessibilityHidden(true) }
         .background(Theme.canvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ReleaseNotice {

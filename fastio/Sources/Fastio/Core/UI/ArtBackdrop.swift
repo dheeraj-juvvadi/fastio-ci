@@ -2,6 +2,59 @@ import SwiftUI
 import CoreGraphics
 import CoreImage
 
+/// The selected tab can remain visible when the window loses keyboard focus.
+/// Standalone surfaces follow screen activity and the existing host policy.
+@propertyWrapper
+struct VisibleArtworkRevision: DynamicProperty {
+    @Environment(\.screenIsActive) private var active
+    @Environment(\.artworkIsVisible) private var selected
+
+    init() {}
+
+    @MainActor var wrappedValue: UInt64? {
+        let visibility = ArtworkVisibility.shared
+        guard ArtworkRetention.permitsView(tab: selected, screenActive: active,
+                                           suspended: visibility.suspended, offscreenHost: visibility.offscreenHost)
+        else { return nil }
+        return visibility.profileRevision
+    }
+}
+
+/// Image tasks change with the source, access mode or profile, never a scroll
+/// offset. A hidden view has no request. Cancellation covers disappearing rows.
+struct DirectArtworkRequest: Hashable, Sendable {
+    let url: URL
+    let revision: UInt64
+    let diskOnly: Bool
+
+    init?(_ url: URL?, revision: UInt64?, diskOnly: Bool = false) {
+        guard let url, !url.absoluteString.isEmpty, let revision else { return nil }
+        self.url = url
+        self.revision = revision
+        self.diskOnly = diskOnly
+    }
+
+    func canDissolve(into next: Self?) -> Bool {
+        next?.revision == revision && next?.diskOnly == diskOnly
+    }
+
+    @MainActor var profileIsVisible: Bool {
+        !ArtworkVisibility.shared.suspended && ArtworkVisibility.shared.profileRevision == revision
+    }
+
+    @MainActor var isCurrent: Bool { !Task.isCancelled && profileIsVisible }
+}
+
+/// Reuse the software renderer for the small colour fields. Neither blurred
+/// intermediates nor source artwork belong in a separate Core Image cache.
+enum ArtworkFieldRenderer {
+    private static let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+
+    static func render(_ image: CIImage, in extent: CGRect) -> CGImage? {
+        context.createCGImage(image, from: extent)
+    }
+}
+
 // MARK: - Backdrop
 //
 // The picture a page is built on. It runs edge to edge (under the rail), hands
@@ -17,13 +70,15 @@ struct ArtBackdrop<Content: View>: View {
     /// dissolves before its edge.
     var trailingInset: CGFloat = 0
     let content: Content
+    @VisibleArtworkRevision private var revision
     @Environment(\.displayScale) private var displayScale
     @Environment(\.railWidth) private var railWidth
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown: LoadedArt?
 
     struct LoadedArt: Identifiable {
-        let id: URL
+        let request: DirectArtworkRequest
+        var id: URL { request.url }
         let image: CGImage
         let ambient: CGImage?
     }
@@ -42,8 +97,10 @@ struct ArtBackdrop<Content: View>: View {
     var body: some View {
         GeometryReader { geometry in
             let heroHeight = height ?? min(720, max(420, geometry.size.height * 0.55))
+            let request = DirectArtworkRequest(url, revision: revision, diskOnly: diskOnly)
+            let visible = shown?.request.canDissolve(into: request) == true ? shown : nil
             ZStack(alignment: .topLeading) {
-                if showsArtwork, let shown {
+                if showsArtwork, let shown = visible {
                     ArtImage(image: shown.image, scale: displayScale,
                              width: geometry.size.width + railWidth, height: heroHeight)
                         .id(shown.id)
@@ -74,35 +131,47 @@ struct ArtBackdrop<Content: View>: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-            .preference(key: AmbientArtKey.self, value: shown.flatMap { art in
+            .preference(key: AmbientArtKey.self, value: visible.flatMap { art in
                 art.ambient.map { AmbientArt(id: art.id, image: $0) }
             })
-            .task(id: url) {
-                if let shown, shown.id == url { return }
-                guard let url else { shown = nil; return }
+            .task(id: request) {
+                guard !Task.isCancelled else { return }
+                guard let request else { release(); return }
+                guard request.isCurrent, shown?.request != request else { return }
+                if shown?.request.canDissolve(into: request) == false { release() }
+                let url = request.url
                 let size = CGSize(width: min(1920, max(1280, geometry.size.width + railWidth)), height: heroHeight)
                 let box = if diskOnly {
                     await ImagePipeline.shared.diskArtwork(for: url, targetSize: CGSize(width: 780, height: heroHeight), scale: 1)
                 } else {
                     await ImagePipeline.shared.imageBox(for: url, targetSize: size, scale: displayScale)
                 }
-                guard !Task.isCancelled else { return }
+                guard request.isCurrent else { return }
                 let ambient = if diskOnly { nil as CGImage? } else {
                     await Task.detached(priority: .userInitiated) {
                         box.flatMap { Self.makeAmbient($0.image) }
                     }.value
                 }
+                guard request.profileIsVisible else { return }
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeInOut(duration: reduceMotion ? 0.2 : (shown == nil ? 0.3 : 0.7))) {
-                    shown = box.map { LoadedArt(id: url, image: $0.image, ambient: ambient) }
+                    shown = box.map { LoadedArt(request: request, image: $0.image, ambient: ambient) }
                 }
             }
         }
-        .onDisappear { if diskOnly { shown = nil } }
+        .onDisappear(perform: release)
         .artContext(url != nil)
     }
 
+    private func release() {
+        if shown != nil { shown = nil }
+    }
+
     nonisolated static func makeAmbient(_ image: CGImage) -> CGImage? {
+        autoreleasepool { blurThumbnail(image) }
+    }
+
+    private nonisolated static func blurThumbnail(_ image: CGImage) -> CGImage? {
         let width = 96
         let height = max(1, Int(Double(image.height) / Double(image.width) * Double(width)))
         guard let bitmap = CGContext(data: nil, width: width, height: min(96, height),
@@ -113,7 +182,7 @@ struct ArtBackdrop<Content: View>: View {
         guard let thumbnail = bitmap.makeImage() else { return nil }
         let input = CIImage(cgImage: thumbnail)
         let blurred = input.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: ["inputRadius": 12])
-        return CIContext(options: [.useSoftwareRenderer: true]).createCGImage(blurred, from: input.extent)
+        return ArtworkFieldRenderer.render(blurred, in: input.extent)
     }
 }
 

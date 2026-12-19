@@ -36,6 +36,14 @@ import XCTest
                 fflush(stdout)
             }
         }
+
+        func refresh() {
+            ticks += 1
+            if trace && (ticks == 100 || ticks == 1_000 || ticks == 10_000) {
+                print("Live TV rendered \(ticks) guide rows through stage \(presentation)")
+                fflush(stdout)
+            }
+        }
     }
 
     private struct Root: View {
@@ -52,7 +60,7 @@ import XCTest
                                        playback: playback, filters: filters)
             screen.playbackActivity = activity.$state
             screen.probe = LiveTVRenderProbe(evaluated: counts.evaluate,
-                                            refreshed: { counts.ticks += 1 }, guideInterval: visibility.guideInterval)
+                                            refreshed: counts.refresh, guideInterval: visibility.guideInterval)
             return screen
         }
     }

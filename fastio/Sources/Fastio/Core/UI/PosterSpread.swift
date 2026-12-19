@@ -2,28 +2,57 @@ import SwiftUI
 import CoreGraphics
 import CoreImage
 
+/// A second card can share a visible composition, but the index never owns
+/// pixels. The shared image pipeline already budgets the source poster.
+struct PosterSpreadIndex {
+    private struct Entry {
+        let request: DirectArtworkRequest
+        let size: CGSize
+        weak var image: CGImage?
+    }
+
+    private var entries = [Entry]()
+    private let capacity: Int
+
+    init(capacity: Int = 60) { self.capacity = max(1, capacity) }
+
+    func image(for request: DirectArtworkRequest, size: CGSize) -> CGImage? {
+        entries.last { $0.request == request && $0.size == size }?.image
+    }
+
+    mutating func remember(_ image: CGImage, for request: DirectArtworkRequest, size: CGSize) {
+        entries.removeAll { $0.image == nil || $0.request.revision != request.revision ||
+            ($0.request == request && $0.size == size) }
+        if entries.count == capacity { entries.removeFirst() }
+        entries.append(Entry(request: request, size: size, image: image))
+    }
+}
+
 /// A tall poster composed for a 16:9 card. Its own colours fill the card edge to
 /// edge (the poster beside its reflection, blurred, so the colour is continuous)
 /// and the poster itself stands on the right, dissolving into that field. No
 /// bars, and no crop through the middle.
 ///
-/// Composed once off the main thread and cached: a row of these scrolls like a
-/// row of ordinary pictures.
+/// Compose off the main thread and share the result while it is visible.
 struct PosterSpread: View {
     let url: URL
     let width: CGFloat
     let height: CGFloat
     var onFailure: () -> Void = {}
     @Environment(\.displayScale) private var displayScale
+    @VisibleArtworkRevision private var revision
     @State private var image: CGImage?
-    @State private var failed = false
+    @State private var loaded: DirectArtworkRequest?
+    @State private var failure: DirectArtworkRequest?
+    private static var index = PosterSpreadIndex()
 
     var body: some View {
+        let request = DirectArtworkRequest(url, revision: revision)
         ZStack {
-            if let image {
+            if let request, loaded == request, let image {
                 Image(decorative: image, scale: displayScale).resizable().scaledToFill()
                     .transition(.opacity)
-            } else if failed {
+            } else if let request, failure == request {
                 LinearGradient(colors: [Theme.ink.opacity(0.2), Theme.ink.opacity(0.08)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
             } else {
@@ -32,35 +61,50 @@ struct PosterSpread: View {
         }
         .frame(width: width, height: height)
         .clipped()
-        .task(id: url) {
-            failed = false
+        .task(id: request) {
+            guard !Task.isCancelled else { return }
+            guard let request else { release(); return }
+            guard request.isCurrent, image == nil || loaded != request else { return }
+            if loaded != request { release() }
+            if failure != nil { failure = nil }
             let pixels = CGSize(width: (width * displayScale).rounded(), height: (height * displayScale).rounded())
-            let key = "\(url.absoluteString)|\(Int(pixels.width))x\(Int(pixels.height))" as NSString
-            if let cached = Self.cache.object(forKey: key) { image = cached.image; return }
+            if let cached = Self.index.image(for: request, size: pixels) {
+                loaded = request
+                image = cached
+                return
+            }
             let box = await ImagePipeline.shared.imageBox(
                 for: url, targetSize: CGSize(width: width * 0.58, height: width * 0.87), scale: displayScale)
-            guard !Task.isCancelled else { return }
-            let composed = await Task.detached(priority: .userInitiated) {
-                box.flatMap { Self.compose($0.image, size: pixels) }.map { CGImageBox($0) }
-            }.value
-            guard !Task.isCancelled else { return }
-            guard let composed else { failed = true; onFailure(); return }
-            Self.cache.setObject(composed, forKey: key)
+            guard request.isCurrent else { return }
+            let worker = Task.detached(priority: .userInitiated) {
+                autoreleasepool {
+                    box.flatMap { Self.compose($0.image, size: pixels) }.map { CGImageBox($0) }
+                }
+            }
+            let composed = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard request.isCurrent else { return }
+            guard let composed else { failure = request; onFailure(); return }
+            Self.index.remember(composed.image, for: request, size: pixels)
+            loaded = request
             withAnimation(.easeOut(duration: 0.2)) { image = composed.image }
         }
+        .onDisappear(perform: release)
     }
 
-    private static let cache: NSCache<NSString, CGImageBox> = {
-        let cache = NSCache<NSString, CGImageBox>()
-        cache.countLimit = 60
-        return cache
-    }()
+    private func release() {
+        if image != nil { image = nil }
+    }
 
     /// Where the sharp poster starts, as a fraction of the card's width.
     nonisolated static let seam: CGFloat = 0.42
 
     nonisolated static func compose(_ poster: CGImage, size: CGSize) -> CGImage? {
-        guard poster.width > 0, poster.height > 0, size.width >= 1, size.height >= 1 else { return nil }
+        guard !Task.isCancelled, poster.width > 0, poster.height > 0,
+              (1...4096).contains(size.width), (1...4096).contains(size.height) else { return nil }
         let space = CGColorSpaceCreateDeviceRGB()
         func canvas(_ size: CGSize) -> CGContext? {
             CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
@@ -93,7 +137,8 @@ struct PosterSpread: View {
         let blurred = input.clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: ["inputRadius": small.width * 0.07])
             .applyingFilter("CIColorControls", parameters: ["inputSaturation": 1.25, "inputBrightness": -0.03])
-        guard let soft = CIContext(options: [.useSoftwareRenderer: true]).createCGImage(blurred, from: input.extent),
+        guard !Task.isCancelled, let soft = ArtworkFieldRenderer.render(blurred, in: input.extent),
+              !Task.isCancelled,
               let out = canvas(size), let layer = canvas(size) else { return nil }
         out.interpolationQuality = .high
         out.draw(soft, in: CGRect(origin: .zero, size: size))

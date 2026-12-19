@@ -353,11 +353,6 @@ private struct VisibleLiveTV: View {
     @ViewBuilder private func page(_ source: IPTVSource) -> some View {
         let index = store.channelIndex
         let marks = store.favoriteIDs
-        let request = LiveTVFilters.Request(lineup: index.id, group: filters.group, query: filters.query,
-                                            favorites: filters.favorites ? marks : nil)
-        let filtered = filters.result.flatMap { $0.request == request ? $0.channels : nil }
-        let rows = request.needsFiltering
-            ? filtered ?? IPTVChannelRows(index: index, positions: []) : index.channels(in: request.group)
         let playing = playback.channel
         if stage >= .hero {
             LiveTVHero(playback: playback, schedule: playing.flatMap { store.guide.schedule(for: $0) },
@@ -366,31 +361,15 @@ private struct VisibleLiveTV: View {
                        guideLoading: store.guideLoading, clock: clock,
                        toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } },
                        tune: { channel in PlayerBridge.shared.stop(); playback.tune(channel) })
-        }
-        if stage >= .strip {
-            LiveTVGroupStrip(groups: index.groups, counts: index.groupCounts, all: index.channels.count,
-                             favorites: index.favoriteCount(marks), filters: filters)
+            LiveTVChannelSearch(index: index, favoriteCount: index.favoriteCount(marks),
+                                showsGroups: stage >= .strip, filters: filters)
         }
         if stage >= .grid {
-            let state: LiveTVGridState = if store.loading && index.channels.isEmpty { .loading }
-                else if !rows.isEmpty { .rows }
-                else if request.needsFiltering && filtered == nil { .pending }
-                else if store.error != nil { .pending }
-                else if !request.needsFiltering && request.group.isEmpty { .empty("No supported live channels in this source.") }
-                else { .empty("No matching channels.") }
-            LiveTVGuideGrid(rows: rows, guide: store.guide, favorites: marks, playingID: playing?.id, clock: clock,
-                            probe: probe, rowLimit: stage == .rows ? .max : stage == .firstRows ? 4 : 0,
-                            state: state, resetKey: request,
-                            play: { channel in PlayerBridge.shared.stop(); playback.tune(channel) },
-                            toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } })
-                .frame(maxHeight: .infinity, alignment: .top)
-                .task(id: request) {
-                    guard request.needsFiltering, filtered == nil,
-                          let rows = try? await index.matches(group: request.group, query: request.query,
-                                                              favorites: request.favorites),
-                          !Task.isCancelled else { return }
-                    filters.result = LiveTVFilters.Result(request: request, channels: rows)
-                }
+            LiveTVFilteredGuide(index: index, guide: store.guide, favorites: marks, playingID: playing?.id,
+                                clock: clock, probe: probe, rowLimit: stage == .rows ? .max : stage == .firstRows ? 4 : 0,
+                                filters: filters, loading: store.loading, hasError: store.error != nil,
+                                play: { channel in PlayerBridge.shared.stop(); playback.tune(channel) },
+                                toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } })
         } else {
             Spacer(minLength: 0)
         }
@@ -605,64 +584,27 @@ private struct LiveTVHero: View {
     }
 }
 
-// MARK: - Group strip
-
-private struct LiveTVGroupStrip: View {
-    let groups: [String]
-    let counts: [Int]
-    let all: Int
-    let favorites: Int
+private struct LiveTVChannelSearch: View {
+    let index: IPTVChannelIndex
+    let favoriteCount: Int
+    let showsGroups: Bool
     @Bindable var filters: LiveTVFilters
 
     var body: some View {
+        // Start editing as soon as the picture appears. Preserve the field's
+        // editing identity when groups load or the selection changes.
         HStack(spacing: 16) {
-            // Lazy: a 300-group lineup builds only the pills in view.
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 8) {
-                    LiveTVPill(title: "Favourites", count: favorites, isOn: filters.favorites) { filters.favorites.toggle() }
-                    LiveTVPill(title: "All", count: all, isOn: filters.group.isEmpty) { filters.group = "" }
-                    ForEach(groups.indices, id: \.self) { slot in
-                        let group = groups[slot]
-                        LiveTVPill(title: group, count: counts[slot], isOn: filters.group == group) { filters.group = group }
-                    }
-                }.padding(.vertical, 3).padding(.horizontal, 2)
+            if showsGroups {
+                LiveTVGroupStrip(index: index, favoriteCount: favoriteCount,
+                                 group: filters.group, favorites: filters.favorites, filters: filters)
+                    .frame(maxWidth: .infinity)
+            } else {
+                Spacer(minLength: 0)
             }
-            .frame(height: 36)
-            .scrollIndicators(.never)
             TextField(String(localized: "Find a channel"), text: $filters.query)
-                .textFieldStyle(.roundedBorder).frame(minWidth: 140, idealWidth: 220, maxWidth: 260)
-                .fixedSize(horizontal: true, vertical: false)
+                .textFieldStyle(.roundedBorder).frame(width: 220)
         }
-    }
-}
-
-private struct LiveTVPill: View {
-    let title: String
-    let count: Int
-    let isOn: Bool
-    let action: () -> Void
-    @State private var hovering = false
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Text(title).font(.system(size: 13, weight: isOn ? .semibold : .regular)).lineLimit(1)
-                Text(count.formatted()).font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(isOn ? Theme.canvas.opacity(0.6) : Theme.ink3)
-            }
-            .foregroundStyle(isOn ? Theme.canvas : Theme.ink2)
-            .padding(.horizontal, 13).frame(height: 30)
-            .background(Capsule().fill(isOn ? Theme.ink : (hovering ? Theme.fill2 : Theme.fill)))
-            .overlay { if focused { Capsule().strokeBorder(isOn ? Theme.canvas : Theme.ink, lineWidth: 1.5).padding(isOn ? 2 : 0) } }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .focused($focused).focusEffectDisabled()
-        .onHover { hovering = $0 }
-        .accessibilityLabel(title)
-        .accessibilityValue(count == 1 ? "1 channel" : "\(count) channels")
-        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .frame(height: 36)
     }
 }
 
@@ -670,6 +612,55 @@ private struct LiveTVPill: View {
 
 private enum LiveTVGridState: Equatable {
     case rows, loading, pending, empty(String)
+}
+
+/// Query edits and asynchronous filter completions invalidate this subtree.
+/// The header, source menus and video surface need none of these changes.
+private struct LiveTVFilteredGuide: View {
+    let index: IPTVChannelIndex
+    let guide: IPTVGuide
+    let favorites: Set<String>
+    let playingID: String?
+    let clock: LiveTVGuideClock
+    let probe: LiveTVRenderProbe?
+    let rowLimit: Int
+    let filters: LiveTVFilters
+    let loading: Bool
+    let hasError: Bool
+    let play: (IPTVChannel) -> Void
+    let toggleFavorite: (IPTVChannel) -> Void
+
+    var body: some View {
+        let request = LiveTVFilters.Request(lineup: index.id, group: filters.group, query: filters.query,
+                                            favorites: filters.favorites ? favorites : nil)
+        let filtered = request.needsFiltering
+            ? filters.result.flatMap { $0.request == request ? $0.channels : nil } : nil
+        let rows = request.needsFiltering
+            ? filtered ?? IPTVChannelRows(index: index, positions: []) : index.channels(in: request.group)
+        let state: LiveTVGridState = if loading && index.channels.isEmpty { .loading }
+            else if !rows.isEmpty { .rows }
+            else if request.needsFiltering && filtered == nil { .pending }
+            else if hasError { .pending }
+            else if !request.needsFiltering && request.group.isEmpty { .empty("No supported live channels in this source.") }
+            else { .empty("No matching channels.") }
+        // The containing pane owns both dimensions. Measuring the scroll
+        // document from its own rows lets the scrollbar change the proposal
+        // on every layout pass, especially with always-visible scrollbars.
+        GeometryReader { pane in
+            let size = LiveTVGuideViewport(pane: pane.size, hasGuide: !guide.schedules.isEmpty)
+            LiveTVGuideGrid(rows: rows, guide: guide, favorites: favorites, playingID: playingID, clock: clock,
+                            probe: probe, rowLimit: rowLimit, state: state, resetKey: request,
+                            play: play, toggleFavorite: toggleFavorite, size: size)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+        }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+            .task(id: request) {
+                guard request.needsFiltering, filtered == nil,
+                      let matches = try? await index.matches(group: request.group, query: request.query, favorites: request.favorites),
+                      !Task.isCancelled else { return }
+                filters.result = LiveTVFilters.Result(request: request, channels: matches)
+            }
+    }
 }
 
 /// A virtualized guide. The content frame is `rows.count × rowHeight` tall,
@@ -688,12 +679,13 @@ private struct LiveTVGuideGrid: View {
     let play: (IPTVChannel) -> Void
     let toggleFavorite: (IPTVChannel) -> Void
 
+    let size: LiveTVGuideViewport
     static let rowHeight: CGFloat = 44
-    static let rulerHeight: CGFloat = 32
-
-    @State private var width: CGFloat = 0
-    @State private var viewport: CGFloat = 0
+    static let rulerHeight = LiveTVGuideViewport.rulerHeight
+    private var width: CGFloat { size.width }
+    private var viewport: CGFloat { size.rowsHeight }
     @State private var topRow = 0
+    @State private var atTop = true
     @State private var shift = 0
     @State private var selection: Int?
     @State private var scroll = ScrollPosition(edge: .top)
@@ -733,7 +725,6 @@ private struct LiveTVGuideGrid: View {
                     .accessibilityHidden(true)
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
@@ -744,8 +735,8 @@ private struct LiveTVGuideGrid: View {
         .onKeyPress(.return) { playSelection() }
         .onKeyPress(.space) { playSelection() }
         .onChange(of: resetKey) { _, _ in
-            selection = nil
-            scroll.scrollTo(edge: .top)
+            if selection != nil { selection = nil }
+            if !atTop { scroll.scrollTo(edge: .top) }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Programme guide")
@@ -828,9 +819,14 @@ private struct LiveTVGuideGrid: View {
         }
         .scrollPosition($scroll)
         .onScrollGeometryChange(for: Int.self) { geometry in
-            Int((max(0, geometry.contentOffset.y + geometry.contentInsets.top) / Self.rowHeight).rounded(.down))
-        } action: { _, row in topRow = row }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { viewport = $0 }
+            let y = max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+            // Keep the exact start distinct from a partially clipped first row.
+            return y == 0 ? -1 : Int((y / Self.rowHeight).rounded(.down))
+        } action: { _, row in
+            if topRow != max(0, row) { topRow = max(0, row) }
+            if atTop != (row < 0) { atTop = row < 0 }
+        }
+        .frame(width: width, height: viewport, alignment: .topLeading)
     }
 
     private func skeleton(column: CGFloat, timeline: CGFloat) -> some View {

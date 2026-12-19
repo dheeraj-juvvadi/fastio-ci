@@ -55,17 +55,21 @@ final class ArtFlight: ObservableObject {
 /// Draws the travelling artwork above the pages and below the rail.
 struct ArtFlightLayer: View {
     @ObservedObject private var flight = ArtFlight.shared
+    @VisibleArtworkRevision private var revision
 
     var body: some View {
         GeometryReader { proxy in
-            if let trip = flight.trip {
+            if let trip = flight.trip, let revision {
                 let origin = proxy.frame(in: .global).origin
-                FlyingArt(trip: trip,
+                FlyingArt(trip: trip, revision: revision,
                           from: trip.from.offsetBy(dx: -origin.x, dy: -origin.y),
                           to: CGRect(x: 0, y: 0, width: proxy.size.width,
                                      height: HeroMetrics.height(viewport: proxy.size.height)))
                     .id(trip.id)
             }
+        }
+        .onChange(of: revision) { _, _ in
+            if let trip = flight.trip { flight.finish(trip.id) }
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { ArtFlight.shared.viewport = $0 }
         .allowsHitTesting(false)
@@ -75,6 +79,7 @@ struct ArtFlightLayer: View {
 
 private struct FlyingArt: View {
     let trip: ArtFlight.Trip
+    let revision: UInt64
     let from: CGRect
     let to: CGRect
     @Environment(\.displayScale) private var displayScale
@@ -104,11 +109,18 @@ private struct FlyingArt: View {
                 .opacity(dissolved ? 0 : 1)
             }
         }
+        .onDisappear {
+            if image != nil { image = nil }
+            if landing != nil { landing = nil }
+            ArtFlight.shared.finish(trip.id)
+        }
         .task {
+            defer { ArtFlight.shared.finish(trip.id) }
+            guard let request = DirectArtworkRequest(trip.url, revision: revision), request.isCurrent else { return }
             // Both are normally memory-cached: the card is on screen and the
             // page asks for the same backdrop.
             let box = await ImagePipeline.shared.imageBox(for: trip.url, targetSize: from.size, scale: displayScale)
-            guard !Task.isCancelled, let box else { ArtFlight.shared.finish(trip.id); return }
+            guard request.isCurrent, let box else { return }
             var wide: CGImage?
             if let url = trip.landing {
                 wide = url == trip.url ? box.image
@@ -116,10 +128,11 @@ private struct FlyingArt: View {
                         await ImagePipeline.shared.imageBox(for: url, targetSize: size, scale: scale)
                     }?.image
             }
-            guard !Task.isCancelled else { return }
+            guard request.isCurrent else { return }
             landing = wide
             image = box.image
-            try? await Task.sleep(for: .milliseconds(16))
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            guard request.isCurrent else { return }
             withAnimation(Motion.flight) { arrived = true }
             // With no wide picture the card only hints at the direction.
             let carries = wide != nil || trip.returning
@@ -127,7 +140,6 @@ private struct FlyingArt: View {
                 dissolved = true
             }
             try? await Task.sleep(for: .milliseconds(620))
-            ArtFlight.shared.finish(trip.id)
         }
     }
 

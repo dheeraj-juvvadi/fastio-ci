@@ -246,7 +246,10 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
 
     // MARK: Frame pacing
 
-    private let displayQueue = DispatchQueue(label: "com.fastio.embedded-gl", qos: .userInteractive)
+    // Drain Core Animation and VideoToolbox temporaries after each draw,
+    // including offscreen PiP frames on this same queue.
+    private let displayQueue = DispatchQueue(label: "com.fastio.embedded-gl", qos: .userInteractive,
+                                             autoreleaseFrequency: .workItem)
     private let pendingLock = NSLock()
     private var framePending = false
 

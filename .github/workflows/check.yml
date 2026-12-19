@@ -92,7 +92,7 @@ jobs:
           NSUnbufferedIO: 'YES'
         run: |
           set -euo pipefail
-          focus='BrowseRowPerformance|CloudV2|DetailsCodex|EpisodeAutomation|ForYouSpotlight|ForYouAvailability|GalleryTrack|HomeHeroStyle|HomeSettingsIntegration|LibraryPosterWall|LiveTVStartup|ProfilePicker|RecsCodex|ScrobbleCodex|SeekAudio|SpotlightBridgeIntegration|ConnectionLedger|ExactMirrorHandover|Integrations|MusicLibrary|Onboarding|PhoneRemote|PlaybackSpeed|ResumeMatch|WalkAway|SnapshotHarnessRoute|SettingsLedger|SettingsPrivacySearch|Theater|RegionChoice|MusicExport|TasteStats|CloudPixeldrain'
+          focus='BrowseRowPerformance|CloudV2|DetailsCodex|EpisodeAutomation|ForYouSpotlight|ForYouAvailability|GalleryTrack|HomeHeroStyle|HomeSettingsIntegration|LibraryPosterWall|LiveTVStartup|ProfilePicker|RecsCodex|ScrobbleCodex|SeekAudio|SpotlightBridgeIntegration|ConnectionLedger|ExactMirrorHandover|Integrations|MusicLibrary|Onboarding|PhoneRemote|PlaybackSpeed|ResumeMatch|WalkAway|SnapshotHarnessRoute|SettingsLedger|SettingsPrivacySearch|Theater|RegionChoice|MusicExport|TasteStats|CloudPixeldrain|ArtworkCacheCodex|DirectArtwork|BrowseWindowVisibility|EmbeddedPlaybackMemory|ResponseCacheMemory|LiveTVGroup|LiveTVGuideViewport'
           echo "FOCUS=$focus" >> "$GITHUB_ENV"
           screens='InstantSearchTests|LibraryStoreSaveTests|LiveTVPlaybackTests|LiveTVResponsivenessTests|LiveTVPlayerRetirementTests|LiveTVLineupRefreshTests|LiveTVTests|SourcePanelPerformanceTests'
           echo "SCREENS=$screens" >> "$GITHUB_ENV"
