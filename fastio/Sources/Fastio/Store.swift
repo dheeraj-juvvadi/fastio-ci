@@ -1521,8 +1521,8 @@ public final class Settings: ObservableObject {
     /// Writes the appearance block into the frozen Theme statics. Called on
     /// load and on every mutation, so changes apply live.
     public static func applyAppearance(_ appearance: AppearanceSettings) {
-        Theme.customAccents = appearance.themePreset == "custom" ? CustomThemeColors.validated(appearance.customAccentColors ?? []) : []
-        Theme.preset = ThemePreset(rawValue: appearance.themePreset) ?? .crimson
+        let accents = appearance.themePreset == "custom" ? CustomThemeColors.validated(appearance.customAccentColors ?? []) : []
+        Theme.apply(preset: ThemePreset(rawValue: appearance.themePreset) ?? .crimson, accents: accents)
         Theme.amoledEnabled = appearance.amoledEnabled
     }
 

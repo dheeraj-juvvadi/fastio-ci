@@ -278,13 +278,13 @@ struct LibraryScreen: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
             if $0 > 0, width != $0 { width = $0 }
         }
-        .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
-        .navigationDestination(for: LibraryPlayRequest.self) { DetailScreen(item: $0.item, autoPlay: true) }
+        .navigationDestination(for: MediaItem.self) { AnyView(DetailScreen(item: $0)) }
+        .navigationDestination(for: LibraryPlayRequest.self) { AnyView(DetailScreen(item: $0.item, autoPlay: true)) }
         .navigationDestination(for: LibraryBrowseRoute.self) { route in
-            browseDestination(for: route)
+            AnyView(browseDestination(for: route))
         }
         .navigationDestination(for: CollectionFolderRoute.self) { route in
-            CollectionFolderScreen(folder: route.folder, viewMode: route.viewMode, showAll: route.showAll)
+            AnyView(CollectionFolderScreen(folder: route.folder, viewMode: route.viewMode, showAll: route.showAll))
         }
         .overlay(alignment: .bottom) { removalNotice }
     }
@@ -412,22 +412,27 @@ struct LibraryScreen: View {
         resetGrid()
     }
 
+    // Resolve each editor's view types when its sheet is opened. Keep
+    // the library and its repeating rows statically typed throughout.
     var body: some View {
         libraryContent
         .sheet(item: $editingDefinition) { collection in
-            CollectionDefinitionEditor(draft: collection, storageFile: CollectionStore.fileURL)
+            AnyView(CollectionDefinitionEditor(draft: collection, storageFile: CollectionStore.fileURL))
         }
-        .sheet(isPresented: $showingCollectionTransfer) { CollectionTransferSheet(storageFile: CollectionStore.fileURL) }
+        .sheet(isPresented: $showingCollectionTransfer) {
+            AnyView(CollectionTransferSheet(storageFile: CollectionStore.fileURL))
+        }
         .sheet(isPresented: $showingProviderLists) {
-            ProviderListManagementSheet(identity: sourceIdentity, profileID: settings.activeProfileID, candidates: providerListCandidates) { refreshID = UUID() }
+            AnyView(ProviderListManagementSheet(identity: sourceIdentity, profileID: settings.activeProfileID,
+                                                candidates: providerListCandidates) { refreshID = UUID() })
         }
-        .sheet(isPresented: $showingNewCollection) { newCollectionSheet }
-        .sheet(isPresented: $showingTracking) { TrackingSettingsView(onBack: { showingTracking = false }).frame(width: 680, height: 600) }
-        .sheet(isPresented: $showingServers) { MediaServersSettingsScreen(onBack: { showingServers = false }) }
-        .popover(isPresented: $showingSourceFilters) { sourceFilterPopover }
-        .sheet(item: $streamRequest) { request in
-            streamPicker(for: request)
+        .sheet(isPresented: $showingNewCollection) { AnyView(newCollectionSheet) }
+        .sheet(isPresented: $showingTracking) {
+            AnyView(TrackingSettingsView(onBack: { showingTracking = false }).frame(width: 680, height: 600))
         }
+        .sheet(isPresented: $showingServers) { AnyView(MediaServersSettingsScreen(onBack: { showingServers = false })) }
+        .popover(isPresented: $showingSourceFilters) { AnyView(sourceFilterPopover) }
+        .sheet(item: $streamRequest) { request in AnyView(streamPicker(for: request)) }
         .alert("Delete collection?", isPresented: deleteCollectionPresented) {
             Button("Cancel", role: .cancel) { pendingDeleteID = nil }
             Button("Delete", role: .destructive) {

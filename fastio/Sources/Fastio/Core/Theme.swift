@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreText
+import os
 
 // MARK: - Theme (port of upstream core/ui/ThemeColors.kt + AppTheme presets)
 //
@@ -150,43 +151,63 @@ enum Theme {
     /// Home v2 keeps one canvas on every screen; the AMOLED switch no longer
     /// changes it (the warm near-black is the brand).
     static var amoledEnabled = true
-    static var preset: ThemePreset = .crimson
+    /// Construct colours when the profile's appearance changes. Repeated
+    /// reads while laying out a poster wall share the same immutable values.
+    struct Selection: Sendable {
+        let preset: ThemePreset
+        let accents: [String]
+        let palette: NuvioPalette
 
-    static var customAccents: [String] = []
-    static var palette: NuvioPalette {
-        var colors = preset.palette
-        guard !customAccents.isEmpty else { return colors }
-        let gradient = customAccents.map { Color(hex: $0) }
-        colors.accentGradient = gradient
-        colors.secondary = gradient[gradient.count / 2]
-        colors.secondaryVariant = gradient[0]
-        colors.nativeAccentHex = "#" + customAccents[customAccents.count / 2]
-        return colors
+        init(preset: ThemePreset, accents: [String]) {
+            self.preset = preset
+            self.accents = accents
+            var colors = preset.palette
+            if !accents.isEmpty {
+                let gradient = accents.map { Color(hex: $0) }
+                colors.accentGradient = gradient
+                colors.secondary = gradient[gradient.count / 2]
+                colors.secondaryVariant = gradient[0]
+                colors.nativeAccentHex = "#" + accents[accents.count / 2]
+            }
+            palette = colors
+        }
+
+        var lamp: Color { accents.isEmpty ? Theme.defaultLamp : palette.secondary }
     }
+
+    private static let selected = OSAllocatedUnfairLock(initialState: Selection(preset: .crimson, accents: []))
+    static func apply(preset: ThemePreset, accents: [String]) {
+        selected.withLock { current in
+            guard current.preset != preset || current.accents != accents else { return }
+            current = Selection(preset: preset, accents: accents)
+        }
+    }
+    static var palette: NuvioPalette { selected.withLock { $0.palette } }
     static var accentFill: LinearGradient {
         LinearGradient(colors: palette.accentGradient, startPoint: .leading, endPoint: .trailing)
     }
 
     // MARK: Home v2 tokens (docs/design/home-v2.md · Tokens)
 
-    static var canvas: Color { Color(hex: "0C0B0A") }
-    static var surface: Color { Color(hex: "151412") }
-    static var raised: Color { Color(hex: "1D1B19") }
-    static var raised2: Color { Color(hex: "26241F") }
-    static var line: Color { .clear }
-    static var fill: Color { .white.opacity(0.06) }
-    static var fill2: Color { .white.opacity(0.10) }
-    static var glass: Color { canvas.opacity(0.60) }
-    static var ink: Color { Color(hex: "F1ECE4") }
-    static var ink2: Color { Color(hex: "ABA59B") }
-    static var ink3: Color { Color(hex: "6F6A62") }
-    static var lamp: Color { customAccents.isEmpty ? Color(hex: "F04A2F") : accent }
-    static var lampInk: Color { Color(hex: "FFF6F1") }
-    static var ok: Color { Color(hex: "7FB98A") }
-    static var warn: Color { Color(hex: "E3A953") }
-    static var lampHover: Color { Color(hex: "F35C43") }
-    static var lampPressed: Color { Color(hex: "D9412A") }
-    static var numeralOutline: Color { Color(hex: "48443E") }
+    static let canvas = Color(hex: "0C0B0A")
+    static let surface = Color(hex: "151412")
+    static let raised = Color(hex: "1D1B19")
+    static let raised2 = Color(hex: "26241F")
+    static let line = Color.clear
+    static let fill = Color.white.opacity(0.06)
+    static let fill2 = Color.white.opacity(0.10)
+    static let glass = canvas.opacity(0.60)
+    static let ink = Color(hex: "F1ECE4")
+    static let ink2 = Color(hex: "ABA59B")
+    static let ink3 = Color(hex: "6F6A62")
+    private static let defaultLamp = Color(hex: "F04A2F")
+    static var lamp: Color { selected.withLock { $0.lamp } }
+    static let lampInk = Color(hex: "FFF6F1")
+    static let ok = Color(hex: "7FB98A")
+    static let warn = Color(hex: "E3A953")
+    static let lampHover = Color(hex: "F35C43")
+    static let lampPressed = Color(hex: "D9412A")
+    static let numeralOutline = Color(hex: "48443E")
 
     static var background: Color { canvas }
     static var backgroundElevated: Color { surface }
@@ -197,7 +218,7 @@ enum Theme {
     static var textSecondary: Color { ink2 }
     static var textTertiary: Color { ink3 }
 
-    static var onSecondary: Color { Color(hex: "111111") }
+    static let onSecondary = Color(hex: "111111")
 
     /// Crimson accent — `val Crimson` secondary.
     static var accent: Color { palette.secondary }
@@ -205,7 +226,7 @@ enum Theme {
     static var focusRing: Color { ink }
     static var focusBackground: Color { palette.focusBackground }
 
-    static var error: Color { Color(hex: "E53935") }
+    static let error = Color(hex: "E53935")
     static var success: Color { ok }
 }
 

@@ -60,21 +60,60 @@ struct DiscoverChipOption: Identifiable, Hashable {
 }
 
 /// Port of `NuvioDropdownChip`: pill label + chevron that opens the option list.
-struct DiscoverChip: View {
+struct DiscoverChip: View, Equatable {
+    enum Kind { case catalog, genre }
+
+    let kind: Kind
+    let owner: DiscoverStore
     let label: String
     let selectedKey: String?
     let options: [DiscoverChipOption]
-    var enabled: Bool = true
-    var isOn: Bool = false
-    let onSelect: (DiscoverChipOption) -> Void
+    let enabled: Bool
+    let isOn: Bool
     @FocusState private var focused: Bool
     @State private var hovering = false
+
+    init(kind: Kind, owner: DiscoverStore) {
+        self.kind = kind
+        self.owner = owner
+        let catalog = owner.selectedCatalog
+        switch kind {
+        case .catalog:
+            label = catalog?.catalogName ?? DiscoverText.catalogLabel
+            selectedKey = owner.selectedCatalogKey
+            options = owner.catalogOptions.map { DiscoverChipOption(key: $0.key, label: $0.catalogName) }
+            enabled = !owner.catalogOptions.isEmpty
+            isOn = false
+        case .genre:
+            let required = catalog?.genreRequired == true
+            var choices = required ? [] : [DiscoverChipOption(key: "", label: DiscoverText.allGenres)]
+            for value in catalog?.genreOptions ?? [] {
+                choices.append(DiscoverChipOption(key: value, label: value))
+            }
+            label = owner.selectedGenre ?? DiscoverText.allGenres
+            selectedKey = owner.selectedGenre ?? ""
+            options = choices
+            enabled = choices.count > 1 || required
+            isOn = owner.selectedGenre != nil
+        }
+    }
+
+    // Keep native popup menus stable across geometry, loading and page
+    // updates. The action is bound to this store, even with identical labels.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.owner === rhs.owner && lhs.kind == rhs.kind &&
+            lhs.label == rhs.label && lhs.selectedKey == rhs.selectedKey &&
+            lhs.enabled == rhs.enabled && lhs.isOn == rhs.isOn && lhs.options == rhs.options
+    }
 
     var body: some View {
         Menu {
             ForEach(options) { option in
                 Button {
-                    onSelect(option)
+                    switch kind {
+                    case .catalog: owner.selectCatalog(option.key)
+                    case .genre: owner.selectGenre(option.key.isEmpty ? nil : option.key)
+                    }
                 } label: {
                     if option.key == selectedKey {
                         Label(option.label, systemImage: "checkmark")

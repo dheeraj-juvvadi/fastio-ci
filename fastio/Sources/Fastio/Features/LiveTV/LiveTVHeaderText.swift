@@ -1,10 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// The guide's title and source summary each occupy a single intrinsic line.
+/// The guide's static labels each occupy a single intrinsic line.
 /// Share the AppKit text path used by the adjacent channel and source controls.
 struct LiveTVHeaderText: NSViewRepresentable {
-    enum Style { case title, metadata }
+    enum Style { case title, metadata, instruction }
     let title: String
     let style: Style
 
@@ -20,6 +20,9 @@ struct LiveTVHeaderText: NSViewRepresentable {
         ]
         private static let summary: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor(Theme.ink2)
+        ]
+        private static let hint: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(Theme.ink2)
         ]
         private var style: Style?
         private var label = NSAttributedString(string: "")
@@ -38,7 +41,12 @@ struct LiveTVHeaderText: NSViewRepresentable {
         func update(_ text: String, style: Style) {
             guard self.style != style || label.string != text else { return }
             self.style = style
-            label = NSAttributedString(string: text, attributes: style == .title ? Self.heading : Self.summary)
+            let attributes: [NSAttributedString.Key: Any] = switch style {
+            case .title: Self.heading
+            case .metadata: Self.summary
+            case .instruction: Self.hint
+            }
+            label = NSAttributedString(string: text, attributes: attributes)
             setAccessibilityValue(text)
             let measured = label.size()
             let next = NSSize(width: ceil(measured.width), height: ceil(measured.height))

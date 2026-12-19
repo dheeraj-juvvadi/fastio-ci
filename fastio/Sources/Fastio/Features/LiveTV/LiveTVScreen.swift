@@ -348,7 +348,10 @@ private struct VisibleLiveTV: View {
                                         })
         } else { status = nil }
         let header = LiveTVSourceHeader(label: label, controls: controls, status: status)
-        guard stage >= .hero, source != nil else { return LiveTVPage(header: header) }
+        // Mount the picture with the add button, leaving the next turn for
+        // AppKit's text editor. Neither the search field nor the guide waits
+        // an extra turn, and the picture gets its final dimensions earlier.
+        guard stage >= .controls, source != nil else { return LiveTVPage(header: header) }
         return LiveTVPage(header: header, listings: LiveTVListings(
             store: store, playback: playback, filters: filters, clock: clock,
             stage: stage, probe: probe, problem: $problem
@@ -444,8 +447,10 @@ private struct LiveTVListings: View {
         } else {
             LiveTVIdlePicture(layout: picture)
         }
-        LiveTVChannelSearch(index: index, favoriteCount: stage >= .strip ? index.favoriteCount(marks) : 0,
-                            showsGroups: stage >= .strip, filters: filters)
+        if stage >= .hero {
+            LiveTVChannelSearch(index: index, favoriteCount: stage >= .strip ? index.favoriteCount(marks) : 0,
+                                showsGroups: stage >= .strip, filters: filters)
+        }
         if stage >= .grid {
             LiveTVFilteredGuide(index: index, guide: store.guide, favorites: marks, playingID: playing?.id,
                                 clock: clock, probe: probe, rowLimit: stage == .rows ? .max : stage == .firstRows ? 4 : 0,
@@ -624,8 +629,11 @@ private struct LiveTVIdlePicture: View {
         RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
             .fill(Theme.surface)
             .overlay {
-                Text(verbatim: NSLocalizedString("Select a channel to watch.", comment: "Live TV idle player"))
-                    .font(FFont.body).foregroundStyle(Theme.ink2)
+                let text = NSLocalizedString("Select a channel to watch.", comment: "Live TV idle player")
+                ViewThatFits(in: .horizontal) {
+                    LiveTVHeaderText(title: text, style: .instruction).fixedSize()
+                    Text(verbatim: text).font(FFont.body).foregroundStyle(Theme.ink2)
+                }
             }
             .frame(width: layout.width, height: layout.height)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -783,8 +791,7 @@ private struct LiveTVChannelSearch: View {
     @Bindable var filters: LiveTVFilters
 
     var body: some View {
-        // Start editing as soon as the picture appears. Preserve the field's
-        // editing identity when groups load or the selection changes.
+        // Preserve the field's editing identity when groups load or change.
         HStack(spacing: 16) {
             if showsGroups {
                 LiveTVGroupStrip(index: index, favoriteCount: favoriteCount,

@@ -121,20 +121,23 @@ struct DiscoverScreen: View {
                     .background(Theme.canvas)
                     .artContext(false)
                     .background {
-                        Button("Play top hit") { playItem = resultTargets.first }
-                            .keyboardShortcut(.return, modifiers: .command)
-                            .frame(width: 0, height: 0).opacity(0)
-                            .disabled(!active || trimmed.isEmpty || resultTargets.isEmpty)
-                            .accessibilityHidden(true)
+                        if active, !trimmed.isEmpty {
+                            Button("Play top hit") { playItem = resultTargets.first }
+                                .keyboardShortcut(.return, modifiers: .command)
+                                .frame(width: 0, height: 0).opacity(0)
+                                .disabled(resultTargets.isEmpty)
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
             }
+            // Resolve the nested destinations' view types only when pushed.
             .navigationDestination(for: DiscoverGridTarget.self) { target in
-                DiscoverCatalogGridScreen(target: target, store: searchStore, onOpenDetails: open)
+                AnyView(DiscoverCatalogGridScreen(target: target, store: searchStore, onOpenDetails: open))
             }
-            .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
+            .navigationDestination(for: MediaItem.self) { AnyView(DetailScreen(item: $0)) }
             .sheet(item: $playItem) { item in
-                DetailSheetPage { NavigationStack { DetailScreen(item: item, autoPlay: true) } }
+                AnyView(DetailSheetPage { NavigationStack { DetailScreen(item: item, autoPlay: true) } })
             }
         }
     }
@@ -291,8 +294,8 @@ struct DiscoverScreen: View {
                         discover.selectType(type)
                     }
                 }
-                catalogChip
-                genreChip
+                DiscoverChip(kind: .catalog, owner: discover).equatable()
+                DiscoverChip(kind: .genre, owner: discover).equatable()
                 if discover.selectedGenre != nil {
                     PillButton(title: "Clear filters", icon: "xmark", height: 32) { discover.selectGenre(nil) }
                 }
@@ -305,37 +308,6 @@ struct DiscoverScreen: View {
         .restoreHorizontalBrowseScroll(filterScroll)
         .padding(.horizontal, padding)
         .fMotion(Motion.snap, value: discover.selectedType)
-    }
-
-    private var catalogChip: some View {
-        DiscoverChip(
-            label: discover.selectedCatalog?.catalogName ?? DiscoverText.catalogLabel,
-            selectedKey: discover.selectedCatalogKey,
-            options: discover.catalogOptions.map { DiscoverChipOption(key: $0.key, label: $0.catalogName) },
-            enabled: !discover.catalogOptions.isEmpty,
-            onSelect: { discover.selectCatalog($0.key) }
-        )
-    }
-
-    private var genreChip: some View {
-        let options = genreOptions
-        return DiscoverChip(
-            label: discover.selectedGenre ?? DiscoverText.allGenres,
-            selectedKey: discover.selectedGenre ?? "",
-            options: options,
-            enabled: options.count > 1 || discover.selectedCatalog?.genreRequired == true,
-            isOn: discover.selectedGenre != nil,
-            onSelect: { discover.selectGenre($0.key.isEmpty ? nil : $0.key) }
-        )
-    }
-
-    private var genreOptions: [DiscoverChipOption] {
-        var options: [DiscoverChipOption] = []
-        if discover.selectedCatalog?.genreRequired != true {
-            options.append(DiscoverChipOption(key: "", label: DiscoverText.allGenres))
-        }
-        options.append(contentsOf: discover.genreOptions.map { DiscoverChipOption(key: $0, label: $0) })
-        return options
     }
 
     private var catalogContext: String? {

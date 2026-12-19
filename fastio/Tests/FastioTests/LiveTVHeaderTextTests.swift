@@ -23,6 +23,36 @@ struct LiveTVHeaderTextTests {
         line.update(localized, style: .metadata)
         #expect(line.accessibilityValue() as? String == localized)
         #expect(line.intrinsicContentSize.width > summary.width)
-        #expect(line.hitTest(.zero) == nil)
+        line.update("Select a channel to watch.", style: .instruction)
+        #expect(line.intrinsicContentSize.width < 240)
+        #expect(line.accessibilityValue() as? String == "Select a channel to watch.")
+        line.setFrameSize(line.intrinsicContentSize)
+        #expect(line.hitTest(NSPoint(x: line.frame.midX, y: line.frame.midY)) == nil)
+    }
+
+    @Test func detachedStripReleasesLineupAndRejectsOldAccessibilityActions() throws {
+        let strip = LiveTVGroupStrip.Strip(frame: NSRect(x: 0, y: 0, width: 520, height: 36))
+        let filters = LiveTVFilters()
+        weak var retained: IPTVChannelIndex?
+        func attach() {
+            let station = IPTVChannel(id: "0", name: "Local", group: "Documentary", guideID: "",
+                                      url: URL(fileURLWithPath: "/dev/null"))
+            let index = IPTVChannelIndex(channels: [station])
+            retained = index
+            strip.update(LiveTVGroupStrip(index: index, favoriteCount: 0, group: "",
+                                          favorites: false, filters: filters))
+        }
+        attach()
+        let pill = try #require(strip.subviews.first { $0.accessibilityLabel() == "Documentary" })
+        #expect(retained != nil)
+        LiveTVGroupStrip.dismantleNSView(strip, coordinator: ())
+        #expect(retained == nil)
+        #expect(strip.count == 0)
+        #expect(strip.subviews.isEmpty)
+        #expect(!pill.accessibilityPerformPress())
+        attach()
+        #expect(!pill.accessibilityPerformPress())
+        #expect(filters.group.isEmpty)
+        #expect(strip.count == 3)
     }
 }

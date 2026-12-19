@@ -68,6 +68,7 @@ struct LiveTVGroupStrip: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Strip { Strip(frame: .zero) }
     func updateNSView(_ strip: Strip, context: Context) { strip.update(self) }
+    static func dismantleNSView(_ strip: Strip, coordinator: ()) { strip.disconnect() }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: Strip, context: Context) -> CGSize? {
         let width = proposal.width ?? 300
         return CGSize(width: width.isFinite ? max(0, width) : 300, height: 36)
@@ -78,7 +79,7 @@ struct LiveTVGroupStrip: NSViewRepresentable {
         private var buttons: [Int: Pill] = [:]
         private var position = LiveTVGroupWindow()
         private var lastWidth: CGFloat = 0
-        var count: Int { (source?.index.groups.count ?? 0) + 2 }
+        var count: Int { source.map { $0.index.groups.count + 2 } ?? 0 }
 
         override var isFlipped: Bool { true }
         override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 36) }
@@ -92,6 +93,13 @@ struct LiveTVGroupStrip: NSViewRepresentable {
         }
 
         required init?(coder: NSCoder) { return nil }
+
+        func disconnect() {
+            source = nil
+            position = LiveTVGroupWindow()
+            buttons.values.forEach { $0.removeFromSuperview() }
+            buttons.removeAll()
+        }
 
         func update(_ next: LiveTVGroupStrip) {
             let previous = source
@@ -160,7 +168,7 @@ struct LiveTVGroupStrip: NSViewRepresentable {
         }
 
         func activate(_ index: Int) {
-            guard let source else { return }
+            guard let source, (0..<count).contains(index) else { return }
             if index == 0 { source.filters.favorites.toggle() }
             else { source.filters.group = index == 1 ? "" : source.index.groups[index - 2] }
         }

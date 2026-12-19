@@ -60,10 +60,10 @@ struct DownloadsScreen: View {
             sampledBytes = receivedTotal
         }
         .sheet(item: $details) { item in
-            DetailSheetPage { NavigationStack { DetailScreen(item: item) } }
+            AnyView(DetailSheetPage { NavigationStack { DetailScreen(item: item) } }
                 .environment(\.settingsInlinePage, false)
                 .environment(\.settingsEmbeddedPage, false)
-                .environment(\.settingsRowTarget, nil)
+                .environment(\.settingsRowTarget, nil))
         }
         .alert("Could not play download", isPresented: Binding(
             get: { manager.playbackError != nil },

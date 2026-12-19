@@ -32,17 +32,17 @@ struct StatsScreen: View {
                 BrowseScrollHost(mounted: mountsBrowseContent) { statsScroll }
                     .background(Theme.canvas)
                     .artContext(false)
-                    .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
-                    .navigationDestination(for: TasteMode.self) { TasteDestination(initial: $0) }
+                    .navigationDestination(for: MediaItem.self) { AnyView(DetailScreen(item: $0)) }
+                    .navigationDestination(for: TasteMode.self) { AnyView(TasteDestination(initial: $0)) }
             }
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
         .onChange(of: period) { _, _ in selected = nil }
         .sheet(item: $sourceRequest) { request in
-            StreamListView(item: settings.home.seriesMetadata[request.entry.itemID] ?? request.entry.mediaItem,
-                           video: request.entry.isEpisode ? Video(id: request.entry.id,
-                               season: request.entry.season, episode: request.entry.episode) : nil,
-                           onClose: { sourceRequest = nil })
+            AnyView(StreamListView(item: settings.home.seriesMetadata[request.entry.itemID] ?? request.entry.mediaItem,
+                                   video: request.entry.isEpisode ? Video(id: request.entry.id,
+                                       season: request.entry.season, episode: request.entry.episode) : nil,
+                                   onClose: { sourceRequest = nil }))
         }
     }
 
