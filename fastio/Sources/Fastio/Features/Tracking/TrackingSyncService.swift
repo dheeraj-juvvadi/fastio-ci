@@ -59,7 +59,14 @@ import Combine
         started = true
         TrackingScrobbleRuntime.shared.start()
         observation = history.observe { [weak self] change in
-            Task { @MainActor in self?.handle(change) }
+            // The history notification belongs to the profile at emission,
+            // even when the main actor processes it after a profile switch.
+            guard let owner = Settings.shared.activeProfileID else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, Settings.shared.activeProfile?.id == owner,
+                      self.store.activeProfileID == owner.uuidString else { return }
+                self.handle(change)
+            }
         }
         profileObservation = Settings.shared.$activeProfileID
             .removeDuplicates()
@@ -98,6 +105,9 @@ import Combine
     /// failed backs off exponentially with jitter.
     public func syncNow(manual: Bool = false) {
         guard !SnapshotHarness.isActive, !OfflinePlaybackHarness.isActive else { return }
+        if manual, let owner = Settings.shared.activeProfile?.id {
+            TrackingScrobbleRuntime.shared.retryPending(for: owner)
+        }
         guard !syncInFlight, manual || Date() >= nextSyncAfter else { return }
         syncInFlight = true
         let generation = syncGeneration
@@ -129,16 +139,20 @@ import Combine
             pendingEntries[WatchHistory.key(itemID: itemID, season: season, episode: episode)] = nil
             pushRemoval(itemID: itemID, season: season, episode: episode)
         case .clear:
-            break
+            pushTask?.cancel()
+            pendingEntries.removeAll()
         }
     }
 
     private func schedulePush(_ entry: WatchHistoryEntry) {
+        guard let owner = Settings.shared.activeProfileID else { return }
+        let generation = syncGeneration
         pendingEntries[entry.id] = entry
         pushTask?.cancel()
         pushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64((self?.pushDebounce ?? 0.5) * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.syncGeneration == generation,
+                  Settings.shared.activeProfile?.id == owner, self.store.activeProfileID == owner.uuidString else { return }
             let entries = self.pendingEntries.values
             self.pendingEntries = [:]
             for row in entries { self.push(row) }

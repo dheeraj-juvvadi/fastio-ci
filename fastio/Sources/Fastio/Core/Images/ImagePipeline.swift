@@ -5,15 +5,11 @@ import CryptoKit
 
 // MARK: - ImagePipeline
 //
-// Actor-based async image loader: URL -> downsampled CGImage. A memory NSCache
-// (~150 MB cost limit) fronts an on-disk tier under Caches/fastio/images that
-// keeps the original encoded bytes (sha256-named), trimmed to a 500 MB LRU
-// budget in the background at launch. Identical URL+size requests coalesce
-// onto one download and callers that go away cancel their wait. One shared
-// URLSession (max 6 connections per host) serves every request.
+// The image directory holds original encoded bytes. Its only address is the
+// digest of the full URL. Public TMDB alternatives are read by known key,
+// never discovered by scanning the directory or downloading another size.
+// Decoded cost includes held animation bytes as well as the first frame.
 
-/// NSCache holds class objects; wrap the CGImage. `@unchecked Sendable` lets it
-/// cross the actor boundary (CGImage is immutable once created).
 final class CGImageBox: NSObject, @unchecked Sendable {
     let image: CGImage
     let animation: CatalogAnimation?
@@ -27,92 +23,217 @@ final class CGImageBox: NSObject, @unchecked Sendable {
 }
 
 actor ImagePipeline {
-    static let shared = ImagePipeline()
+    private static let usesFixtureImages =
+        SnapshotHarness.isActive || IsolatedRun.isActive || NSClassFromString("XCTestCase") != nil
+    private static let fixtureDirectory = (IsolatedRun.directory ??
+        FileManager.default.temporaryDirectory.appendingPathComponent("fastio-\(UUID())", isDirectory: true))
+        .appendingPathComponent("images", isDirectory: true)
+    static let shared = ImagePipeline(offlineOnly: usesFixtureImages)
 
     private let session: URLSession
+    private let httpCache: URLCache?
     private let directory: URL
 
     /// On-disk tier path, shared by the size/clear rows in Advanced settings.
     nonisolated(unsafe) static var diskDirectoryOverride: URL?
     nonisolated static var diskDirectory: URL {
         if let diskDirectoryOverride { return diskDirectoryOverride }
+        if usesFixtureImages { return fixtureDirectory }
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         return caches.appendingPathComponent("fastio/images", isDirectory: true)
     }
 
-    private let memory = NSCache<NSString, CGImageBox>()
+    private var memory = DecodedArtworkCache()
+    private var decodedEpoch: UInt64 = 0
+    private var suspended = false
+    private var expiry: Task<Void, Never>?
+    private var pressure: (any DispatchSourceMemoryPressure)?
+    private let offlineOnly: Bool
+    private let usesPublicDisk: Bool
+    private static let idleLifetime: Duration = .seconds(2)
+    private static let alternateByteLimit = 16 * 1024 * 1024
     private static let fallbackMaxPixel: CGFloat = 1024
     private static let diskBudget = 500 * 1024 * 1024
 
-    private let byteLoads = ArtworkRequests<Data>()
+    private enum Bytes: Sendable {
+        case image(Data)
+        case unavailable
+        case rejected
+    }
+
+    private let byteLoads = ArtworkRequests<Bytes>()
     private let decodedLoads = ArtworkRequests<CGImageBox>()
     private var generation = 0
     private var didTrimDisk = false
 
-    init(directory: URL = ImagePipeline.diskDirectory, session: URLSession? = nil) {
-        let config = URLSessionConfiguration.default
-        config.httpMaximumConnectionsPerHost = 6
-        config.requestCachePolicy = .returnCacheDataElseLoad
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 60
-        config.urlCache = URLCache(memoryCapacity: 4 * 1024 * 1024, diskCapacity: 0)
-        self.session = session ?? URLSession(configuration: config)
+    init(directory: URL = ImagePipeline.diskDirectory, session: URLSession? = nil, offlineOnly: Bool = false) {
+        self.offlineOnly = offlineOnly
+        // A caller-supplied session may carry private headers. Its responses
+        // and the public encoded tier must not populate one another.
+        self.usesPublicDisk = session?.configuration.httpAdditionalHeaders?.isEmpty ?? true
+        if let session {
+            self.session = session
+            self.httpCache = nil
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpMaximumConnectionsPerHost = 4
+            config.requestCachePolicy = .returnCacheDataElseLoad
+            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForResource = 60
+            config.urlCredentialStorage = nil
+            let cache = URLCache(memoryCapacity: 4 * 1024 * 1024, diskCapacity: 0)
+            config.urlCache = cache
+            self.httpCache = cache
+            self.session = URLSession(configuration: config)
+        }
 
         self.directory = directory
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        memory.totalCostLimit = 150 * 1024 * 1024
-        memory.countLimit = 400
+        if usesPublicDisk && !offlineOnly {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
     }
 
     // MARK: Public API
 
-    /// Empties the memory and disk tiers; the next request downloads again.
+    var decodedUsage: DecodedArtworkCache.Usage { memory.usage }
+
+    /// Prevent a late decode from silently re-filling a purged pool. A caller
+    /// still on screen may use that image without the cache retaining it.
+    func purgeDecoded(includingHTTPMemory: Bool = false) {
+        decodedEpoch &+= 1
+        expiry?.cancel()
+        expiry = nil
+        memory.removeAll()
+        if includingHTTPMemory { httpCache?.removeAllCachedResponses() }
+    }
+
+    func setBrowseSuspended(_ value: Bool) {
+        guard value != suspended else { return }
+        suspended = value
+        if value { purgeDecoded(includingHTTPMemory: true) }
+    }
+
+    func profileChanged() async {
+        await reset(clearDisk: false)
+    }
+
     func clearDiskCache() async {
+        await reset(clearDisk: true)
+    }
+
+    private func reset(clearDisk: Bool) async {
         let previous = generation
-        generation += 1
-        memory.removeAllObjects()
-        session.configuration.urlCache?.removeAllCachedResponses()
-        try? FileManager.default.removeItem(at: directory)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        generation &+= 1
+        purgeDecoded(includingHTTPMemory: true)
+        if clearDisk && usesPublicDisk && !offlineOnly {
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
         await decodedLoads.cancel(generation: previous)
         await byteLoads.cancel(generation: previous)
     }
 
     func imageBox(for url: URL, targetSize: CGSize, scale: CGFloat) async -> CGImageBox? {
         guard !Task.isCancelled else { return nil }
-        ensureTrimScheduled()
         let pixel = Self.pixelSize(for: targetSize, scale: scale)
-        let sizedURL = ImageURLSizer.rewrite(url: url, pixelWidth: pixel)
+        let sizedURL = usesPublicDisk ? ImageURLSizer.rewrite(url: url, pixelWidth: pixel) : url
+        if offlineOnly {
+            return diskArtwork(for: sizedURL, targetSize: targetSize, scale: scale)
+        }
+        if usesPublicDisk { ensureTrimScheduled() }
         let key = Self.cacheKey(url: sizedURL, pixel: pixel)
-        if let box = memory.object(forKey: key as NSString) { return box }
+        if let box = memory.value(for: key) { return box }
 
         let version = generation
-        return await decodedLoads.run(key: key, generation: version) { [self] in
-            guard let data = await encodedImage(at: sizedURL, generation: version), !Task.isCancelled,
-                  let box = Self.decodeArtwork(data: data, maxPixel: pixel) else { return nil }
-            return await cache(box, key: key, generation: version)
+        let epoch = decodedEpoch
+        let directory = directory
+        let publicDisk = usesPublicDisk
+        let box = await decodedLoads.run(key: key, generation: version) { [self] in
+            guard let bytes = await encodedImage(at: sizedURL, generation: version), !Task.isCancelled else { return nil }
+            switch bytes {
+            case .image(let data):
+                if let decoded = Self.decodeArtwork(data: data, maxPixel: pixel) {
+                    return await cache(decoded, key: key, generation: version, epoch: epoch)
+                }
+            case .rejected: return nil
+            case .unavailable: break
+            }
+            guard publicDisk else { return nil }
+            // An offline thumbnail must never poison the original URL's
+            // decoded or encoded identity when connectivity returns.
+            return Self.localAlternate(for: sizedURL, pixel: pixel, directory: directory)
         }
+        return version == generation && !Task.isCancelled ? box : nil
     }
 
-    /// Recommendation cards read the prewarmed encoded tier. Their views own
-    /// decoded pixels, so leaving Home also releases the decoded copies.
+    /// Recommendations and playback read only encoded files. In particular,
+    /// a concurrent ordinary request never lends these callers a network job.
     func diskArtwork(for url: URL, targetSize: CGSize, scale: CGFloat) -> CGImageBox? {
-        guard !Task.isCancelled else { return nil }
+        guard usesPublicDisk, !Task.isCancelled else { return nil }
+        let pixel = Self.pixelSize(for: targetSize, scale: scale)
         let file = directory.appendingPathComponent(Self.hash(url.absoluteString))
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        return Self.decodeArtwork(data: data, maxPixel: Self.pixelSize(for: targetSize, scale: scale))
+        if let data = Self.localBytes(at: file), !Task.isCancelled,
+           let exact = Self.decodeArtwork(data: data, maxPixel: pixel) {
+            return Task.isCancelled ? nil : exact
+        }
+        return Self.localAlternate(for: url, pixel: pixel, directory: directory)
     }
 
-    private func encodedImage(at url: URL, generation version: Int) async -> Data? {
+    private static func localAlternate(for url: URL, pixel: CGFloat, directory: URL) -> CGImageBox? {
+        for candidate in ImageURLSizer.localTMDBAlternates(for: url, pixelWidth: pixel) {
+            guard !Task.isCancelled else { return nil }
+            let file = directory.appendingPathComponent(hash(candidate.absoluteString))
+            guard let data = localBytes(at: file, limit: alternateByteLimit), !Task.isCancelled,
+                  let box = decodeArtwork(data: data, maxPixel: pixel) else { continue }
+            return Task.isCancelled ? nil : box
+        }
+        return nil
+    }
+
+    private static func localBytes(at file: URL, limit: Int = Int.max) -> Data? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber,
+              (1...limit).contains(size.intValue),
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              data.count <= limit else { return nil }
+        return data
+    }
+
+    private func encodedImage(at url: URL, generation version: Int) async -> Bytes? {
         guard version == generation, !Task.isCancelled else { return nil }
         let file = directory.appendingPathComponent(Self.hash(url.absoluteString))
+        let publicDisk = usesPublicDisk
         return await byteLoads.run(key: url.absoluteString, generation: version) { [session, self] in
-            if let data = try? Data(contentsOf: file), Self.isImage(data) { return data }
-            guard let (data, response) = try? await session.data(from: url), !Task.isCancelled, !data.isEmpty else { return nil }
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return nil }
-            guard Self.isImage(data) else { return nil }
-            return await save(data, file: file, generation: version)
+            if publicDisk, let data = Self.localBytes(at: file), Self.isImage(data) {
+                return .image(data)
+            }
+            guard !Task.isCancelled else { return nil }
+            do {
+                var request = URLRequest(url: url)
+                let publicAsset = ImageURLSizer.isPublicTMDBAsset(url)
+                if publicAsset { request.httpShouldHandleCookies = false }
+                let (data, response) = try await session.data(for: request)
+                guard !Task.isCancelled else { return nil }
+                if publicAsset && response.url != url { return .rejected }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    switch http.statusCode {
+                    case 404, 410, 429, 500...599: return .unavailable
+                    default: return .rejected
+                    }
+                }
+                guard Self.isImage(data) else { return .unavailable }
+                if publicDisk { await save(data, file: file, generation: version) }
+                return .image(data)
+            } catch let error as URLError {
+                switch error.code {
+                case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
+                     .cannotConnectToHost, .dnsLookupFailed, .resourceUnavailable, .dataNotAllowed:
+                    return .unavailable
+                default: return .rejected
+                }
+            } catch { return .rejected }
         }
     }
 
@@ -123,34 +244,67 @@ actor ImagePipeline {
         return CGImageSourceGetType(source) != nil && CGImageSourceGetCount(source) > 0
     }
 
-    private func save(_ data: Data, file: URL, generation version: Int) -> Data? {
-        guard generation == version, !Task.isCancelled else { return nil }
+    private func save(_ data: Data, file: URL, generation version: Int) {
+        guard generation == version, !Task.isCancelled else { return }
         try? data.write(to: file, options: .atomic)
-        return data
     }
 
-    private func cache(_ box: CGImageBox, key: String, generation version: Int) -> CGImageBox? {
+    private func cache(_ box: CGImageBox, key: String, generation version: Int, epoch: UInt64) -> CGImageBox? {
         guard generation == version, !Task.isCancelled else { return nil }
-        memory.setObject(box, forKey: key as NSString, cost: box.cost)
+        guard decodedEpoch == epoch, !suspended else { return box }
+        memory.insert(box, for: key)
+        scheduleExpiry()
+        observeMemoryPressure()
         return box
     }
 
-    /// Decode bytes fetched outside the shared session (Pictorium, which needs
-    /// an `x-api-key` header) through the same memory tier and downsampler.
+    /// One short-lived task per cache, not one timer per image. Visible
+    /// views own their own references and stay on screen during eviction.
+    private func scheduleExpiry() {
+        guard expiry == nil, memory.usage.count > 0 else { return }
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for: Self.idleLifetime) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            await self.expireIdleImages()
+        }
+    }
+
+    private func expireIdleImages() {
+        expiry = nil
+        memory.expire(before: ContinuousClock.now - Self.idleLifetime)
+        scheduleExpiry()
+    }
+
+    private func observeMemoryPressure() {
+        guard pressure == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+        source.setEventHandler { [weak self] in Task { await self?.purgeDecoded(includingHTTPMemory: true) } }
+        pressure = source
+        source.activate()
+    }
+
+    /// Authenticated and custom posters are never read from the public disk
+    /// tier. Identical caller keys cannot substitute different response bytes.
     func imageBox(from data: Data, cacheKey: String, targetSize: CGSize, scale: CGFloat) -> CGImageBox? {
+        guard !Task.isCancelled else { return nil }
         let pixel = Self.pixelSize(for: targetSize, scale: scale)
-        let key = "pictorium|\(cacheKey)|\(Int(pixel))"
-        if let box = memory.object(forKey: key as NSString) { return box }
+        let key = "private|\(Self.hash(cacheKey))|\(Int(pixel))|\(SHA256.hash(data: data))"
+        if let box = memory.value(for: key) { return box }
         guard let box = Self.decodeArtwork(data: data, maxPixel: pixel) else { return nil }
-        memory.setObject(box, forKey: key as NSString, cost: box.cost)
-        return box
+        return cache(box, key: key, generation: generation, epoch: decodedEpoch)
     }
 
-    /// Sequential and owned by the visible hero's task.
+    /// The next hero only needs warm encoded bytes. No invisible slide
+    /// should evict the one decoded backdrop on screen.
     func prefetch(urls: [URL], targetSize: CGSize, scale: CGFloat) async {
+        guard !offlineOnly, usesPublicDisk, !suspended else { return }
+        ensureTrimScheduled()
+        let version = generation
+        let pixel = Self.pixelSize(for: targetSize, scale: scale)
         for url in urls where url.scheme == "http" || url.scheme == "https" {
-            guard !Task.isCancelled else { return }
-            _ = await imageBox(for: url, targetSize: targetSize, scale: scale)
+            guard !Task.isCancelled, version == generation, !suspended else { return }
+            let sized = ImageURLSizer.rewrite(url: url, pixelWidth: pixel)
+            _ = await encodedImage(at: sized, generation: version)
         }
     }
 
@@ -164,6 +318,11 @@ actor ImagePipeline {
     // MARK: Helpers
 
     static func decodeArtwork(data: Data, maxPixel: CGFloat) -> CGImageBox? {
+        guard maxPixel.isFinite, maxPixel > 0 else { return nil }
+        return autoreleasepool { decodeThumbnail(data: data, maxPixel: min(4096, maxPixel)) }
+    }
+
+    private static func decodeThumbnail(data: Data, maxPixel: CGFloat) -> CGImageBox? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
             return nil
@@ -184,9 +343,9 @@ actor ImagePipeline {
     }
 
     private static func pixelSize(for size: CGSize, scale: CGFloat) -> CGFloat {
-        let factor = max(scale, 1)
+        let factor = scale.isFinite ? min(8, max(scale, 1)) : 1
         let longest = max(size.width, size.height) * factor
-        guard longest > 1 else { return fallbackMaxPixel * factor }
+        guard longest.isFinite, longest > 1 else { return min(4096, fallbackMaxPixel * factor) }
         return min(max(longest.rounded(), 32), 4096)
     }
 

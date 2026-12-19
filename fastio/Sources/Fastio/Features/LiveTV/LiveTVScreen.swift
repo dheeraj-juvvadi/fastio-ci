@@ -292,16 +292,16 @@ private struct VisibleLiveTV: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
-                Text("Live TV").font(FFont.page.weight(.bold)).fixedSize()
+                Text(verbatim: String(localized: "Live TV")).font(FFont.page.weight(.bold)).fixedSize()
                 if stage >= .header, let source = store.selected {
                     Text(sourceLine(source))
                         .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.ink2)
                         .lineLimit(1).truncationMode(.tail)
                 }
                 Spacer(minLength: 12)
-                if stage >= .controls {
+                if stage >= .header {
                     LiveTVSourceControls(store: store, sources: store.document.sources, selected: store.selected,
-                                         loading: store.loading, problem: $problem,
+                                         loading: store.loading, showEditorButton: stage >= .controls, problem: $problem,
                                          refresh: { revision = UUID() },
                                          saved: { playback.stop(); revision = UUID() })
                 }
@@ -311,7 +311,7 @@ private struct VisibleLiveTV: View {
     }
 
     @ViewBuilder private var status: some View {
-        if store.loading { ProgressView("Loading channels…").controlSize(.small) }
+        if store.loading { ProgressView(String(localized: "Loading channels…")).controlSize(.small) }
         if let error = store.error { retryRow(error) { revision = UUID() } }
         if let error = store.guideError {
             retryRow(error) {
@@ -395,6 +395,7 @@ private struct LiveTVSourceControls: View {
     let sources: [IPTVSource]
     let selected: IPTVSource?
     let loading: Bool
+    let showEditorButton: Bool
     @Binding var problem: String?
     let refresh: () -> Void
     let saved: () -> Void
@@ -420,23 +421,30 @@ private struct LiveTVSourceControls: View {
                     ]
                 }.fixedSize().disabled(loading)
             }
-            PillButton(title: "Add source", icon: "plus", height: 32) { editor = Editor(source: nil) }
-                .environment(\.flatControls, true)
+            if showEditorButton { addSource }
         }
-        .sheet(item: $editor) { edit in
-            IPTVSourceEditor(source: edit.source, connection: edit.source.flatMap { store.connection($0.id) } ?? .init()) { name, kind, connection in
-                try store.save(id: edit.source?.id, name: name, kind: kind, connection: connection)
-                saved()
+    }
+
+    // The menus are available with the header. Keep the editor and its
+    // presentations with the Add button, independent of the selected source.
+    private var addSource: some View {
+        PillButton(title: "Add source", icon: "plus", height: 32) { editor = Editor(source: nil) }
+            .fixedSize()
+            .environment(\.flatControls, true)
+            .sheet(item: $editor) { edit in
+                IPTVSourceEditor(source: edit.source, connection: edit.source.flatMap { store.connection($0.id) } ?? .init()) { name, kind, connection in
+                    try store.save(id: edit.source?.id, name: name, kind: kind, connection: connection)
+                    saved()
+                }
             }
-        }
-        .confirmationDialog("Remove this Live TV source from this profile?",
-                            isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
-                            presenting: removal) { source in
-            Button("Remove source", role: .destructive) { apply { try store.remove(source.id) } }
-        }
-        .alert("Live TV", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-            Button("OK") { problem = nil }
-        } message: { Text(problem ?? "") }
+            .confirmationDialog("Remove this Live TV source from this profile?",
+                                isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+                                presenting: removal) { source in
+                Button("Remove source", role: .destructive) { apply { try store.remove(source.id) } }
+            }
+            .alert("Live TV", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+                Button("OK") { problem = nil }
+            } message: { Text(problem ?? "") }
     }
 
     private func apply(_ operation: () throws -> Void) { do { try operation() } catch { problem = error.localizedDescription } }
@@ -463,7 +471,8 @@ private struct LiveTVHero: View {
                           : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
         layout {
             picture.frame(width: pictureWidth, height: pictureHeight)
-            facts(wide: wide).frame(maxWidth: .infinity, alignment: .topLeading)
+            facts(wide: wide).padding(.top, wide ? 8 : 0)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
                 .frame(height: wide ? pictureHeight : nil, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -488,7 +497,7 @@ private struct LiveTVHero: View {
             }
         } else {
             shape.fill(Theme.surface)
-                .overlay { Text("Select a channel to watch.").font(FFont.body).foregroundStyle(Theme.ink2) }
+                .overlay { Text(verbatim: String(localized: "Select a channel to watch.")).font(FFont.body).foregroundStyle(Theme.ink2) }
         }
     }
 
@@ -512,7 +521,7 @@ private struct LiveTVHero: View {
                     Text(meta).font(FFont.body).foregroundStyle(Theme.ink2).lineLimit(1)
                 }
                 if let current = shows?.now { progress(current, now: now).padding(.top, 18) }
-                actions(channel).padding(.top, 20)
+                actions(channel).environment(\.flatControls, true).padding(.top, 20)
                 if wide { Spacer(minLength: 12) } else { Color.clear.frame(height: 16) }
                 if let next = shows?.next {
                     VStack(spacing: 0) {
@@ -600,8 +609,9 @@ private struct LiveTVGroupStrip: View {
                     }
                 }.padding(.vertical, 3).padding(.horizontal, 2)
             }
+            .frame(height: 36)
             .scrollIndicators(.never)
-            TextField("Find a channel", text: $filters.query)
+            TextField(String(localized: "Find a channel"), text: $filters.query)
                 .textFieldStyle(.roundedBorder).frame(minWidth: 140, idealWidth: 220, maxWidth: 260)
                 .fixedSize(horizontal: true, vertical: false)
         }
@@ -661,7 +671,7 @@ private struct LiveTVGuideGrid: View {
     let toggleFavorite: (IPTVChannel) -> Void
 
     static let rowHeight: CGFloat = 44
-    static let rulerHeight: CGFloat = 28
+    static let rulerHeight: CGFloat = 32
 
     @State private var width: CGFloat = 0
     @State private var viewport: CGFloat = 0
@@ -678,16 +688,16 @@ private struct LiveTVGuideGrid: View {
         let timeline = max(0, width - column)
         let hasGuide = !guide.schedules.isEmpty
         let showsLine = hasGuide && state == .rows && window.contains(now) && timeline > 0
-        let lineHeight = 5 + min(viewport, CGFloat(min(rows.count, rowLimit)) * Self.rowHeight)
+        let lineHeight = 3 + min(viewport, CGFloat(min(rows.count, rowLimit)) * Self.rowHeight)
         VStack(spacing: 0) {
             if hasGuide {
                 ruler(window, now: now, column: column, timeline: timeline)
                 Rectangle().fill(Theme.ink.opacity(0.08)).frame(height: 1)
             }
             switch state {
-            case .rows: list(window, now: now, column: column, timeline: timeline, hasGuide: hasGuide)
+            // Filtering changes the rows, not the scroll view or its focus.
+            case .rows, .pending: list(window, now: now, column: column, timeline: timeline, hasGuide: hasGuide)
             case .loading: skeleton(column: column, timeline: timeline)
-            case .pending: Color.clear
             case .empty(let message):
                 Text(message).font(FFont.body).foregroundStyle(Theme.ink2)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 16)
@@ -699,7 +709,7 @@ private struct LiveTVGuideGrid: View {
             if showsLine {
                 // The single now line: same mapping as the ruler and every cell.
                 Rectangle().fill(Theme.lamp).frame(width: 1, height: lineHeight)
-                    .padding(.top, Self.rulerHeight - 4)
+                    .padding(.top, Self.rulerHeight - 2)
                     .offset(x: column + window.x(now, width: timeline).rounded())
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -726,7 +736,7 @@ private struct LiveTVGuideGrid: View {
     // MARK: Ruler
 
     private func ruler(_ window: LiveTVGuideWindow, now: Date, column: CGFloat, timeline: CGFloat) -> some View {
-        let nowX = window.contains(now) ? window.x(now, width: timeline) : nil
+        let nowX = window.contains(now) ? window.x(now, width: timeline).rounded() : nil
         return HStack(spacing: 0) {
             HStack(spacing: 2) {
                 rulerButton("chevron.left", label: "Earlier", disabled: shift <= LiveTVGuideWindow.shifts.lowerBound) { shift -= 1 }
@@ -738,20 +748,26 @@ private struct LiveTVGuideGrid: View {
                 rulerButton("chevron.right", label: "Later", disabled: shift >= LiveTVGuideWindow.shifts.upperBound) { shift += 1 }
             }
             .frame(width: column, alignment: .leading)
-            ZStack(alignment: .leading) {
-                ForEach(window.ticks, id: \.self) { tick in
-                    let x = window.x(tick, width: timeline)
-                    if nowX.map({ x < $0 - 60 || x > $0 + 26 }) ?? true {
-                        Text(liveTVTime(tick)).fixedSize().foregroundStyle(Theme.ink3).offset(x: x)
-                    }
+            Canvas { context, size in
+                let font = Font.system(size: 11, design: .monospaced)
+                let clock = nowX.map { _ in
+                    context.resolve(Text(verbatim: liveTVTime(now)).font(font.weight(.semibold)))
                 }
-                if let nowX {
-                    Text(liveTVTime(now)).fixedSize().fontWeight(.semibold).foregroundStyle(Theme.lamp)
-                        .frame(width: 64).offset(x: nowX - 32)
+                var layout = LiveTVRulerLayout(width: size.width, nowX: nowX,
+                                               nowWidth: clock?.measure(in: size).width ?? 0)
+                for tick in window.ticks {
+                    let x = window.x(tick, width: timeline)
+                    var text = context.resolve(Text(verbatim: liveTVTime(tick)).font(font))
+                    guard layout.placeTick(at: x, labelWidth: text.measure(in: size).width) else { continue }
+                    text.shading = .color(Theme.ink3)
+                    context.draw(text, at: CGPoint(x: x, y: size.height / 2), anchor: .leading)
+                }
+                if var clock, let x = layout.now?.lowerBound {
+                    clock.shading = .color(Theme.lamp)
+                    context.draw(clock, at: CGPoint(x: x, y: size.height / 2), anchor: .leading)
                 }
             }
-            .font(.system(size: 11, design: .monospaced))
-            .frame(width: timeline, alignment: .leading)
+            .frame(width: timeline, height: Self.rulerHeight)
             .clipped()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Guide from \(liveTVTime(window.start)) to \(liveTVTime(window.end))")
@@ -800,19 +816,18 @@ private struct LiveTVGuideGrid: View {
     }
 
     private func skeleton(column: CGFloat, timeline: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            ForEach(0..<6, id: \.self) { slot in
-                HStack(spacing: 0) {
-                    RoundedRectangle(cornerRadius: 3).fill(Theme.surface)
-                        .frame(width: CGFloat([112, 84, 128, 96, 104, 72][slot]), height: 10)
-                        .padding(.leading, 36).frame(width: column, alignment: .leading)
-                    RoundedRectangle(cornerRadius: 6).fill(Theme.surface)
-                        .frame(width: max(0, timeline - 4), height: 36).padding(.horizontal, 2)
-                }
-                .frame(height: Self.rowHeight)
+        let widths: [CGFloat] = [112, 84, 128, 96, 104, 72]
+        return Canvas { context, _ in
+            let fill = GraphicsContext.Shading.color(Theme.surface)
+            for (slot, width) in widths.enumerated() {
+                let y = CGFloat(slot) * Self.rowHeight
+                let channel = CGRect(x: 36, y: y + 17, width: width, height: 10)
+                let programme = CGRect(x: column + 2, y: y + 4, width: max(0, timeline - 4), height: 36)
+                context.fill(Path(roundedRect: channel, cornerRadius: 3), with: fill)
+                context.fill(Path(roundedRect: programme, cornerRadius: 6), with: fill)
             }
-            Spacer(minLength: 0)
         }
+        .frame(height: CGFloat(widths.count) * Self.rowHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Loading channels")
     }
@@ -874,7 +889,7 @@ private struct LiveTVGuideRow: View, Equatable {
             HStack(spacing: 0) {
                 Button(action: play) {
                     HStack(spacing: 0) {
-                        Text("\(number)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.ink3)
+                        Text(number, format: .number.grouping(.never)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.ink3)
                             .lineLimit(1).frame(width: 40, alignment: .leading)
                         Text(channel.name).font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(isPlaying ? Theme.ink : Theme.ink.opacity(0.9)).lineLimit(1)
@@ -926,46 +941,63 @@ private struct LiveTVGuideRow: View, Equatable {
                         .frame(height: 44)
                 }
             } else {
-                ForEach(cells.indices, id: \.self) { slot in
-                    cell(cells[slot])
-                }
+                LiveTVProgrammeStrip(cells: cells, now: now, nowX: window.x(now, width: timeline), isPlaying: isPlaying)
+                    .equatable()
             }
         }
         .frame(width: timeline, height: 44, alignment: .topLeading)
         .clipped()
         .contentShape(Rectangle())
     }
+}
 
-    private func cell(_ cell: LiveTVGuideCell) -> some View {
+/// The whole timeline is one play button. Draw its noninteractive contents
+/// together so search and group changes need only one layout per visible row.
+/// The channel button still exposes the current programme to VoiceOver.
+private struct LiveTVProgrammeStrip: View, Equatable {
+    let cells: [LiveTVGuideCell]
+    let now: Date
+    let nowX: CGFloat
+    let isPlaying: Bool
+
+    var body: some View {
+        Canvas { context, _ in
+            for cell in cells where cell.frame.width > 0 {
+                draw(cell, in: &context)
+            }
+        }
+        .lineLimit(1)
+    }
+
+    private func draw(_ cell: LiveTVGuideCell, in context: inout GraphicsContext) {
         let programme = cell.programme
         let live = cell.isCurrent(at: now)
-        let past = programme.stop <= now
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        let width = max(0, cell.width - 4)
-        return shape.fill(live ? Theme.raised : Theme.surface)
-            .overlay { shape.strokeBorder(Theme.ink.opacity(live && isPlaying ? 0.14 : 0.06), lineWidth: 1) }
-            .overlay(alignment: .leading) {
-                if width >= 28 {
-                    HStack(spacing: 8) {
-                        Text(programme.title).font(.system(size: 13))
-                            .foregroundStyle(live ? Theme.ink : past ? Theme.ink3 : Theme.ink2).lineLimit(1)
-                        if width >= 140 {
-                            Text(liveTVTime(programme.start)).font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Theme.ink3).fixedSize()
-                        }
-                    }.padding(.horizontal, 10)
-                }
-            }
-            .overlay(alignment: .bottomLeading) {
-                if live && isPlaying {
-                    // Progress ends exactly at the now line.
-                    Rectangle().fill(Theme.lamp)
-                        .frame(width: min(width, max(0, window.x(now, width: timeline).rounded() - cell.x - 2)), height: 2)
-                }
-            }
-            .clipShape(shape)
-            .frame(width: width, height: 36)
-            .offset(x: cell.x + 2, y: 4)
+        let frame = cell.frame
+        let shape = Path(roundedRect: frame, cornerRadius: 6, style: .continuous)
+        context.fill(shape, with: .color(live ? Theme.raised : Theme.surface))
+        if frame.width > 1 {
+            let border = Path(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 5.5, style: .continuous)
+            context.stroke(border, with: .color(Theme.ink.opacity(live && isPlaying ? 0.14 : 0.06)), lineWidth: 1)
+        }
+        if live && isPlaying {
+            var progress = context
+            progress.clip(to: shape)
+            let underline = CGRect(x: frame.minX, y: frame.maxY - 2, width: cell.progressWidth(nowX: nowX), height: 2)
+            progress.fill(Path(underline), with: .color(Theme.lamp))
+        }
+        guard frame.width >= 28 else { return }
+        let lineSize = CGSize(width: frame.width, height: 22)
+        var title = context.resolve(Text(verbatim: programme.title).font(.system(size: 13)))
+        title.shading = .color(live ? Theme.ink : programme.stop <= now ? Theme.ink3 : Theme.ink2)
+        let time = frame.width >= 140
+            ? context.resolve(Text(verbatim: liveTVTime(programme.start)).font(.system(size: 11, design: .monospaced)))
+            : nil
+        let titleFrame = cell.titleFrame(size: title.measure(in: lineSize), timeWidth: time?.measure(in: lineSize).width)
+        context.draw(title, in: titleFrame)
+        if var time {
+            time.shading = .color(Theme.ink3)
+            context.draw(time, at: CGPoint(x: titleFrame.maxX + 8, y: frame.midY), anchor: .leading)
+        }
     }
 }
 

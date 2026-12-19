@@ -694,3 +694,277 @@ do
     assert(not api.state.scene_overlay and not api.state.scene_request)
     print('PASS continuous motion, monotonic updates, exact settle, leave and resize')
 end
+
+-- Deterministic OSC captures. Bitmap overlays have their own mpv commands and
+-- are checked independently from the ASS layer below.
+local function capture_panel(name)
+    if not strip then return end
+    local template = assert(io.open(strip .. '/osc-fixture-1440.ass', 'r'))
+    local header = assert(template:read('*a'):match('^(.-)Dialogue:'))
+    template:close()
+    local out = assert(io.open(strip .. '/osc-' .. name .. '.ass', 'w'))
+    out:write(header)
+    for line in api.overlay.data:gmatch('[^\n]+') do
+        out:write('Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,' .. line .. '\n')
+    end
+    out:close()
+end
+
+local function player_fixture()
+    props['osd-dimensions'] = {w = 1440, h = 900}
+    props['mouse-pos'] = nil
+    props['time-pos'] = 4092
+    props['chapter-list'] = {{time = 0, title = 'The Spice Raids'}, {time = 5400, title = 'The Worm Ride'}}
+    messages['fastio-options']('0|0|0|0|1|0')
+    messages['fastio-reset']()
+    messages['fastio-pointer-entered']()
+    messages['fastio-meta']('Dune: Part Two\n2024')
+    api.state.native_menu, api.state.reduce_motion, api.state.pause = false, true, false
+    api.state.duration, api.state.time_pos, api.state.first_frame = 10020, 4092, true
+    api.state.loading, api.state.visible = false, true
+    now = now + 1
+    api.render()
+end
+
+local function hit_button(rect)
+    props['mouse-pos'] = {x = rect.x + rect.w / 2, y = rect.y + rect.h / 2}
+    keys.MBTN_LEFT({event = 'down'})
+    keys.MBTN_LEFT({event = 'up'})
+end
+
+do
+    player_fixture()
+    local plain = api.overlay.data
+    api.state.cache_snapshot = {ranges = {{0, 3000, "hot"}, {3110, 9000, "cold"}}}
+    api.render()
+    assert(api.overlay.data == plain, 'download ranges changed the plain timeline')
+    assert(not plain:find('}Audio', 1, true), 'duplicate track trigger on the dock')
+    local at = api.state.seek.x + api.state.seek.w * 0.58
+    props['mouse-pos'] = {x = at, y = 788}
+    observers['mouse-pos']('', props['mouse-pos'])
+    local hover = api.overlay.data
+    assert(hover:find('}1:36:52 / 2:47:00', 1, true) and hover:find('The Worm Ride', 1, true),
+        'dock must show the hovered time and chapter, including before an image arrives')
+    assert(not hover:find('The Spice Raids', 1, true), 'old chapter survived hover')
+    local _, times = hover:gsub('1:36:52', '')
+    assert(times == 1, 'the timestamp was repeated above the dock')
+    local request = assert(api.state.scene_request)
+    assert(request.w == 288 and request.h == 162, 'bare still size changed')
+    messages['fastio-scene-preview'](request.id .. '\n/fixture.still.bgra\n5811\n5813')
+    local cmd = commands[#commands]
+    assert(cmd[1] == 'overlay-add' and cmd[2] == 8 and cmd[3] == 686 and cmd[4] == 608,
+        'bare still lost pointer or rail alignment')
+    assert(api.overlay.data == hover, 'bitmap arrival added a caption or a surrounding panel')
+    capture_panel('bare-hover')
+    messages['fastio-pointer-left']()
+    assert(api.overlay.data:find('}1:08:12 / 2:47:00', 1, true) and api.overlay.data:find('The Spice Raids', 1, true),
+        'real playback clock and chapter did not return')
+    print('PASS plain rail, one dock readout, bare 288×162 image and chapter restoration')
+end
+
+do
+    player_fixture()
+    local function set_x(fraction)
+        props['mouse-pos'] = {x = api.state.seek.x + api.state.seek.w * fraction, y = 788}
+    end
+    local function seeks_after(start)
+        local result = {}
+        for i = start + 1, #commands do
+            if commands[i][1] == 'seek' then result[#result + 1] = commands[i] end
+        end
+        return result
+    end
+    local function flush()
+        for _, t in ipairs(timers) do
+            if t.enabled and t.interval == 0.05 then t.callback() end
+        end
+    end
+    local start = #commands
+    set_x(.3); keys.MBTN_LEFT({event = 'down'})
+    set_x(.8); observers['mouse-pos']('', props['mouse-pos'])
+    now = now + 4; flush(); api.tick()
+    assert(#seeks_after(start) == 0, 'resting during a long drag fired a seek')
+    set_x(.91) -- The up event can carry the final move.
+    keys.MBTN_LEFT({event = 'up'})
+    keys.MBTN_LEFT({event = 'up'})
+    local seeks = seeks_after(start)
+    assert(#seeks == 1 and seeks[1][2] == '9118.200' and seeks[1][3] == 'absolute+exact',
+        'release must use the final pointer position with no minute rounding')
+    assert(props['user-data/fastio-party-input']:find('|9118.200|', 1, true), 'party position differs from the seek')
+    props['mouse-pos'] = nil
+    observers['seeking']('', true)
+    observers['time-pos']('', 9118.2) -- Provisional mpv report before the actual frame.
+    observers['time-pos']('', 4092)
+    now = now + 4; flush(); api.tick()
+    assert(api.state.held_seek and api.overlay.data:find('}2:31:58 / 2:47:00', 1, true),
+        'a delayed read returned the thumb to the old position')
+    assert(api.overlay.data:find('pos(1282.16,780)', 1, true), 'released thumb no longer at the destination')
+    capture_panel('seek-held')
+    props['time-pos'] = 9118.21
+    observers['seeking']('', false)
+    messages['event:playback-restart']()
+    assert(not api.state.held_seek, 'clock did not regain the thumb after the landing')
+    assert(api.overlay.data:find('}2:31:58 / 2:47:00', 1, true), 'handing back to the clock jumped backwards')
+    capture_panel('seek-landed')
+    set_x(.21); keys.MBTN_LEFT({event = 'down'}); keys.MBTN_LEFT({event = 'up', canceled = true})
+    assert(not api.state.held_seek and #seeks_after(start) == 1, 'cancelled drag fired')
+    set_x(.24); keys.MBTN_LEFT({event = 'press'})
+    assert(#seeks_after(start) == 2, 'synthetic click must also seek only once')
+    props['time-pos'] = 9118.25
+    messages['event:playback-restart']()
+    assert(api.state.held_seek, 'stale forward restart stole a backward seek')
+    props['time-pos'] = 2404.77
+    messages['event:playback-restart']()
+    assert(api.state.held_seek, 'clock reclaimed the thumb before reaching the target')
+    observers['time-pos']('', 2404.81)
+    assert(not api.state.held_seek, 'clock did not catch a backward release')
+    set_x(.4); keys.MBTN_LEFT({event = 'press'})
+    messages['fastio-reset']()
+    assert(not api.state.held_seek, 'old media retained the thumb')
+    print('PASS one exact seek on release, long hold, delayed landing, reverse seek, cancellation and reset')
+end
+
+do
+    player_fixture()
+    props['track-list'] = {
+        {type = 'sub', id = 1, lang = 'en', title = 'SDH'}, {type = 'sub', id = 2, lang = 'te'},
+        {type = 'sub', id = 3, lang = 'hi'}, {type = 'sub', id = 4, lang = 'de'},
+        {type = 'audio', id = 5, lang = 'en', ['demux-channel-count'] = 8},
+        {type = 'audio', id = 6, lang = 'te', ['demux-channel-count'] = 6},
+        {type = 'audio', id = 7, lang = 'hi', ['demux-channel-count'] = 2},
+        {type = 'audio', id = 8, lang = 'fr', ['demux-channel-count'] = 2},
+    }
+    props['user-data/fastio-subs-only'] = "0"
+    props.sid, props.aid, props['audio-delay'], props['audio-channels'] = 1, 6, 0, '5.1,stereo,mono'
+    hit_button(api.state.rects.sub)
+    assert(api.state.menu == 'sub' and api.overlay.data:find('More tracks', 1, true))
+    capture_panel('tracks-sub')
+    hit_button(api.state.menu_rects[7])
+    assert(api.state.track_page == 1 and api.overlay.data:find('German', 1, true))
+    hit_button(api.state.menu_rects[2])
+    assert(api.state.menu == 'audio' and api.overlay.data:find('Audio sync', 1, true))
+    capture_panel('tracks-audio')
+    local buttons = api.state.menu_rects
+    local one, two = buttons[#buttons - 1], buttons[#buttons - 2]
+    hit_button(one.x > two.x and one or two)
+    assert(props['audio-delay'] == .05 and props.sid == 1 and props.aid == 6)
+    hit_button(api.state.menu_rects[#api.state.menu_rects])
+    assert(props['audio-channels'] == 'stereo,mono')
+    hit_button(api.state.menu_rects[#api.state.menu_rects])
+    assert(props['audio-channels'] == '5.1,stereo,mono')
+    keys.ESC(); hit_button(api.state.rects.speed); keys.ESC(); hit_button(api.state.rects.sub)
+    assert(api.state.menu == 'audio', 'opened the wrong tab after closing the speed menu')
+    keys.ESC()
+    print('PASS one track button, paged subtitles, audio sync, reversible downmix and remembered tab')
+end
+
+do
+    player_fixture()
+    props['user-data/fastio-next'] = nil
+    api.state.duration, api.state.time_pos = 2940, 2915
+    props['chapter-list'] = {{time = 2910, title = 'Credits'}}
+    messages['fastio-meta']('Severance\nSeason 2 · Episode 2')
+    messages['fastio-options']('1|1|1|1|1|0')
+    messages['fastio-skip']('2910|2940|Outro')
+    local token = 'fixture-card'
+    local common = '0.99\nS2E3\nWho Is Alive?\n' .. token
+    local art = '\n/fixture-up-next.bgra\n160\n90'
+    messages['fastio-next'](common)
+    assert(props['user-data/fastio-next-still'] == '160x90|' .. token)
+    assert(not api.state.rects.nextStill and api.state.rects.next_card.w == 210)
+    messages['fastio-next'](common .. art)
+    local card = api.state.rects.next_card
+    assert(card.x + card.w == 1408 and card.y + card.h < api.state.rects.seek.y)
+    assert(api.state.rects.nextStill and commands[#commands][1] == 'overlay-add' and commands[#commands][2] == 7)
+    assert(api.overlay.data:find('}Up next · S2 E3\n', 1, true) and api.overlay.data:find('Play now  5', 1, true),
+        'card needs only the episode code, title and compact countdown')
+    capture_panel('up-next')
+    local function tick(dt)
+        api.state.time_pos = api.state.time_pos + dt
+        now = now + dt
+        api.tick()
+    end
+    for _ = 1, 2 do tick(1) end
+    assert(api.state.next_waited == 2 and not api.state.rects.skip, 'credits skipped past the card')
+    messages['fastio-next'](common:gsub('Who Is Alive%?', 'The Grim Barbarity of Optics and Design, or What the Severed Floor Was Told About the Retreat') .. art)
+    assert(api.state.next_waited == 2 and api.overlay.data:find('…', 1, true))
+    capture_panel('up-next-long')
+    api.state.pause = true; tick(1); api.state.pause = false
+    api.state.buffering_since = now; tick(1); api.state.buffering_since = nil
+    api.state.menu = 'audio'; tick(1); api.state.menu = nil
+    assert(not api.state.next_still_key, 'bitmap stayed above a menu')
+    observers['user-data/fastio-pip']('', '1')
+    tick(1)
+    assert(not api.state.next_still_key)
+    observers['user-data/fastio-pip']('', '0')
+    api.tick()
+    assert(api.state.next_waited == 2 and not props['user-data/fastio-next'])
+    tick(1); tick(1); tick(0.9)
+    assert(not props['user-data/fastio-next'], 'auto-advance before five seconds')
+    tick(0.11)
+    assert(props['user-data/fastio-next'] == 'play|' .. token, 'autoplay countdown did not fire')
+    assert(not api.state.next_still_key)
+    props['user-data/fastio-next'] = nil
+    messages['fastio-next'](common .. art)
+    tick(1)
+    assert(not props['user-data/fastio-next'] and not api.state.rects.nextPlay, 'duplicate advance')
+    messages['fastio-options']('0|0|0|0|0|0')
+    messages['fastio-next']('0.99\nS2E4\nWoe’s Hollow\nmanual' .. art)
+    for _ = 1, 6 do tick(1) end
+    assert(not props['user-data/fastio-next'] and api.overlay.data:match('}Play now$'))
+    hit_button(api.state.rects.nextStill)
+    assert(props['user-data/fastio-next'] == 'play|manual')
+    messages['fastio-reset']()
+    assert(not api.state.next_still_key and not api.state.rects.nextPlay)
+    print('PASS cached Up next bitmap, metadata, two-line title, five playback seconds, pause, menus, PiP, manual and reset')
+end
+
+do
+    for _, size in ipairs({{390,844}, {640,360}, {800,450}, {1024,576}, {1440,900}, {2880,1800}, {3440,1440}}) do
+        player_fixture()
+        props['osd-dimensions'] = {w = size[1], h = size[2]}
+        api.render()
+        local state, rects = api.state, api.state.rects
+        props['mouse-pos'] = {x = state.seek.x + state.seek.w * 0.58, y = rects.seek.y + rects.seek.h / 2}
+        api.render()
+        local request = assert(state.scene_request, 'lost preview after rounding at ' .. size[1] .. 'px')
+        assert(request.w <= 320 and request.h <= 180 and api.overlay.data:find('The Worm Ride', 1, true))
+        assert(disjoint(rects.fwd10, rects.vol) and disjoint(rects.vol, rects.sub))
+        props['mouse-pos'] = nil
+        state.menu = "sub"
+        api.render()
+        assert(state.menu_panel.y + state.menu_panel.h < rects.seek.y, 'track panel overlaps the rail')
+    end
+    print('PASS compact, wide and Retina preview geometry')
+end
+
+do
+    local area, enabled, edits = nil, false, 0
+    mp.set_mouse_area = function(x, y, right, bottom, name)
+        assert(name == "fastio-scrub-area")
+        area, edits = {x = x, y = y, right = right, bottom = bottom}, edits + 1
+    end
+    mp.enable_key_bindings = function(name, flags)
+        assert(name == "fastio-scrub-area" and flags == "allow-hide-cursor")
+        enabled = true
+    end
+    mp.disable_key_bindings = function(name)
+        assert(name == "fastio-scrub-area")
+        enabled = false
+    end
+    player_fixture()
+    local rail = api.state.rects.seek
+    assert(enabled and area.x == rail.x and area.y == rail.y and area.right == rail.x + rail.w
+        and area.bottom == rail.y + rail.h, 'mpv window dragging can cancel a scrub')
+    api.render()
+    assert(edits == 1, 'unchanged mouse area republished')
+    observers['user-data/fastio-pip']('', '1')
+    assert(not enabled, 'PiP retained the seek mouse area')
+    observers['user-data/fastio-pip']('', '0')
+    assert(enabled and edits == 2)
+    now = now + 5; api.tick()
+    assert(not enabled, 'hidden controls still consumed window drags')
+    messages['fastio-reset']()
+    assert(not enabled, 'source replacement retained the old rail')
+    print('PASS mouse input reserved only on the visible rail')
+end

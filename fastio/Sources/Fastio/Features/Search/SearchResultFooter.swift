@@ -12,6 +12,7 @@ struct SearchResultFooter: View {
     let onFocusField: (() -> Void)?
     let onSelectRecent: ((String) -> Void)?
     let onDiscover: (() -> Void)?
+    let highlightedRecent: String?
     @ObservedObject private var history = SearchHistoryStore.shared
     @Environment(\.screenIsActive) private var active
 
@@ -42,7 +43,7 @@ struct SearchResultFooter: View {
     @ViewBuilder private var recent: some View {
         let hasSearches = history.enabled && (!history.visible.isEmpty || history.canUndoClear)
         if hasSearches, let onSelectRecent {
-            SearchRecentSearchesView(recents: history.visible, onSelect: onSelectRecent,
+            SearchRecentSearchesView(recents: history.visible, highlightedQuery: highlightedRecent, onSelect: onSelectRecent,
                                      onRemove: { history.remove($0) }, horizontalPadding: 0)
         }
         if empty && !loading {

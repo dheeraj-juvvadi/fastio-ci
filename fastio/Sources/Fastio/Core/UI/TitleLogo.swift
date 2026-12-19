@@ -13,6 +13,7 @@ struct TitleLogo: View {
     var box: CGSize
     var titleSize: CGFloat = 46
     var alignment: Alignment = .bottomLeading
+    var diskOnly = false
     @Environment(\.displayScale) private var displayScale
     @ObservedObject private var appearance = AppearanceStore.shared
     private var requestedLogo: String? { appearance.settings.titleDisplay.artwork(logo) }
@@ -63,8 +64,12 @@ struct TitleLogo: View {
         if loadedURL == logo, prepared != nil { return }
         prepared = nil
         failed = false
-        let source = await ImagePipeline.shared.imageBox(
-            for: url, targetSize: CGSize(width: box.width * 1.4, height: box.height), scale: displayScale)
+        let target = CGSize(width: box.width * 1.4, height: box.height)
+        let source = if diskOnly {
+            await ImagePipeline.shared.diskArtwork(for: url, targetSize: target, scale: displayScale)
+        } else {
+            await ImagePipeline.shared.imageBox(for: url, targetSize: target, scale: displayScale)
+        }
         guard !Task.isCancelled else { return }
         guard let source else { failed = true; return }
         let result = await Task.detached(priority: .userInitiated) { Self.prepare(source.image) }.value

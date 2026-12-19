@@ -37,6 +37,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var explainingFailure = false
     private var opened = false
     private var nextAction = UpNextAction()
+    private let nextCard = UpNextStill.Card()
     private var firstFrame = false
     private var startupProgress = PlaybackStartupProgress()
     private var truncatedEnd = false
@@ -50,7 +51,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var lastRecoveryPoll = -Double.infinity
     private var position: Double
     private var duration: Double
-    private var lastPersisted = Date.distantPast
+    private lazy var scrobble = PlaybackScrobbleSession(
+        identity: identity, profileID: profileID, sendToTrackers: hooks.events == nil
+    )
     private var reserveReport = PlaybackReserveReport()
     private var scenePreview = ScenePreview()
     private var previewClock = PreviewPlaybackClock()
@@ -78,7 +81,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var lastSceneProbe = -Double.infinity
     private var lastSceneReport = -Double.infinity
     private let sessionID = UUID()
-    private lazy var forYou = ForYouPlayback(identity: identity, session: sessionID)
+    private lazy var forYou = ForYouPlayback(identity: identity, session: sessionID, profileID: profileID)
     private let profileID: UUID?
     private var addonActivity = AddonPlayerActivity()
     private let torrentToken: UUID?
@@ -404,6 +407,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         case "time-pos":
             guard opened, let number = value as? Double, number.isFinite, number >= 0 else { return }
             position = number
+            if !switching { scrobble.observePosition(position) }
             if firstFrame && !paused && !buffering && !seeking && !switching {
                 previewClock.observe(number)
                 if sceneAwaitingReserve { updateSceneAdmission() }
@@ -424,6 +428,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             if opened { timeline?.record("mpv file loaded (demux ready)") }
         case "playback-restart":
             guard opened else { return }
+            if let landed = value as? Double, landed.isFinite, landed >= 0 { position = landed }
             markFirstFrame()
         case "eof-reached":
             // keep-open=yes pauses on the final frame without end-file.
@@ -440,7 +445,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             previewClock = PreviewPlaybackClock()
             updateSceneAdmission()
             forwardState(force: true)
-            if paused { clearRecovery(); persist() }
+            if paused { clearRecovery() }
+            scrobble.pauseChanged(paused, duration: duration)
             if firstFrame && !switching { reportAddonPlaying(!paused) }
             syncLinkRenewal()
         case "paused-for-cache":
@@ -455,8 +461,12 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         case "seeking":
             let next = value as? Bool ?? false
             if next != seeking {
-                forYou?.seeking(next, position: position, duration: duration)
+                let eligible = !switching && !buffering && hooks.events == nil && Settings.shared.activeProfileID == profileID
+                let key = upgraded ? upgrade?.cacheKey : cacheKey
+                forYou?.seeking(next, position: position, duration: duration,
+                                source: eligible ? SeekAudioInput(url: currentURL, cacheKey: usesDirectPlayer ? nil : key) : nil)
                 seeking = next
+                if next && !switching { scrobble.beginSeek() }
                 previewClock = PreviewPlaybackClock()
                 reserveReport.seek(next)
                 updateSceneAdmission()
@@ -480,6 +490,13 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             }
         case "user-data/fastio-scene-preview":
             requestScenePreview(ScenePreviewRequest(value as? String))
+        case "user-data/fastio-next-still":
+            guard !nextAction.dismissed, Settings.shared.activeProfileID == profileID else { return }
+            nextCard.request(value as? String, session: sessionID, plan: identity.nextEpisode) { [weak self] in
+                guard let self, !self.stopped, !self.terminalFailure, !self.nextAction.dismissed,
+                      Settings.shared.activeProfileID == self.profileID else { return }
+                self.publishNextCard()
+            }
         case "user-data/fastio-next":
             if firstFrame, identity.nextEpisode != nil, Settings.shared.activeProfileID == profileID,
                nextAction.clicked(value as? String, session: sessionID) { onNext() }
@@ -894,6 +911,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
 
     private func markFirstFrame() {
         guard !stopped, !terminalFailure else { return }
+        scrobble.ready(position: position, duration: duration, paused: paused, reportSeek: !switching)
         if !firstFrame { timeline?.record("mpv playback restart (decoder ready)") }
         if switching { finishSwitch() }
         recovery.reset()
@@ -1120,10 +1138,13 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             .compactMap { $0 }.joined(separator: " · ")
         mpv?.scriptMessage("fastio-meta", identity.title + "\n" + subtitle)
         guard duration > 0 else { return }
-        let times = stride(from: 0.0, to: duration, by: 60).prefix(10000).map { $0 }
-        mpv?.scriptMessage("fastio-grid", times.map { String(format: "%.0f", $0) }.joined(separator: ","))
-        mpv?.scriptMessage("fastio-next", identity.nextEpisode?.oscPayload(duration: duration,
-            preferences: Settings.shared.playback.upNext, session: sessionID) ?? "")
+        publishNextCard()
+    }
+
+    private func publishNextCard() {
+        let metadata = identity.nextEpisode?.oscPayload(duration: duration,
+            preferences: Settings.shared.playback.upNext, session: sessionID) ?? ""
+        mpv?.scriptMessage("fastio-next", nextCard.payload(metadata))
     }
 
     private func startHeartbeat() {
@@ -1165,7 +1186,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                     let stats = hidden ? nil : await TorrentEngine.shared.status(token: torrentToken)
                     mpv?.scriptMessage("fastio-peer-stats", stats ?? "")
                 }
-                if !paused, Date().timeIntervalSince(lastPersisted) >= 10 { persist() }
+                if !switching, !buffering { scrobble.progress(duration: duration) }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
@@ -1235,14 +1256,14 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         persist()
     }
 
+    private var reachedEnd: Bool { duration > 0 && !truncatedEnd && position >= duration - 5 }
+
     private func persist() {
-        guard firstFrame, duration > 0, position >= WatchHistory.progressStoreThresholdSeconds else { return }
-        guard Settings.shared.activeProfileID == profileID else { return }
-        lastPersisted = Date()
-        WatchHistory.shared.recordPlayback(itemID: identity.itemID, mediaType: identity.mediaType,
-            title: identity.title, poster: identity.poster, position: position, duration: duration,
-            season: identity.season, episode: identity.episode,
-            isEnded: !truncatedEnd && position >= duration - 5)
+        scrobble.flush(duration: duration, isEnded: reachedEnd)
+    }
+
+    private func finishTracking() {
+        scrobble.stop(duration: duration, isEnded: reachedEnd)
     }
 
     private func reportAddonPlaying(_ playing: Bool?) {
@@ -1260,10 +1281,11 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         guard !stopped else { return }
         forYou?.end(.quit, position: position, duration: duration)
         outputDelay = nil
+        nextCard.clear()
         stopped = true
         releaseScenePreviews()
         reportAddonPlaying(nil)
-        persist()
+        finishTracking()
         startupTask?.cancel()
         startupDeadline?.cancel()
         upgradeTask?.cancel()
@@ -1306,7 +1328,6 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         guard !stopped, !terminalFailure else { return }
         forYou?.end(truncatedEnd ? .badCopy : .networkError, position: position, duration: duration)
         terminalFailure = true
-        persist()
         mpv?.scriptMessage("fastio-status", "failed\n" + message)
         stop()
         onState(.failed(message))

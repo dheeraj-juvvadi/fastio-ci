@@ -29,21 +29,6 @@ extension LibraryScreen {
         } : remote.identity == sourceIdentity ? remote.snapshot?.lists ?? [] : []
     }
 
-    var filteredItems: [LibraryItem] {
-        sourceItems.filter { item in
-            let isWatched = watchedOverrides[item.displayKey] ??
-                (watched.isPosterWatched(id: item.id, type: item.type)
-                 || (source != .local && remote.snapshot?.watchedKeys.contains(item.displayKey) == true))
-            return (selectedType == nil || item.type == selectedType) && filters.includes(item, isWatched: isWatched)
-        }
-    }
-
-    var sourceSections: [LibrarySection] {
-        Dictionary(grouping: filteredItems, by: \.type).map { type, items in
-            LibrarySection(type: type, displayTitle: libraryDisplayTitle(type), items: items)
-        }.sorted { $0.displayTitle < $1.displayTitle }
-    }
-
     var sourceControls: some View {
         LibraryFilterChip(title: "Library source and lists", label: source.rawValue) {
             ForEach(LibrarySource.allCases) { candidate in
@@ -172,7 +157,7 @@ extension LibraryScreen {
             .frame(maxWidth: .infinity, minHeight: 320)
             .padding(.horizontal, horizontalPadding)
         } else {
-            if remote.loading {
+            if remote.loading || remote.identity != sourceIdentity {
                 libraryLoadingGrid
             } else if remote.error != nil {
                 VStack(spacing: 16) {
@@ -184,7 +169,7 @@ extension LibraryScreen {
             } else {
                 if let expandedSection { sectionGrid(expandedSection) } else { savedContent }
             }
-            if let date = remote.snapshot?.fetchedAt, date != .distantPast {
+            if remote.identity == sourceIdentity, let date = remote.snapshot?.fetchedAt, date != .distantPast {
                 Text("Last fetched \(date.formatted()) · Use Manage lists for MDBList static list changes; poster actions update this profile.")
                     .font(FFont.caption).foregroundStyle(Theme.ink3)
                     .padding(.horizontal, horizontalPadding)

@@ -281,9 +281,9 @@ struct TMDB {
         return try autoreleasepool { try Self.detailBatch(json(payload), id: id) }
     }
 
-    private static func detailBatch(_ raw: JSON, id: TitleID) -> (Title, [Title], [Community])? {
+    static func detailBatch(_ raw: JSON, id: TitleID) -> (Title, [Title], [Community])? {
         let movie = id.kind == .movie
-        guard var title = Self.title(raw, kind: id.kind) else { return nil }
+        guard var title = Self.title(raw, kind: id.kind), title.id == id else { return nil }
         let credits = (raw[movie ? "credits" : "aggregate_credits"] as? JSON) ?? [:]
         title.credits = Self.credits(credits, companies: raw["production_companies"] as? [JSON] ?? [])
         let tags = raw["keywords"] as? JSON
@@ -307,7 +307,16 @@ struct TMDB {
             let episode = raw["next_episode_to_air"] as? JSON
             title.nextEpisode = parseDate(episode?["air_date"] as? String)
             title.nextSeason = episode?["season_number"] as? Int
-            title.lastSeason = (raw["last_episode_to_air"] as? JSON)?["season_number"] as? Int
+            let aired = raw["last_episode_to_air"] as? JSON
+            title.lastSeason = aired?["season_number"] as? Int
+            if let season = title.lastSeason, season > 0, let number = aired?["episode_number"] as? Int,
+               number > 0, let date = parseDate(aired?["air_date"] as? String) {
+                let previous = (raw["seasons"] as? [JSON])?.first { $0["season_number"] as? Int == season - 1 }
+                let episodeID = (aired?["id"] as? Int).flatMap { $0 > 0 ? String($0) : nil }
+                title.lastAiredEpisode = SpotlightEpisode(season: season, episode: number, released: date,
+                    id: episodeID, still: aired?["still_path"] as? String,
+                    previousSeasonCount: previous?["episode_count"] as? Int)
+            }
             title.totalSeasons = raw["number_of_seasons"] as? Int
         }
         title.detailed = true
@@ -330,6 +339,7 @@ struct TMDB {
         result.origin = (row["origin_country"] as? [String])
             ?? (row["production_countries"] as? [JSON] ?? []).compactMap { $0["iso_3166_1"] as? String }
         result.release = parseDate((row["release_date"] ?? row["first_air_date"]) as? String)
+        if result.release != nil { result.releaseIsYearOnly = false }
         result.genres = (row["genres"] as? [JSON])?.compactMap { $0["name"] as? String }
             ?? (row["genre_ids"] as? [Int] ?? []).compactMap { genres[$0] }
         result.overview = row["overview"] as? String ?? ""
@@ -341,6 +351,12 @@ struct TMDB {
         result.runtime = row["runtime"] as? Int ?? (row["episode_run_time"] as? [Int])?.first
         result.poster = row["poster_path"] as? String
         result.backdrop = row["backdrop_path"] as? String
+        // Only title imagery in an already supplied response. Company and network
+        // logos belong to other entities and must never stand in for title art.
+        let logos = (row["images"] as? JSON)?["logos"] as? [JSON] ?? []
+        let preferred = logos.first { $0["iso_639_1"] as? String == result.language }
+            ?? logos.first { $0["iso_639_1"] as? String == "en" } ?? logos.first
+        result.logo = preferred?["file_path"] as? String ?? row["logo_path"] as? String
         result.anime = result.language == "ja" && result.genres.contains("Animation")
         return result
     }

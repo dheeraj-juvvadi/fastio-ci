@@ -56,6 +56,45 @@ struct LiveTVGuideCell: Equatable, Sendable {
     let width: CGFloat
 
     func isCurrent(at now: Date) -> Bool { programme.start <= now && now < programme.stop }
+
+    /// Leave 2 pt on either side of a programme, even at the window edges.
+    var frame: CGRect { CGRect(x: x + 2, y: 4, width: max(0, width - 4), height: 36) }
+
+    func progressWidth(nowX: CGFloat) -> CGFloat {
+        min(frame.width, max(0, nowX.rounded() - frame.minX))
+    }
+
+    /// Reserve room for the entire start time before truncating a long title.
+    func titleFrame(size: CGSize, timeWidth: CGFloat?) -> CGRect {
+        let available = max(0, frame.width - 20 - (timeWidth.map { $0 + 8 } ?? 0))
+        return CGRect(x: frame.minX + 10, y: frame.midY - size.height / 2,
+                      width: min(available, size.width.rounded(.up)), height: size.height)
+    }
+}
+
+/// Position the localized clock first, then admit half-hour labels from
+/// left to right. Only the label shifts at a viewport edge, never the line.
+struct LiveTVRulerLayout {
+    static let spacing: CGFloat = 12
+    let width: CGFloat
+    let now: ClosedRange<CGFloat>?
+    private var nextX: CGFloat = 0
+
+    init(width: CGFloat, nowX: CGFloat?, nowWidth: CGFloat) {
+        self.width = width
+        now = nowX.map { x in
+            let left = max(0, min(width - nowWidth, x - nowWidth / 2))
+            return left...(left + nowWidth)
+        }
+    }
+
+    mutating func placeTick(at x: CGFloat, labelWidth: CGFloat) -> Bool {
+        let end = x + labelWidth
+        guard x >= nextX, end <= width else { return false }
+        if let now, x < now.upperBound + Self.spacing, end + Self.spacing > now.lowerBound { return false }
+        nextX = end + Self.spacing
+        return true
+    }
 }
 
 /// The rows a virtualized list must build: the viewport plus overscan.

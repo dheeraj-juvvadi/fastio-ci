@@ -84,6 +84,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     private var eventMonitoring = false
     private var reserveReport = PlaybackReserveReport()
     private var nextAction = UpNextAction()
+    private let nextCard = UpNextStill.Card()
     private var firstFrame = false
     private var opened = false
     private var switching = false
@@ -97,9 +98,11 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     private var buffering = false
     private var position: Double
     private var duration: Double
-    private var lastPersisted = Date.distantPast
+    private lazy var scrobble = PlaybackScrobbleSession(
+        identity: identity, profileID: profileID, sendToTrackers: hooks.events == nil
+    )
     private let sessionID = UUID()
-    private lazy var forYou = ForYouPlayback(identity: identity, session: sessionID)
+    private lazy var forYou = ForYouPlayback(identity: identity, session: sessionID, profileID: profileID)
     /// Profile that started this session. A late tick or teardown write after
     /// a profile switch must not land in the new profile's history file.
     private var addonActivity = AddonPlayerActivity()
@@ -252,6 +255,9 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         }
         for (name, value) in properties { ipc?.command(["set_property", name, value]) }
         attachTrackSelector()
+        if identity.nextEpisode != nil {
+            ipc?.command(["observe_property", 8103, "user-data/fastio-next-still"])
+        }
         ipc?.command(["set_property", "http-header-fields", requestHeaders.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }])
         // Open the player window at spawn, not at the first frame: `immediate`
         // makes mpv create the window while the stream is still being opened,
@@ -383,24 +389,34 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         guard !terminalFailure else { return }
         switch name {
         case "playback-time", "time-pos":
-            if opened, let number, number.isFinite, number >= 0 { position = number; observeLocalSkip() }
+            if opened, let number, number.isFinite, number >= 0 {
+                position = number
+                if !switching { scrobble.observePosition(position) }
+                observeLocalSkip()
+            }
         case "demuxer-cache-duration":
             reserveReport.observe(number)
         case "seeking":
             if let flag, flag != reserveReport.seeking {
-                forYou?.seeking(flag, position: position, duration: duration)
+                let eligible = !switching && !buffering && hooks.events == nil && Settings.shared.activeProfileID == profileID
+                forYou?.seeking(flag, position: position, duration: duration,
+                                source: eligible ? SeekAudioInput(url: currentURL, cacheKey: usesDirectPlayer ? nil : cacheKey) : nil)
                 reserveReport.seek(flag)
+                if flag && !switching { scrobble.beginSeek() }
                 forwardState(force: true)
             }
         case "duration":
             if opened, let number, number.isFinite, number > 0 { duration = number; durationKnown = true; pushMetadata() }
-        case "playback-restart": markFirstFrame()
+        case "playback-restart":
+            if let number, number.isFinite, number >= 0 { position = number }
+            markFirstFrame()
         case "speed":
             if let number, number.isFinite, number > 0 { playbackRate = number }
         case "pause":
-            paused = flag ?? false
+            guard let next = flag, next != paused else { return }
+            paused = next
+            scrobble.pauseChanged(paused, duration: duration)
             forwardState(force: true)
-            if paused { persist() }
             if firstFrame && !switching { reportAddonPlaying(!paused) }
         case "paused-for-cache":
             buffering = flag ?? false
@@ -419,6 +435,13 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
                                    counts: trackSelector?.classifiesChanges != true)
         case "user-data/fastio-osc-visible":
             if let poller = cachePoller { Task { await poller.setVisible(flag ?? false) } }
+        case "user-data/fastio-next-still":
+            guard !nextAction.dismissed, Settings.shared.activeProfileID == profileID else { return }
+            nextCard.request(text, session: sessionID, plan: identity.nextEpisode) { [weak self] in
+                guard let self, !self.stopped, !self.terminalFailure, !self.nextAction.dismissed,
+                      Settings.shared.activeProfileID == self.profileID else { return }
+                self.publishNextCard()
+            }
         case "user-data/fastio-next":
             if firstFrame, identity.nextEpisode != nil, Settings.shared.activeProfileID == profileID,
                nextAction.clicked(text, session: sessionID) { onNext() }
@@ -450,7 +473,8 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     }
 
     private func markFirstFrame() {
-        guard !stopped, !terminalFailure else { return }
+        guard opened, !stopped, !terminalFailure else { return }
+        scrobble.ready(position: position, duration: duration, paused: paused, reportSeek: !switching)
         if !firstFrame { timeline?.record("first frame") }
         firstFrame = true
         forYou?.start(position: position, duration: duration)
@@ -469,10 +493,13 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         let subtitle = [identity.season.map { "Season \($0)" }, identity.episode.map { "Episode \($0)" }]
             .compactMap { $0 }.joined(separator: " · ")
         ipc?.scriptMessage("fastio-meta", identity.title + "\n" + subtitle)
-        let times = stride(from: 0.0, to: duration, by: 60).prefix(10000).map { $0 }
-        ipc?.scriptMessage("fastio-grid", times.map { String(format: "%.0f", $0) }.joined(separator: ","))
-        ipc?.scriptMessage("fastio-next", identity.nextEpisode?.oscPayload(duration: duration,
-            preferences: Settings.shared.playback.upNext, session: sessionID) ?? "")
+        publishNextCard()
+    }
+
+    private func publishNextCard() {
+        let metadata = identity.nextEpisode?.oscPayload(duration: duration,
+            preferences: Settings.shared.playback.upNext, session: sessionID) ?? ""
+        ipc?.scriptMessage("fastio-next", nextCard.payload(metadata))
     }
 
     private func forwardState(force: Bool = false) {
@@ -497,7 +524,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
                     poster: self.identity.poster, season: self.identity.season, episode: self.identity.episode,
                     position: self.position, duration: self.duration, paused: self.paused, buffering: self.buffering,
                     readySource: self.firstFrame && !self.switching && !self.terminalFailure ? self.identity.sourceAttempt : nil))
-                if !self.paused, Date().timeIntervalSince(self.lastPersisted) >= 10 { self.persist() }
+                if !self.switching, !self.buffering { self.scrobble.progress(duration: self.duration) }
                 self.syncRenewal()
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
@@ -527,13 +554,14 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         persist()
     }
 
+    private var reachedEnd: Bool { duration > 0 && !truncatedEnd && position >= duration - 5 }
+
     private func persist() {
-        guard duration > 0, position >= WatchHistory.progressStoreThresholdSeconds else { return }
-        guard Settings.shared.activeProfileID == profileID else { return }
-        lastPersisted = Date()
-        WatchHistory.shared.recordPlayback(itemID: identity.itemID, mediaType: identity.mediaType,
-            title: identity.title, poster: identity.poster, position: position, duration: duration,
-            season: identity.season, episode: identity.episode, isEnded: !truncatedEnd && position >= duration - 5)
+        scrobble.flush(duration: duration, isEnded: reachedEnd)
+    }
+
+    private func finishTracking() {
+        scrobble.stop(duration: duration, isEnded: reachedEnd)
     }
 
     private func reportAddonPlaying(_ playing: Bool?) {
@@ -551,9 +579,10 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         guard !stopped else { return }
         forYou?.end(.quit, position: position, duration: duration)
         outputDelay = nil
+        nextCard.clear()
         stopped = true
         reportAddonPlaying(nil)
-        persist()
+        finishTracking()
         startupTask?.cancel()
         eventsTask?.cancel()
         heartbeat?.cancel()
@@ -606,7 +635,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         guard !stopped, !terminalFailure else { return }
         forYou?.end(truncatedEnd ? .badCopy : .networkError, position: position, duration: duration)
         terminalFailure = true
-        persist()
+        finishTracking()
         ipc?.scriptMessage("fastio-status", "failed\n" + message)
         onState(.failed(message))
         heartbeat?.cancel()
@@ -617,7 +646,6 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     private func recover(invalidate: Bool = true) {
         guard !stopped, !terminalFailure, recoveryTask == nil else { return }
         if usesDirectPlayer {
-            persist()
             fail("The source stopped responding. Refresh its streams or check its connection, then retry.")
             return
         }

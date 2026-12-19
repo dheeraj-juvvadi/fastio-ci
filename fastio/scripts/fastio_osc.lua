@@ -16,6 +16,8 @@ local LABEL = "D6DBDE"
 local FONT = "JetBrains Sans"
 local HIDE_DELAY = 2.5
 local SCENE_ID = 8
+local NEXT_STILL_ID = 7
+local NEXT_COUNTDOWN_S = 5
 local SCENE_FADE_S = 0.040
 local CHROME_FADE_S = 0.20
 local SEEK_FEEDBACK_S = 0.65
@@ -83,6 +85,8 @@ local state = {
     recovery_kind = nil,
     retry_number = 0,
     next_shown = nil,
+    next_waited = 0,
+    track_tab = "sub",
     next = nil,
     next_dismissed = false,
     info_open = false,
@@ -252,8 +256,7 @@ local function layout(w, h)
         seek_w = dock_w,
         seek_cy = dock_y + 12 * s,
         seek_y = dock_y + 9.5 * s,
-        seek_th = 5 * s,
-        knob_r = 7 * s,
+        seek_th = 3 * s,
         -- Panels, cards and pills sit above the dock's top edge.
         row_y = dock_y,
         btn_y = dock_y + 30 * s,
@@ -337,7 +340,7 @@ local function active_skip()
 end
 
 local function maybe_auto_skip()
-    if not CONFIG.skip_enabled then return end
+    if not CONFIG.skip_enabled or drag_active or state.held_seek or state.seeking then return end
     local seg = active_skip()
     if not seg then return end
     local key = string.format("%.2f", seg.start_t)
@@ -345,7 +348,12 @@ local function maybe_auto_skip()
     local allowed = (seg.label == "Intro" and CONFIG.skip_intro)
         or (seg.label == "Recap" and CONFIG.skip_recap)
         or (seg.label == "Outro" and CONFIG.skip_outro)
-    if seg.label == "Outro" and not state.next then allowed = false end
+    -- Closing credits belong to the viewer's Up next choice. Seeking to
+    -- EOF here would bypass the countdown and undo a deliberate dismissal.
+    if seg.label == "Outro" then
+        local dur = state.duration or 0
+        if not state.next or (seg.start_t >= dur * 0.5 and seg.end_t >= dur - 30) then allowed = false end
+    end
     if not allowed then return end
     state.auto_done[key] = true
     mp.commandv("seek", string.format("%.3f", seg.end_t), "absolute+exact")
@@ -367,15 +375,60 @@ local function next_due(dur)
     return due
 end
 
+local function drop_next_still()
+    if state.next_still_key then
+        mp.commandv("overlay-remove", NEXT_STILL_ID)
+        state.next_still_key = nil
+    end
+end
+
+local function reset_countdown()
+    state.next_shown, state.next_waited, state.next_tick_at, state.next_last_pos = nil, 0, nil, nil
+    state.next_running = false
+end
+
+local function card_visible()
+    return state.next and state.next_shown and not state.next_dismissed and state.first_frame
+        and not (state.buffering_since or state.menu or state.info_open or state.cache_open
+            or state.server_status or state.pip or state.seeking or drag_active or state.held_seek)
+end
+
+local function next_counting()
+    return card_visible() and CONFIG.autoplay_next and not state.pause
+end
+
 local function show_up_next()
-    if not state.next or state.next_dismissed or not state.first_frame or state.buffering_since
-        or state.pause then return end
+    if not state.next or state.next_dismissed or not state.first_frame then return end
     local dur, pos = state.duration or 0, state.time_pos or 0
-    if dur <= 0 or pos < next_due(dur) then state.next_shown = nil; return end
+    if dur <= 0 or pos < next_due(dur) then reset_countdown(); return end
+    local now = mp.get_time()
     if not state.next_shown then
-        state.next_shown = mp.get_time()
-        state.visible = true
-        state.last_activity = state.next_shown
+        if state.pause or state.buffering_since or state.pip or state.seeking or drag_active or state.held_seek then return end
+        state.next_shown, state.next_waited = now, 0
+        state.visible, state.last_activity = true, now
+    end
+    if not next_counting() then
+        state.next_tick_at, state.next_last_pos, state.next_running = nil, nil, false
+        return
+    end
+    -- A stalled clock, suspended computer or a jump into the credits cannot
+    -- consume the viewer's five seconds. Only count uninterrupted playback.
+    state.next_running = false
+    if state.next_tick_at then
+        local elapsed = now - state.next_tick_at
+        local advanced = pos - state.next_last_pos
+        if elapsed > 0 and elapsed <= 1.5 and advanced > 0 and advanced <= elapsed * state.speed + 0.5 then
+            state.next_waited = state.next_waited + elapsed
+            state.next_running = true
+            if chrome_motion.timer and not state.reduce_motion and not chrome_motion.timer:is_enabled() then
+                chrome_motion.timer:resume()
+            end
+        end
+    end
+    state.next_tick_at, state.next_last_pos = now, pos
+    if state.next_waited >= NEXT_COUNTDOWN_S then
+        state.next_dismissed = true
+        mp.set_property("user-data/fastio-next", "play|" .. state.next.session)
     end
 end
 
@@ -683,12 +736,12 @@ local function publish_native_menu()
     if w <= 0 or h <= 0 then return end
     local L = layout(w, h)
     local rects = state.rects or {}
-    local edge = (state.menu == "speed") and rects.speed or rects.audio
+    local edge = (state.menu == "speed") and rects.speed or nil
     local json = utils.format_json({
         session = menu_session,
-        kind = state.menu,
-        origin = frac_rect(rects[state.menu] or rects.sub),
-        right = edge and (edge.x + edge.w + 8 * L.s) / w or 0.97,
+        kind = state.menu == "speed" and "speed" or "tracks",
+        origin = frac_rect(edge or rects.sub),
+        right = edge and (edge.x + edge.w + 8 * L.s) / w or (L.dock_x + L.dock_w) / w,
         bottom = (L.dock_y - 10 * L.s) / h,
         secondaryID = mp.get_property("secondary-sid"),
         primaryHidden = mp.get_property("sub-visibility") == "no",
@@ -701,6 +754,8 @@ local function publish_native_menu()
         scale = mp.get_property_number("sub-scale") or 1,
         boxed = mp.get_property("sub-border-style") == "background-box",
         delay = mp.get_property_number("sub-delay") or 0,
+        audioDelay = mp.get_property_number("audio-delay") or 0,
+        audioChannels = mp.get_property("audio-channels"),
     })
     if json then mp.set_property("user-data/fastio-menu", json) end
 end
@@ -712,10 +767,11 @@ local function close_menu()
 end
 
 local function toggle_menu(kind)
+    if kind == "tracks" then kind = state.track_tab end
     if state.menu == kind then
         close_menu()
     else
-        state.menu = kind
+        state.menu, state.track_page = kind, nil
         state.menu_rects = {}
         menu_session = menu_session + 1
         publish_native_menu()
@@ -743,22 +799,40 @@ end
 
 -- MARK: menu panel (subtitles / audio / speed)
 
--- Dark glass panel above the button that opened it. Subtitles and audio
--- share a panel with tabs; the subtitle tab adds size, style and sync.
+-- Keep the active choice in the short list and page long lists without
+-- covering the transport. The native menu gets the complete list instead.
+local function track_page(entries, kind)
+    if kind == "speed" then return entries end
+    local lead = kind == "sub" and 4 or 3
+    if #entries <= lead then return entries end
+    local page = state.track_page or 0
+    local shown = {}
+    if page > 0 then
+        shown[1] = { text = "‹  Back", action = function() state.track_page = page - 1 end }
+        local first = (page - 1) * 5 + 1
+        for i = first, math.min(first + 4, #entries) do shown[#shown + 1] = entries[i] end
+        if first + 4 >= #entries then return shown end
+    else
+        for i = 1, lead do shown[i] = entries[i] end
+        for i = lead + 1, #entries do if entries[i].selected then shown[lead] = entries[i] end end
+    end
+    shown[#shown + 1] = {
+        text = page == 0 and ("More tracks  ·  " .. (#entries - lead) .. "  ›") or "Next tracks  ›",
+        action = function() state.track_page = page + 1 end,
+    }
+    return shown
+end
+
 local function draw_menu(L, push, anchor, mx, my)
     local s = L.s
     local kind = state.menu
-    local entries = menu_entries(kind)
+    local entries = track_page(menu_entries(kind), kind)
     local tabs = kind ~= "speed"
-    local footer = kind == "sub"
-    local pw = (kind == "speed" and 200 or 340) * s
+    local pw = (kind == "speed" and 200 or 360) * s
     local pad = 8 * s
-    local tab_h = tabs and 42 * s or 0
-    local rows_h = 0
-    for _, e in ipairs(entries) do
-        rows_h = rows_h + ((e.meta and e.meta ~= "") and 54 or 40) * s
-    end
-    local foot_h = footer and (14 + 3 * 38) * s or 0
+    local tab_h = tabs and 46 * s or 0
+    local rows_h = #entries * 44 * s
+    local foot_h = tabs and (14 + (kind == "audio" and 2 or 3) * 38) * s or 0
     local ph = pad * 2 + tab_h + rows_h + foot_h
     local right = anchor and (anchor.x + anchor.w + 8 * s) or (L.dock_x + L.dock_w)
     local px = clamp(right - pw, 8 * s, L.w - pw - 8 * s)
@@ -770,15 +844,15 @@ local function draw_menu(L, push, anchor, mx, my)
 
     if tabs then
         local tw = (pw - pad * 2) / 2
-        push(draw_shape(px + pad, y, pw - pad * 2, 34 * s, 10 * s, INK, "F2"))
+        push(draw_shape(px + pad, y, pw - pad * 2, 40 * s, 12 * s, INK, "F0"))
         for i, tab in ipairs({ { id = "sub", text = "Subtitles" }, { id = "audio", text = "Audio" } }) do
             local tx = px + pad + (i - 1) * tw
             local on = kind == tab.id
-            if on then push(draw_shape(tx + 3 * s, y + 3 * s, tw - 6 * s, 28 * s, 8 * s, INK, "DC")) end
-            push(text(L, tx + tw / 2, y + 17 * s, tab.text, 18 * s, on and INK or INK2, 5, true, false))
+            if on then push(draw_shape(tx + 4 * s, y + 4 * s, tw - 8 * s, 32 * s, 8 * s, INK, "DC")) end
+            push(text(L, tx + tw / 2, y + 20 * s, tab.text, 16 * s, on and INK or INK2, 5, true, false))
             local id = tab.id
             state.menu_rects[#state.menu_rects + 1] = {
-                x = tx, y = y, w = tw, h = 34 * s, action = function() state.menu = id end,
+                x = tx, y = y, w = tw, h = 40 * s, action = function() state.menu, state.track_tab, state.track_page = id, id, nil end,
             }
         end
         y = y + tab_h
@@ -786,26 +860,30 @@ local function draw_menu(L, push, anchor, mx, my)
 
     for _, e in ipairs(entries) do
         local two = e.meta and e.meta ~= ""
-        local rh = (two and 54 or 40) * s
-        local r = { x = px + pad, y = y, w = pw - pad * 2, h = rh - 2 * s, id = e.id }
+        local rh = 44 * s
+        local r = { x = px + pad, y = y, w = pw - pad * 2, h = rh - 2 * s, id = e.id, action = e.action }
         if e.selected then
-            push(draw_shape(r.x, r.y, r.w, r.h, 10 * s, ACCENT, "D2"))
-            push(check(r.x + 19 * s, r.y + r.h / 2, 18 * s, ACCENT))
-        elseif e.id ~= nil and hit(r) then
+            push(draw_shape(r.x, r.y, r.w, r.h, 10 * s, INK, "E4"))
+            push(check(r.x + 19 * s, r.y + r.h / 2, 18 * s, INK))
+        elseif (e.id ~= nil or e.action) and hit(r) then
             push(draw_shape(r.x, r.y, r.w, r.h, 10 * s, INK, "EC"))
         end
         local tx = r.x + 38 * s
-        if two then
-            push(text(L, tx, r.y + r.h / 2 + 1 * s, e.text, 19 * s, INK, 1, true, false))
-            push(text(L, tx, r.y + r.h / 2 + 3 * s, e.meta, 15 * s, INK2, 7, false, false))
+        local clip = string.format("{\\clip(%g,%g,%g,%g)}", tx, r.y, r.x + r.w - 10 * s, r.y + r.h)
+        if two and #e.text + #e.meta < 32 then
+            local title = text(L, tx, r.y + r.h / 2, e.text, 16 * s, INK, 4, true, false)
+            push(clip .. title .. string.format("{\\1c&H%s&\\b0\\fs%g}  %s", LABEL, 15 * s, ass_escape(e.meta)))
+        elseif two then
+            push(clip .. text(L, tx, r.y + r.h / 2 + s, e.text, 16 * s, INK, 1, true, false))
+            push(clip .. text(L, tx, r.y + r.h / 2 + 2 * s, e.meta, 14 * s, LABEL, 7, false, false))
         else
-            push(text(L, tx, r.y + r.h / 2, e.text, 19 * s, e.id ~= nil and INK or INK2, 4, true, false))
+            push(clip .. text(L, tx, r.y + r.h / 2, e.text, 16 * s, e.id ~= nil and INK or LABEL, 4, true, false))
         end
-        if e.id ~= nil then state.menu_rects[#state.menu_rects + 1] = r end
+        if e.id ~= nil or e.action then state.menu_rects[#state.menu_rects + 1] = r end
         y = y + rh
     end
 
-    if not footer then return end
+    if not tabs then return end
     push(draw_shape(px + pad + 4 * s, y + 6 * s, pw - pad * 2 - 8 * s, math.max(1, s), 0, INK, "E4"))
     y = y + 14 * s
     local scale = mp.get_property_number("sub-scale") or 1
@@ -818,17 +896,36 @@ local function draw_menu(L, push, anchor, mx, my)
                     { "L", near(1.25), function() set_sub_scale(1.25) end } } },
         { "Style", { { "Shadow", not boxed, function() set_sub_box(false) end },
                      { "Box", boxed, function() set_sub_box(true) end } } },
-        { "Sync", { { "−", false, function() nudge_sub_delay(-0.1) end },
-                    { string.format("%+.1f s", delay) },
+        { "Timing", { { "−", false, function() nudge_sub_delay(-0.1) end },
+                    { string.format("%.1f s", delay) },
                     { "+", false, function() nudge_sub_delay(0.1) end } } },
     }
+    if kind == "audio" then
+        local current = mp.get_property_number("audio-delay") or 0
+        local channels = mp.get_property("audio-channels") or "auto-safe"
+        local stereo = channels == "stereo" or channels == "stereo,mono"
+        local function nudge(step)
+            mp.set_property_number("audio-delay", clamp(current + step, -5, 5))
+        end
+        local function toggle()
+            if not stereo then state.previous_channels = channels end
+            mp.set_property("audio-channels", stereo and (state.previous_channels or "auto-safe") or "stereo,mono")
+        end
+        rows = {
+            { "Audio sync", { { "−", false, function() nudge(-0.05) end },
+                             { string.format("%.0f ms", current * 1000) },
+                             { "+", false, function() nudge(0.05) end } } },
+            { "Stereo downmix", { { stereo and "On" or "Off", stereo, toggle } } },
+        }
+    end
     for _, row in ipairs(rows) do
         local cy = y + 19 * s
-        push(text(L, px + pad + 10 * s, cy, row[1], 17 * s, INK2, 4, false, false))
+        push(text(L, px + pad + 38 * s, cy, row[1], 16 * s, LABEL, 4, false, false))
         local ox = px + pw - pad - 6 * s
         for i = #row[2], 1, -1 do
             local o = row[2][i]
-            local ow = math.max(34 * s, #o[1] * 9.5 * s + 18 * s)
+            local step = o[1] == "−" or o[1] == "+"
+            local ow = step and 26 * s or math.max(34 * s, #o[1] * 8 * s + 16 * s)
             ox = ox - ow
             local r = { x = ox, y = cy - 13 * s, w = ow, h = 26 * s, action = o[3] }
             local fg = INK
@@ -841,7 +938,7 @@ local function draw_menu(L, push, anchor, mx, my)
                 else
                     fg = INK2
                 end
-                push(draw_shape(r.x, r.y, r.w, r.h, 7 * s, INK, alpha))
+                push(draw_shape(r.x, r.y, r.w, r.h, r.h / 2, INK, alpha))
                 state.menu_rects[#state.menu_rects + 1] = r
             end
             push(text(L, r.x + r.w / 2, cy, o[1], 16 * s, fg, 5, true, false))
@@ -941,6 +1038,7 @@ local function dock_animating(now)
     local v = state.volume_motion
     return v.target > 0 or now - v.t0 < VOLUME_SLIDE_S
         or now < state.glide_until
+        or (state.next_running and not state.reduce_motion and next_counting())
         or (sweep.still and now < sweep.until_time)
         or (state.scene_image and not state.reduce_motion and now - state.scene_image.at < SCENE_FADE_S)
         or (state.press ~= nil and now < state.press.until_time)
@@ -1047,15 +1145,39 @@ local function place_scene(image, x, y, width, height, now)
     state.scene_overlay = key
 end
 
+-- mpv otherwise converts a held mouse button into a window drag when
+-- the pointer moves, issuing a cancelled release instead of a scrub.
+-- Reserve only the active rail and yield it when the dock is hidden.
+local seek_mouse_area
+local function set_seek_mouse_area(rect)
+    if not mp.set_mouse_area or not mp.enable_key_bindings or not mp.disable_key_bindings then return end
+    if not rect then
+        if seek_mouse_area then mp.disable_key_bindings("fastio-scrub-area") end
+        seek_mouse_area = nil
+        return
+    end
+    local area = seek_mouse_area
+    if area and area.x == rect.x and area.y == rect.y and area.w == rect.w and area.h == rect.h then return end
+    mp.set_mouse_area(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, "fastio-scrub-area")
+    if not area then mp.enable_key_bindings("fastio-scrub-area", "allow-hide-cursor") end
+    seek_mouse_area = rect
+end
+
 local function render()
     if not overlay then return end
     if state.pip then
+        set_seek_mouse_area(nil)
         if chrome_motion.timer then chrome_motion.timer:kill() end
         clear_scene()
+        drop_next_still()
         return
     end
     local now = mp.get_time()
-    if not state.visible then clear_scene() end
+    if not state.visible then
+        set_seek_mouse_area(nil)
+        clear_scene()
+        drop_next_still()
+    end
     if state.published_visible ~= state.visible then
         local motion = chrome_motion
         motion.from = chrome_opacity(now)
@@ -1139,7 +1261,8 @@ local function render()
 
 
     local dur = state.duration or 0
-    local pos = state.seek_preview or state.time_pos or 0
+    local seek_target = state.seek_preview or (state.held_seek and state.held_seek.target)
+    local pos = seek_target or state.time_pos or 0
     local frac = 0
     if dur > 0 then
         frac = clamp(pos / dur, 0, 1)
@@ -1147,81 +1270,48 @@ local function render()
 
     -- Seekbar. The played part fills the track itself, up to the knob.
     rects.seek = { x = L.seek_x - 10 * s, y = L.seek_cy - 18 * s, w = L.seek_w + 20 * s, h = 36 * s }
-    local hot_seek = hit(rects.seek) or state.seek_preview ~= nil
+    set_seek_mouse_area(state.visible and dur > 0 and rects.seek or nil)
+    local hovered = hit(rects.seek) and not (state.menu or state.info_open or state.cache_open or state.server_status)
+    local hot_seek = hovered or seek_target ~= nil
     local seek_grow = hover("seek", hot_seek)
-    local th = L.seek_th * (1 + 0.5 * seek_grow)
+    local th = L.seek_th + 2 * s * seek_grow
     local seek_y = L.seek_cy - th / 2
-    -- The same shade as the groups, so the bar survives a white frame.
-    push(draw_shape(L.seek_x - s, seek_y - s, L.seek_w + 2 * s, th + 2 * s, th / 2 + s, CANVAS, "70"))
-    push(draw_shape(L.seek_x, seek_y, L.seek_w, th, th / 2, INK, "B0"))
-    if dur > 0 then
-        for _, hot_pass in ipairs({ false, true }) do
-            for _, range in ipairs(cache_ranges()) do
-                local hot = range[3] == "hot" or range[3] == "ram"
-                if hot == hot_pass then
-                    local start = clamp(range[1] / dur, 0, 1)
-                    local finish = clamp(range[2] / dur, start, 1)
-                    push(draw_shape(L.seek_x + L.seek_w * start, seek_y,
-                        L.seek_w * (finish - start), th, th / 2, INK, hot and "A0" or "C0"))
-                end
-            end
-        end
-    end
+    -- The cache panel owns all buffer detail. Leave just one continuous rail.
+    push(draw_shape(L.seek_x, seek_y, L.seek_w, th, th / 2, WHITE, "BF"))
     if frac > 0 then
-        push(draw_shape(L.seek_x, seek_y, math.max(L.seek_w * frac, th), th, th / 2, INK, "00"))
+        push(draw_shape(L.seek_x, seek_y, math.max(L.seek_w * frac, th), th, th / 2, WHITE, "00"))
     end
-    -- Chapter gaps use read-only metadata; seek coordinates remain continuous.
-    if dur > 0 then
-        for _, chapter in ipairs(mp.get_property_native("chapter-list") or {}) do
-            local at = tonumber(chapter.time) or 0
-            if at > 0 and at < dur then
-                push(draw_shape(L.seek_x + L.seek_w * at / dur - s, seek_y, 2 * s, th, 0, CANVAS, "00"))
-            end
-        end
+    if hot_seek and dur > 0 then
+        push(draw_shape(L.seek_x + L.seek_w * frac - 2 * s, L.seek_cy - 8 * s, 4 * s, 16 * s, 2 * s, WHITE, "00"))
     end
-    local knob_r = L.knob_r * (1 + 0.25 * seek_grow)
-    push(string.format("{\\an7\\pos(%g,%g)\\bord0\\shad0\\1c&H%s&\\1a&H00&\\p1}%s{\\p0}",
-        L.seek_x + L.seek_w * frac - knob_r, L.seek_cy - knob_r, INK, circle(knob_r)))
-    local seek_target = state.seek_preview
-    if dur > 0 and (seek_target or hit(rects.seek)) then
-        local hovered = hit(rects.seek)
-        local preview_time = drag_active and seek_target or
-            (hovered and clamp((mx - L.seek_x) / L.seek_w, 0, 1) * dur) or seek_target
+
+    local readout = pos
+    if dur > 0 and (drag_active or hovered) then
+        local preview_time = drag_active and seek_target or clamp((mx - L.seek_x) / L.seek_w, 0, 1) * dur
+        readout = preview_time
         local hx = L.seek_x + L.seek_w * clamp(preview_time / dur, 0, 1)
-        local label = fmt_time(preview_time)
-        local tw, tht = #label * 0.62 * L.fs_time + 20 * s, L.fs_time + 14 * s
-        local tx = clamp(hx, L.dock_x + tw / 2, L.w - L.dock_x - tw / 2)
-        local ty = seek_y - 12 * s - tht
-        local width = math.max(16, math.floor(math.min(160 * s, 320) + 0.5))
+        if not drag_active then
+            push(draw_shape(hx - 0.5 * s, seek_y - s, math.max(1, s), th + 2 * s, 0, WHITE, "50"))
+        end
+        -- Match the bare 16:9 still while respecting the decoder's 320×180 cap.
+        local bottom = math.floor(L.seek_cy - 18 * s + 0.5)
+        local available = bottom - math.ceil(L.h * 0.63)
+        local width = math.max(16, math.min(math.floor(288 * s + 0.5), 320, math.floor(available * 16 / 9)))
         local height = math.floor(width * 9 / 16 + 0.5)
-        local padding = math.floor(4 * s + 0.5)
-        local y = math.floor(ty - height + 0.5)
-        local x = math.floor(clamp(hx - width / 2, L.dock_x + padding,
-            L.w - L.dock_x - width - padding) + 0.5)
-        local card_overlap = state.next_shown and not state.next_dismissed and
-            x + width > L.w - L.dock_x - 384 * s
-        local image
-        if state.visible and state.first_frame and (drag_active or hovered) and
-            not (state.menu or state.info_open or state.cache_open or state.server_status or card_overlap)
-            and y >= L.h * 0.63 and width + 2 * padding <= L.dock_w then
-            image = scene_for(preview_time, dur, width, height, now)
-            tx = clamp(hx, x + tw / 2, x + width - tw / 2)
+        local y = bottom - height
+        local x = math.floor(clamp(hx - width / 2, L.dock_x, L.w - L.dock_x - width) + 0.5)
+        local card_overlap = card_visible() and x + width > L.w - L.dock_x - 384 * s
+        if state.visible and state.first_frame and not state.pointer_left
+            and not (state.menu or state.info_open or state.cache_open or state.server_status or card_overlap)
+            and y >= L.h * 0.63 and width <= L.dock_w then
+            local image = scene_for(preview_time, dur, width, height, now)
+            if image then place_scene(image, x, y, width, height, now) end
         else
             clear_scene()
         end
-        if image then
-            push(panel(L, x - padding, y - padding, width + 2 * padding, height + tht + padding,
-                width / 16 + padding, CANVAS, TINT))
-            place_scene(image, x, y, width, height, now)
-        else
-            push(panel(L, hx - tw / 2, ty, tw, tht, 8 * s, CANVAS, "40"))
-            tx = hx
-        end
-        push(text(L, tx, ty + tht / 2, label, L.fs_time, INK, 5, true, false))
     else
         clear_scene()
     end
-
 
     -- Left: volume. Centre, always in the same place: −5 s, play/pause, +5 s.
     local cy = L.btn_y + L.row_h / 2
@@ -1302,7 +1392,6 @@ local function render()
     local defs = {
         { id = "cache", text = "Cache", active = state.cache_open },
         { id = "info", text = "Info", active = state.info_open },
-        { id = "audio", text = "Audio", active = false },
         { id = "sub", text = "CC", active = sub_active(), cc = true },
         { id = "speed", text = string.format("%gx", state.speed or 1.0),
           active = math.abs((state.speed or 1.0) - 1.0) > 0.001 },
@@ -1383,26 +1472,29 @@ local function render()
 
     -- Group 2: time, and the chapter when there is room for it.
     local time_x = rects.fwd10.x + bs + gap
-    local clock = fmt_time(pos) .. " / " .. fmt_time(dur)
-    local clock_w = #clock * L.fs_time * 0.56 + 36 * s
+    local clock = fmt_time(readout) .. " / " .. fmt_time(dur)
+    local clock_fs = math.max(12, 15 * s)
+    local clock_w = #clock * clock_fs * 0.42 + 32 * s
     -- Room is measured to the open group, so nothing else moves with it.
     local room = vol_right - open_w - gap - time_x
     if room >= clock_w then
         local current_chapter
         for _, chapter in ipairs(mp.get_property_native("chapter-list") or {}) do
-            if (tonumber(chapter.time) or 0) <= pos then current_chapter = chapter end
+            if (tonumber(chapter.time) or 0) <= readout then current_chapter = chapter else break end
         end
         local title = current_chapter and current_chapter.title or ""
-        local label = title ~= "" and display_chapter(title) or ""
-        local label_w = label ~= "" and math.min(#label * L.fs_time * 0.58 + 20 * s, room - clock_w) or 0
-        if label_w < 90 * s and #label * L.fs_time * 0.58 > label_w then label_w = 0 end
-        push(panel(L, time_x, L.btn_y, clock_w + label_w, bs, bs / 2, CANVAS, TINT))
-        push(text(L, time_x + 18 * s, cy, clock, L.fs_time, INK, 4, true))
+        local label = title ~= "" and ("·  " .. display_chapter(title)) or ""
+        local label_w = label ~= "" and math.min(#label * clock_fs * 0.43 + 8 * s, room - clock_w) or 0
+        if label_w < 90 * s and #label * clock_fs * 0.43 > label_w then label_w = 0 end
+        local width = clock_w + label_w
+        push(panel(L, time_x, L.btn_y, width, bs, bs / 2, CANVAS, TINT))
+        -- One shaped line keeps the chapter snug to the actual glyphs.
+        local line = text(L, time_x + 16 * s, cy, clock, clock_fs, INK, 4, true, false)
         if label_w > 0 then
-            local clip = string.format("{\\clip(%g,%g,%g,%g)}", time_x + clock_w - 6 * s, L.btn_y,
-                time_x + clock_w + label_w - 14 * s, L.btn_y + bs)
-            push(clip .. text(L, time_x + clock_w - 6 * s, cy, label, L.fs_time, LABEL, 4, false))
+            line = line .. string.format("{\\1c&H%s&\\b0}   %s", LABEL, ass_escape(label))
         end
+        local clip = string.format("{\\clip(%g,%g,%g,%g)}", time_x, L.btn_y, time_x + width - 12 * s, L.btn_y + bs)
+        push(clip .. line)
     end
 
     -- Right: quiet text pills with ink selection, matching the native menus.
@@ -1411,7 +1503,7 @@ local function render()
         local bw = def.width
         x = x - bw
         local r = { x = x, y = L.btn_y, w = bw, h = bs }
-        local lit = hit(r) or state.menu == def.id
+        local lit = hit(r) or state.menu == def.id or (def.cc and state.menu == "audio")
         local warm, pill_dip = hover(def.id, lit), dip(def.id)
         if warm > 0.01 then
             push(draw_shape(x, L.btn_y + 7 * s, bw, bs - 14 * s, (bs - 14 * s) / 2, INK, fade_alpha("E2", warm)))
@@ -1430,6 +1522,9 @@ local function render()
         rects[def.id] = r
         x = x - 2 * s
     end
+
+    -- Both track actions share a single target, including for an older host.
+    rects.audio = rects.sub
 
     -- Rows shared by the panels above the dock: quiet label, value on the right.
     local panel_right = L.dock_x + L.dock_w
@@ -1503,10 +1598,10 @@ local function render()
     state.menu_rects = {}
     state.menu_panel = nil
     if state.menu and not state.native_menu then
-        draw_menu(L, push, state.menu == "speed" and rects.speed or rects.audio, mx, my)
+        draw_menu(L, push, state.menu == "speed" and rects.speed or nil, mx, my)
     end
     local seg = active_skip()
-    if seg then
+    if seg and not (state.next_shown and not state.next_dismissed) then
         local pill_w = 200 * L.s
         local pill_h = 46 * L.s
         local px = w - L.margin - pill_w
@@ -1520,41 +1615,125 @@ local function render()
         rects.skip = { x = px, y = py, w = pill_w, h = pill_h }
     end
 
-    if state.next and state.first_frame and not state.buffering_since and not state.next_dismissed and dur > 0 then
-        local at = state.next.at
-        if pos >= next_due(dur) then
-            local card_w = 330 * L.s
-            local card_h = 122 * L.s
-            local cx2 = w - L.margin - card_w
-            local cy2 = math.max(L.margin, L.seek_y - 286 * L.s)
-            push(draw_shape(cx2, cy2, card_w, card_h, 14 * L.s, CANVAS, "2A"))
-            push(string.format(
-                "{\\an7\\pos(%g,%g)\\bord1\\shad0\\1c&H%s&\\1a&H30&\\fs%g}\\b1UP NEXT",
-                cx2 + 18 * L.s, cy2 + 14 * L.s, ACCENT, card_h * 0.13))
-            push(string.format(
-                "{\\an7\\pos(%g,%g)\\bord1\\shad0\\1c&H%s&\\fs%g\\b1}%s",
-                cx2 + 18 * L.s, cy2 + 34 * L.s, WHITE, card_h * 0.2,
-                ass_escape(state.next.code or "")))
-            if state.next.title and state.next.title ~= "" then
-                push(string.format(
-                    "{\\an7\\pos(%g,%g)\\bord1\\shad0\\1c&H%s&\\1a&H30&\\fs%g}%s",
-                    cx2 + 18 * L.s, cy2 + 62 * L.s, TEXT_DIM, card_h * 0.14,
-                    ass_escape(state.next.title)))
+    -- This is the only panel allowed to place a bitmap over the right end.
+    local card_on = card_visible()
+    local card_amount = glide("next/card", card_on and 1 or 0, PANEL_S, now)
+    local still_at = nil
+    if card_amount > 0.01 and state.next then
+        local pad = 12 * s
+        local sw, sh = 160 * s, 90 * s
+        local bh = 32 * s
+        local content_h = 100 * s
+        local ph = pad + content_h + pad
+        local right = L.seek_x + L.seek_w
+        local want_w, want_h = math.floor(sw + 0.5), math.floor(sh + 0.5)
+        local want = string.format("%dx%d|%s", want_w, want_h, state.next.session)
+        if card_on and state.next_still_want ~= want then
+            state.next_still_want = want
+            mp.set_property("user-data/fastio-next-still", want)
+        end
+        -- A cache miss leaves a compact action card, without an empty tile.
+        local still = state.next.still
+        local has_art = still and still.w == want_w and still.h == want_h
+        local pw = (has_art and 384 or 210) * s
+        local px = right - pw
+        local py = L.seek_cy - 22 * s - ph + (state.reduce_motion and 0 or 10 * s * (1 - card_amount))
+        layer = card_amount
+        push(panel(L, px, py, pw, ph, 18 * s, CANVAS, "24"))
+        local sx, sy = px + pad, py + pad + (content_h - sh) / 2
+        if has_art then still_at = { x = sx, y = sy, w = sw, h = sh } end
+        local tx = has_art and (sx + sw + 14 * s) or sx
+        local close_d = 26 * s
+        local tw = right - pad - tx
+        local text_y = py + pad
+        local code = state.next.code:gsub("^(S%d+)(E%d+)$", "%1 %2")
+        local meta = "Up next" .. (code ~= "" and (" · " .. code) or "")
+        local function clipped_line(y, value, size, color, bold, inset)
+            local clip = string.format("{\\clip(%g,%g,%g,%g)}", tx, py, right - pad - inset, py + ph)
+            push(clip .. text(L, tx, y, value, size, color, 7, bold, false))
+        end
+        clipped_line(text_y + 2 * s, meta, 13 * s, LABEL, false, close_d)
+        local fs_title = 16 * s
+        local per_line = math.max(4, math.floor(tw / (fs_title * 0.47)))
+        local letters = {}
+        for c in (state.next.title or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do letters[#letters + 1] = c end
+        local function line_from(first, last_line)
+            if first > #letters then return nil, first end
+            local stop = math.min(#letters, first + per_line - 1)
+            if stop < #letters then
+                local space = nil
+                for i = stop + 1, first + 1, -1 do if letters[i] == " " then space = i; break end end
+                if last_line then
+                    stop = math.min(#letters, first + per_line - 2)
+                    return table.concat(letters, "", first, stop):gsub("%s+$", "") .. "…", #letters + 1
+                end
+                if space and space > first then stop = space - 1 end
             end
-            local btn_w = (card_w - 54 * L.s) / 2
-            local btn_y = cy2 + card_h - 42 * L.s
-            push(draw_shape(cx2 + 18 * L.s, btn_y, btn_w, 28 * L.s, 14 * L.s, ACCENT, "08"))
-            push(string.format(
-                "{\\an5\\pos(%g,%g)\\bord1\\shad0\\1c&H%s&\\fs%g\\b1}Play next",
-                cx2 + 18 * L.s + btn_w / 2, btn_y + 14 * L.s, WHITE, card_h * 0.13))
-            push(draw_shape(cx2 + 30 * L.s + btn_w, btn_y, btn_w, 28 * L.s, 14 * L.s, WHITE, "18"))
-            push(string.format(
-                "{\\an5\\pos(%g,%g)\\bord1\\shad0\\1c&H%s&\\1a&H20&\\fs%g}Dismiss",
-                cx2 + 30 * L.s + btn_w + btn_w / 2, btn_y + 14 * L.s, WHITE, card_h * 0.13))
-            rects.nextPlay = { x = cx2 + 18 * L.s, y = btn_y, w = btn_w, h = 28 * L.s }
-            rects.nextDismiss = { x = cx2 + 30 * L.s + btn_w, y = btn_y, w = btn_w, h = 28 * L.s }
+            local next_first = stop + 1
+            while letters[next_first] == " " do next_first = next_first + 1 end
+            return table.concat(letters, "", first, stop), next_first
+        end
+        local one, after = line_from(1, false)
+        local two = nil
+        if after <= #letters then two = line_from(after, true) end
+        local title_y = text_y + 22 * s
+        if one then clipped_line(title_y, one, fs_title, INK, true, 0) end
+        if two then clipped_line(title_y + fs_title * 1.3, two, fs_title, INK, true, 0) end
+        -- Dismiss, top right.
+        local close = { x = right - pad - close_d + 6 * s, y = py + pad - 6 * s, w = close_d, h = close_d }
+        local close_warm = glide("next/close", hit(close) and 1 or 0, HOVER_S, now)
+        if close_warm > 0.01 then
+            push(string.format("{\\an7\\pos(%g,%g)\\bord0\\shad0\\1c&H%s&\\1a&H%s&\\p1}%s{\\p0}",
+                close.x, close.y, INK, fade_alpha("E0", close_warm), circle(close_d / 2)))
+        end
+        local arm = 4 * s
+        push(string.format("{\\an7\\pos(%g,%g)\\bord%g\\shad0\\3c&H%s&\\1a&HFF&\\p1}m 0 0 l %g %g m %g 0 l 0 %g{\\p0}",
+            close.x + close_d / 2 - arm, close.y + close_d / 2 - arm, 0.9 * s, close_warm > 0.5 and INK or LABEL,
+            arm * 2, arm * 2, arm * 2, arm * 2))
+        -- Reserve the bottom row for Play now, with room above for two title lines.
+        -- The countdown fill clips to the pill.
+        local counting = CONFIG.autoplay_next
+        local waited = state.next_waited
+        local progress = waited
+        if state.next_running and next_counting() and not state.reduce_motion then
+            progress = progress + clamp(now - state.next_tick_at, 0, 0.2)
+        end
+        local done = counting and clamp(progress / NEXT_COUNTDOWN_S, 0, 1) or 1
+        local left = math.max(1, math.ceil(NEXT_COUNTDOWN_S - waited))
+        local label = counting and string.format("Play now  %d", left) or "Play now"
+        local fs_pill, glyph = 15 * s, 8 * s
+        local lw = #label * 0.43 * fs_pill
+        local play = { x = tx, y = text_y + content_h - bh, w = 14 * s + glyph + 8 * s + lw + 14 * s, h = bh }
+        local play_warm = glide("next/play", hit(play) and 1 or 0, HOVER_S, now)
+        push(draw_shape(play.x, play.y, play.w, bh, bh / 2, INK, fade_alpha("00", 0.77 + 0.1 * play_warm)))
+        if done > 0 then
+            push(string.format("{\\an7\\pos(%g,%g)\\clip(%d,%d,%d,%d)\\bord0\\shad0\\1c&H%s&\\1a&H00&\\p1}%s{\\p0}",
+                play.x, play.y, math.floor(play.x), math.floor(play.y), math.ceil(play.x + play.w * done), math.ceil(play.y + bh),
+                INK, rounded_rect(play.w, bh, bh / 2)))
+        end
+        local gx = play.x + 14 * s
+        push(poly({ gx, play.y + bh / 2 - glyph * 0.6, gx + glyph, play.y + bh / 2, gx, play.y + bh / 2 + glyph * 0.6 }, CANVAS, "00"))
+        push(text(L, gx + glyph + 8 * s, play.y + bh / 2, label, fs_pill, CANVAS, 4, true, false))
+        layer = 1
+        if card_on then
+            rects.nextPlay, rects.nextDismiss = play, close
+            rects.nextStill = still_at
+            rects.next_card = { x = px, y = py, w = pw, h = ph }
         end
     end
+    -- The still is a bitmap above the OSD; show it only with the card fully up.
+    local still_key = nil
+    if still_at and card_on and card_amount > 0.98 and opacity > 0.98 then
+        local st = state.next.still
+        still_key = string.format("%s|%d|%d|%d|%d", st.path, still_at.x, still_at.y, still_at.w, still_at.h)
+        if still_key ~= state.next_still_key then
+            mp.commandv("overlay-add", NEXT_STILL_ID, math.floor(still_at.x + 0.5), math.floor(still_at.y + 0.5),
+                st.path, 0, "bgra", st.w, st.h, st.w * 4)
+        end
+    else
+        drop_next_still()
+    end
+    if still_key then state.next_still_key = still_key end
 
     local info_amount = glide("panel/info", state.info_open and 1 or 0, PANEL_S, now)
     if info_amount > 0.01 then
@@ -1650,6 +1829,7 @@ local function tick()
     end
     local now = mp.get_time()
     if not state.pause and not state.menu and not state.info_open and not state.server_status and not state.seek_preview
+        and not state.held_seek and not (state.next_shown and not state.next_dismissed)
         and not active_skip()
         -- Keep a deliberate hover alive even if a slow request outlasts
         -- the idle delay. Leaving the rail still clears and cancels it.
@@ -1661,29 +1841,31 @@ local function tick()
     render()
 end
 
--- X2: the app pushes the file's seek grid once duration is known. Far seeks
--- snap locally to the nearest grid point, with no I/O from the player thread.
-local function snap_far_seek(target)
-    local position = state.time_pos or 0
-    if math.abs(target - position) <= 120 then return target, false end
-    local best = nil
-    for _, point in ipairs(state.grid or {}) do
-        if not best or math.abs(point - target) < math.abs(best - target) then
-            best = point
-        end
-    end
-    if best then return best, true end
-    return target, true
-end
-
--- Relative and drag seeks are coalesced into one command once the input
--- stops: every seek far from the cache opens an origin connection, and the
--- host allows six per minute.
+-- A scrub owns the thumb until mpv has a decoded frame at its target. The
+-- time-pos property alone can jump there provisionally, then return to the
+-- old frame while the source is still waiting for bytes.
 local relative_pending = 0
-local last_seek_flush = 0
 local last_seek_event = 0
-local drag_target = nil
-local last_drag_event = 0
+
+local function update_held_seek(restarted)
+    local held = state.held_seek
+    if not held then return end
+    local position = state.time_pos
+    if restarted then
+        position = mp.get_property_number("time-pos") or position
+        if position then state.time_pos = position end
+        if position and math.abs(position - held.target) <= 1 then held.restarted = true end
+    end
+    if not position or state.seeking or state.buffering_since then return end
+    local error_s = position - held.target
+    -- A no-op seek can complete without a restart. Releasing after the
+    -- grace period is safe only if the clock itself has reached the target.
+    if not held.restarted and mp.get_time() < held.expires then return end
+    if (error_s >= 0 and error_s <= 1) or (state.pause and math.abs(error_s) < 0.15) then
+        state.held_seek = nil
+        if state.visible then render() end
+    end
+end
 
 -- Seeking with the dock hidden shows that one button and nothing else, exactly
 -- where the dock keeps it, for as long as the presses last. It has its own
@@ -1764,6 +1946,8 @@ function bezel.show(feedback)
 end
 
 local function queue_relative(delta)
+    if drag_active then return end
+    state.held_seek = nil
     local base = state.time_pos or 0
     local before = base + relative_pending
     local target = clamp(before + delta, 0, state.duration or math.huge)
@@ -1801,38 +1985,29 @@ local function flush_relative()
     party_input(intended)
     relative_pending = 0
     state.seek_preview = nil
-    last_seek_flush = now
     render()
 end
 
 local function queue_drag(x)
     local dur = state.duration or 0
-    if dur <= 0 then return end
-    local rects = state.rects
-    if not rects or not rects.seek then return end
-    local frac = clamp((x - state.seek.x) / math.max(state.seek.w, 1), 0, 1)
-    local target = snap_far_seek(frac * dur)
-    drag_target = target
+    if dur <= 0 or not state.rects or not state.rects.seek then return end
+    relative_pending, state.held_seek = 0, nil
     drag_active = true
-    last_drag_event = mp.get_time()
-    state.seek_preview = target
+    state.seek_preview = clamp((x - state.seek.x) / math.max(state.seek.w, 1), 0, 1) * dur
     activity()
     render()
 end
 
--- A drag moves only the preview. Live keyframe seeks every 0.25 s each
--- opened a new origin connection; a one-second scrub spent the per-minute
--- TorBox budget and the seek the user wanted waited 53 s. Seek once, on
--- release. A rest commit at 0.45 s still fired five seeks in one scrub; the
--- 3 s rest is only a fallback for a release mpv never delivers.
-local function commit_drag()
-    if not drag_active or not drag_target then return end
-    mp.commandv("seek", string.format("%.3f", drag_target), "absolute+keyframes")
-    party_input(drag_target)
-    drag_active = false
-    drag_target = nil
-    state.seek_preview = nil
-    last_seek_flush = mp.get_time()
+-- Never seek on an idle timer. A person can hold the preview indefinitely.
+local function commit_drag(canceled)
+    if not drag_active then return end
+    local target = state.seek_preview
+    drag_active, state.seek_preview = false, nil
+    if target and not canceled then
+        state.held_seek = { target = target, expires = mp.get_time() + 3 }
+        local _, err = mp.commandv("seek", string.format("%.3f", target), "absolute+exact")
+        if err then state.held_seek = nil else party_input(target) end
+    end
     render()
 end
 
@@ -1844,11 +2019,6 @@ local function set_volume_at(x)
     if mp.get_property_native("mute") then mp.set_property_native("mute", false) end
     activity()
     render()
-end
-
-local function flush_drag()
-    if not drag_active or not drag_target then return end
-    if mp.get_time() - last_drag_event >= 3 then commit_drag() end
 end
 
 local function on_click()
@@ -1915,7 +2085,7 @@ local function on_click()
         render()
         return
     end
-    if rects.nextPlay and inside(x, y, rects.nextPlay) then
+    if inside(x, y, rects.nextPlay) or inside(x, y, rects.nextStill) then
         state.next_dismissed = true
         mp.set_property("user-data/fastio-next", "play|" .. state.next.session)
         render()
@@ -1924,6 +2094,8 @@ local function on_click()
         state.next_dismissed = true
         mp.set_property("user-data/fastio-next", "dismiss|" .. state.next.session)
         render()
+        return
+    elseif inside(x, y, rects.next_card) then
         return
     elseif rects.skip and inside(x, y, rects.skip) then
         local seg = active_skip()
@@ -1937,12 +2109,9 @@ local function on_click()
     elseif inside(x, y, rects.speed) then
         press("speed")
         toggle_menu("speed")
-    elseif inside(x, y, rects.audio) then
-        press("audio")
-        toggle_menu("audio")
     elseif inside(x, y, rects.sub) then
         press("sub")
-        toggle_menu("sub")
+        toggle_menu("tracks")
     elseif rects.mute and inside(x, y, rects.mute) then
         press("mute")
         mp.commandv("cycle", "mute")
@@ -2047,6 +2216,7 @@ end)
 observe_app("user-data/fastio-pip", function(_, value)
     state.pip = value == "1"
     if state.pip then
+        if drag_active then commit_drag(true) end
         bezel.close()
         if overlay then overlay:remove() end
         hide()
@@ -2084,6 +2254,11 @@ observe("speed", "native", function(_, v) state.speed = v or 1.0 end)
 observe("duration", "native", function(_, v) state.duration = v end)
 observe("time-pos", "native", function(_, v)
     state.time_pos = v
+    update_held_seek(false)
+end)
+observe("seeking", "native", function(_, v)
+    state.seeking = v == true
+    update_held_seek(false)
 end)
 -- MARK: buffering ring
 -- While playback waits for bytes, a thin ring sits in the middle of the
@@ -2205,7 +2380,7 @@ observe_app("user-data/fastio-menu-closed", function(_, v)
     end
 end)
 -- Keep an open app menu in step with the player (ticks, new tracks).
-for _, name in ipairs({ "sid", "aid", "speed", "sub-scale", "sub-border-style", "sub-delay", "secondary-sid", "secondary-sub-delay", "secondary-sub-pos", "sub-visibility", "secondary-sub-visibility", "track-list" }) do
+for _, name in ipairs({ "sid", "aid", "speed", "sub-scale", "sub-border-style", "sub-delay", "audio-delay", "audio-channels", "secondary-sid", "secondary-sub-delay", "secondary-sub-pos", "sub-visibility", "secondary-sub-visibility", "track-list" }) do
     mp.observe_property(name, "native", function() publish_native_menu() end)
 end
 -- The app saves the subtitle size, however it was changed.
@@ -2288,8 +2463,8 @@ mp.register_script_message("fastio-reset", function()
     state.peer_stats = nil
     -- This message precedes loadfile on a reused player. Input queued for the
     -- previous file must never be committed against its replacement.
-    relative_pending, last_seek_event, last_seek_flush = 0, 0, 0
-    drag_active, drag_target, last_drag_event = false, nil, 0
+    relative_pending, last_seek_event, drag_active = 0, 0, false
+    state.held_seek, state.seeking = nil, false
     state.volume_drag = false
     state.seek_preview = nil
     state.seek_feedback, state.press, state.quiet_until = nil, nil, nil
@@ -2307,7 +2482,9 @@ mp.register_script_message("fastio-reset", function()
         mp.set_property_number("secondary-sub-pos", 0)
     end
     state.toast = nil
-    state.next_shown = nil
+    reset_countdown()
+    drop_next_still()
+    state.next_still_want, state.previous_channels = nil, nil
     state.info_open, state.cache_open = false, false
     close_menu()
     state.menu_panel = nil
@@ -2406,7 +2583,10 @@ local function first_frame()
     if state.visible then render() end
 end
 mp.register_script_message("fastio-first-frame", first_frame)
-mp.register_event("playback-restart", first_frame)
+mp.register_event("playback-restart", function()
+    first_frame()
+    update_held_seek(true)
+end)
 
 -- Header metadata comes from the app: title, SxEy/episode line, provider.
 mp.register_script_message("fastio-meta", function(payload)
@@ -2417,22 +2597,25 @@ mp.register_script_message("fastio-meta", function(payload)
     if state.visible then render() end
 end)
 
--- Next-episode card: trigger fraction, code, title. Empty payload clears it.
+-- Trigger fraction, episode code, title, session, and optionally an exact-size BGRA still.
 mp.register_script_message("fastio-next", function(payload)
-    if not payload or payload == "" then
-        state.next = nil
-    else
-        local lines = payload_lines(payload)
-        if not lines[4] then state.next = nil; return end
-        if not state.next or state.next.session ~= lines[4] then
-            state.next_dismissed, state.next_shown = false, nil
-        end
+    local lines = {}
+    for line in ((payload or "") .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+    local session = lines[4]
+    if not state.next or state.next.session ~= session then
+        reset_countdown()
+        drop_next_still()
+        state.next_dismissed, state.next_still_want = false, nil
+    end
+    state.next = nil
+    if session and session ~= "" then
         state.next = {
-            session = lines[4],
-            at = clamp(tonumber(lines[1]) or 0.99, 0, 1),
-            code = lines[2] or "",
-            title = lines[3] or "",
+            session = session, at = clamp(tonumber(lines[1]) or 0.99, 0, 1),
+            code = lines[2], title = lines[3],
+            still = lines[5] and lines[5]:match("%.bgra$") and
+                { path = lines[5], w = tonumber(lines[6]), h = tonumber(lines[7]) } or nil,
         }
+        show_up_next()
     end
     if state.visible then render() end
 end)
@@ -2450,16 +2633,6 @@ mp.register_script_message("fastio-skip", function(payload)
     state.skip_extra = out
     rebuild_skip_segments()
     if state.visible then render() end
-end)
-
-mp.register_script_message("fastio-grid", function(payload)
-    local points = {}
-    for token in string.gmatch(payload or "", "([^,]+)") do
-        local t = tonumber(token)
-        if t and t >= 0 then points[#points + 1] = t end
-    end
-    table.sort(points)
-    state.grid = points
 end)
 
 observe("chapter-list", "native", function()
@@ -2487,7 +2660,8 @@ mp.register_event("file-loaded", function()
     clear_scene()
     local title = mp.get_property("media-title")
     if title and title ~= "" then state.title = title end
-    state.next_shown = nil
+    reset_countdown()
+    drop_next_still()
     state.auto_done = {}
     state.toast = nil
     state.loading = not state.first_frame
@@ -2500,7 +2674,14 @@ mp.register_event("file-loaded", function()
     activity()
 end)
 
-mp.register_event("end-file", function() recent_scenes = {}; clear_scene() end)
+mp.register_event("end-file", function()
+    recent_scenes = {}
+    clear_scene()
+    drop_next_still()
+    reset_countdown()
+    state.first_frame = false
+    relative_pending, drag_active, state.held_seek, state.seek_preview = 0, false, nil, nil
+end)
 
 local ok, created = pcall(mp.create_osd_overlay, "ass-events")
 if ok and created then
@@ -2514,7 +2695,17 @@ if overlay then
     chrome_motion.timer:kill()
     if mp.add_forced_key_binding then
         mp.add_forced_key_binding("MBTN_LEFT", "fastio-osc-click", function(e)
-            if e.event == "up" then state.volume_drag = false; commit_drag() elseif e.event == "down" or e.event == "press" then on_click() end
+            if e.event == "up" then
+                state.volume_drag = false
+                if drag_active then
+                    local x = pointer()
+                    if x and not e.canceled then queue_drag(x) end
+                    commit_drag(e.canceled)
+                end
+            elseif e.event == "down" or e.event == "press" then
+                on_click()
+                if e.event == "press" then commit_drag() end
+            end
         end, { complex = true })
         mp.add_forced_key_binding("MBTN_LEFT_DBL", "fastio-osc-dblclick", function()
             activity()
@@ -2611,6 +2802,8 @@ if overlay then
         end)
     end
     mp.register_event("shutdown", function()
+        set_seek_mouse_area(nil)
+        drop_next_still()
         pcall(function() overlay:remove() end)
     end)
     refresh_dims()
@@ -2619,7 +2812,7 @@ if overlay then
     render()
     mp.add_periodic_timer(0.05, function()
         flush_relative()
-        flush_drag()
+        update_held_seek(false)
     end)
     mp.add_periodic_timer(0.2, tick)
 else

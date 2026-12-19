@@ -44,9 +44,35 @@ struct HomeSpotlightFacts: Equatable, Sendable {
     /// No network request is made for a Spotlight card.
     static func from(card: RecsPage.Card, known: [MediaItem], history: [WatchHistoryEntry],
                      now: Date = Date()) -> HomeSpotlightFacts {
-        let tmdb = card.mediaItem.tmdbID
-        let match = tmdb.flatMap { id in known.first { $0.tmdbID == id } }
+        let match = known.first { item in
+            guard item.tmdbID == card.id.tmdb else { return false }
+            return card.id.kind == .movie ? item.type == .movie : item.type == .series || item.type == .tv
+        }
         var facts = HomeSpotlightFacts(backdrop: (card.backdrop ?? match?.background).flatMap(URL.init(string:)))
+        if card.template != nil {
+            switch card.spotlightStyle {
+            case .animeBreakout, .animeTypeTitle:
+                facts.isAnime = true
+                facts.cutout = card.cutout.flatMap(URL.init(string:))
+                facts.logo = card.logo.flatMap(URL.init(string:))
+            case .filmTitleArt:
+                facts.logo = card.logo.flatMap(URL.init(string:))
+            case .newEpisode:
+                guard let season = card.season, let episode = card.episode,
+                      let date = card.episodeRelease, date <= now, now.timeIntervalSince(date) <= 14 * 86_400,
+                      !history.contains(where: { entry in
+                          guard entry.mediaType == "series" || entry.mediaType == "tv",
+                                entry.itemID == card.mediaItem.id || entry.itemID == match?.id,
+                                let s = entry.season, let e = entry.episode else { return false }
+                          return (s, e) >= (season, episode)
+                      }) else { return facts }
+                facts.newEpisode = Episode(season: season, episode: episode)
+                facts.logo = card.logo.flatMap(URL.init(string:))
+            case nil:
+                break
+            }
+            return facts
+        }
         guard let match else { return facts }
         facts.logo = match.logo.flatMap(URL.init(string:))
         facts.isAnime = (match.genres ?? []).contains { $0.caseInsensitiveCompare("Anime") == .orderedSame }
@@ -93,10 +119,14 @@ struct HomeSpotlightCard: View {
             if treatment == .animeBreakout, let cutout = facts.cutout {
                 // The subject rises out of the top edge only; sides and bottom
                 // stay clipped to the card.
-                CachedImage(url: cutout, contentMode: .fill, targetSize: Self.size) { Color.clear } failure: { Color.clear }
-                    .frame(width: Self.size.width, height: Self.size.height)
+                CachedImage(url: cutout, contentMode: .fit, targetSize: Self.size, diskOnly: true) {
+                    Color.clear
+                } failure: { Color.clear }
+                    .frame(width: Self.size.width, height: Self.size.height + 44)
                     .offset(y: hovering && !reduceMotion ? -4 : 0)
-                    .mask(alignment: .bottom) { Rectangle().frame(height: Self.size.height + 44) }
+                    .mask(alignment: .bottom) {
+                        RoundedRectangle(cornerRadius: Radius.card).frame(height: Self.size.height + 44)
+                    }
                     .allowsHitTesting(false)
             }
             copy(item)
@@ -187,7 +217,7 @@ struct HomeSpotlightCard: View {
     private func titleArt(_ item: MediaItem, alignment: Alignment, padded: Bool = true) -> some View {
         Group {
             if let logo = facts.logo {
-                CachedImage(url: logo, contentMode: .fit, targetSize: CGSize(width: 240, height: 84)) {
+                CachedImage(url: logo, contentMode: .fit, targetSize: CGSize(width: 240, height: 84), diskOnly: true) {
                     Color.clear
                 } failure: {
                     Text(item.name).jbs(24, .bold).foregroundStyle(Theme.ink).lineLimit(2)

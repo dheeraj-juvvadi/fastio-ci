@@ -2,6 +2,15 @@ import CryptoKit
 import Foundation
 import FastioRecs
 
+public typealias RecsSpotlightMetadata = SpotlightMetadata
+
+public enum RecsSpotlightStyle: String, Sendable {
+    case animeBreakout = "A"
+    case animeTypeTitle = "B"
+    case filmTitleArt = "C"
+    case newEpisode = "D"
+}
+
 public struct RecsMedia: Codable, Hashable, Sendable {
     public let id: String
     public let kind: TitleID.Kind
@@ -37,6 +46,18 @@ public struct RecsRecord: Codable, Sendable {
         self.feedback = feedback
     }
 
+    /// The host supplies an existing observation for one identified title.
+    /// Premium means the *same* playable copy is verified as IMAX or REMUX.
+    public static func availability(media: RecsMedia, profile: String, cached: Bool, premium: Bool,
+                                    at date: Date) -> Self {
+        let key = "availability:\(media.key):\(date.timeIntervalSince1970):\(cached):\(premium)"
+        var event = Event(key: key, profile: profile, title: TitleID(media.kind, media.directID ?? 0),
+                          date: date, source: .app, signal: .availability)
+        event.cached = cached
+        event.premium = premium
+        return Self(media: media, event: event)
+    }
+
     public func resolved(to id: Int) -> Event {
         var result = Event(key: event.key, profile: event.profile, title: TitleID(media.kind, id),
                            date: event.date, source: event.source, signal: event.signal, value: event.value)
@@ -48,6 +69,8 @@ public struct RecsRecord: Codable, Sendable {
         result.row = event.row
         result.slot = event.slot
         result.visibleSeconds = event.visibleSeconds
+        result.cached = event.cached
+        result.premium = event.premium
         result.timezoneOffsetMinutes = event.timezoneOffsetMinutes
         result.durationSeconds = event.durationSeconds
         result.propensity = event.propensity
@@ -71,15 +94,53 @@ public struct RecsPage: Codable, Equatable, Sendable {
         public let backdrop: String?
         public let lane: Lane?
         public let propensity: Double?
+        public let template: String?
+        public let logo: String?
+        public let cutout: String?
+        public let season: Int?
+        public let episode: Int?
+        public let episodeID: String?
+        public let episodeRelease: Date?
+        public let era: TastePeriod?
+        public let premiumUntil: Date?
 
         public init(id: TitleID, name: String, poster: String?, backdrop: String?,
-                    lane: Lane? = nil, propensity: Double? = nil) {
+                    lane: Lane? = nil, propensity: Double? = nil, template: String? = nil,
+                    logo: String? = nil, cutout: String? = nil, season: Int? = nil, episode: Int? = nil,
+                    episodeID: String? = nil, episodeRelease: Date? = nil, era: TastePeriod? = nil,
+                    premiumUntil: Date? = nil) {
             self.id = id
             self.name = name
             self.poster = poster
             self.backdrop = backdrop
             self.lane = lane
             self.propensity = propensity
+            self.template = template
+            self.logo = logo
+            self.cutout = cutout
+            self.season = season
+            self.episode = episode
+            self.episodeID = episodeID
+            self.episodeRelease = episodeRelease
+            self.era = era
+            self.premiumUntil = premiumUntil
+        }
+
+        /// Only use on prepared cards. Artwork and episode age are revalidated
+        /// off the main thread by RecsPage.cached(in:now:) before publication.
+        public var spotlightStyle: RecsSpotlightStyle? {
+            guard let backdrop, !backdrop.isEmpty, id.tmdb > 0, !name.isEmpty else { return nil }
+            switch template {
+            case "new-episode":
+                guard id.kind == .tv, (season ?? 0) > 0, (episode ?? 0) > 0, episodeRelease != nil else { return nil }
+                return .newEpisode
+            case "anime-of-the-week":
+                return cutout?.isEmpty == false ? .animeBreakout : .animeTypeTitle
+            case "film-title-art", "big-screen-night", "new-in-language", "coming-soon":
+                guard id.kind == .movie, let logo, !logo.isEmpty, logo != backdrop, logo != poster else { return nil }
+                return .filmTitleArt
+            default: return nil
+            }
         }
     }
 
@@ -99,15 +160,17 @@ public struct RecsPage: Codable, Equatable, Sendable {
     public let hero: Card?
     public let rows: [Row]
     public let spotlight: Card?
+    public let premium: Card?
 
-    public init(hero: Card?, rows: [Row], spotlight: Card?) {
+    public init(hero: Card?, rows: [Row], spotlight: Card?, premium: Card? = nil) {
         version = Self.currentVersion
         self.hero = hero
         self.rows = rows
         self.spotlight = spotlight
+        self.premium = premium
     }
 
-    public var isEmpty: Bool { hero == nil && rows.isEmpty && spotlight == nil }
+    public var isEmpty: Bool { hero == nil && rows.isEmpty && spotlight == nil && premium == nil }
 }
 
 public struct RecsWork: Codable, Sendable {
@@ -118,9 +181,10 @@ public struct RecsWork: Codable, Sendable {
     public let letterboxd: String?
     public let credential: String
     public let nightly: Bool
+    public let spotlightMetadata: [RecsSpotlightMetadata]?
 
     public init(root: URL, imageDirectory: URL, profile: String, history: URL, letterboxd: String?,
-                credential: String, nightly: Bool) {
+                credential: String, nightly: Bool, spotlightMetadata: [RecsSpotlightMetadata]? = nil) {
         self.root = root
         self.imageDirectory = imageDirectory
         self.profile = profile
@@ -128,6 +192,7 @@ public struct RecsWork: Codable, Sendable {
         self.letterboxd = letterboxd
         self.credential = credential
         self.nightly = nightly
+        self.spotlightMetadata = spotlightMetadata
     }
 
     public static func nightKey(now: Date = .now, calendar: Calendar = .current, rolloverHour: Int = 3) -> String {

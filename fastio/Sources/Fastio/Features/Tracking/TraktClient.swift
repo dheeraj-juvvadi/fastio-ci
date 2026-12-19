@@ -166,11 +166,13 @@ public final class TraktClient: ObservableObject {
 
     /// Refreshes when the access token is within 60 s of expiry, mirroring
     /// `refreshTokenIfNeeded`.
-    public func validToken() async throws -> TrackerToken {
-        let profile = store.activeProfileID
-        guard var token = store.state(for: .trakt).token else {
+    @MainActor
+    public func validToken(profileID: String? = nil, grant: String? = nil) async throws -> TrackerToken {
+        let profile = profileID ?? store.activeProfileID ?? ""
+        guard let token = store.state(for: .trakt, profileID: profile).token else {
             throw TrackingError.notAuthenticated("Trakt")
         }
+        guard grant == nil || token.scrobbleGrant == grant else { throw CancellationError() }
         guard token.isExpired else { return token }
         guard hasRequiredCredentials, let refresh = token.refreshToken, !refresh.isEmpty else {
             throw TrackingError.notAuthenticated("Trakt")
@@ -187,24 +189,33 @@ public final class TraktClient: ObservableObject {
             ]
         )
         try Task.checkCancellation()
-        guard profile == store.activeProfileID else { throw CancellationError() }
+        // A logout, profile deletion or another refresh may have won while
+        // the request was in flight. Its result must never be overwritten.
+        guard profileID != nil || profile == (store.activeProfileID ?? ""),
+              store.state(for: .trakt, profileID: profile).token?.accessToken == token.accessToken
+        else { throw CancellationError() }
         guard response.isSuccess else {
-            store.clear(.trakt)
+            if response.status == 400 || response.status == 401 {
+                store.clear(.trakt, profileID: profile)
+            }
             throw TrackingError.http(status: response.status, body: response.body, provider: "Trakt")
         }
-        token = try Self.parseToken(response, previousRefresh: refresh)
-        store.update(.trakt) { state in state.token = token }
-        return token
+        let replacement = token.refreshed(with: try Self.parseToken(response, previousRefresh: refresh))
+        store.update(.trakt, profileID: profile) { $0.token = replacement }
+        return replacement
     }
 
+    @MainActor
     public func authorizedRequest(
         path: String,
         method: String = "GET",
         query: [String: String] = [:],
-        json: [String: Any]? = nil
+        json: [String: Any]? = nil,
+        profileID: String? = nil,
+        grant: String? = nil
     ) async throws -> TrackingHTTPResponse {
         try Task.checkCancellation()
-        let token = try await validToken()
+        let token = try await validToken(profileID: profileID, grant: grant)
         let url = try TrackingHTTP.url(Self.apiBase, path: path, query: query)
         return try await TrackingHTTP.request(
             url,
@@ -223,9 +234,10 @@ public final class TraktClient: ObservableObject {
     public func scrobble(
         action: TrackingScrobbleAction,
         media: TrackingMediaReference,
-        progressPercent: Double
+        progressPercent: Double,
+        profileID: String? = nil,
+        grant: String? = nil
     ) async throws {
-        guard isAuthenticated else { throw TrackingError.notAuthenticated("Trakt") }
         let clamped = min(max(progressPercent, 0), 100)
         var body: [String: Any] = [
             "progress": clamped,
@@ -251,7 +263,9 @@ public final class TraktClient: ObservableObject {
         let response = try await authorizedRequest(
             path: "/scrobble/\(action.wireValue)",
             method: "POST",
-            json: body
+            json: body,
+            profileID: profileID,
+            grant: grant
         )
         // 409 is treated as success by the source (duplicate scrobble).
         guard response.isSuccess || response.status == 409 else {

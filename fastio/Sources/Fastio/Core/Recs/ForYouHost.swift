@@ -90,6 +90,7 @@ final class ForYouHost {
         if page != nil { page = nil }
         loading?.cancel()
         refresh?.cancel()
+        refresh = nil
         night?.cancel()
         work.cancelCurrent()
         nightlyDue = false
@@ -159,20 +160,61 @@ final class ForYouHost {
         schedule(delay: .seconds(30))
     }
 
+    /// Supply the original request target and successful provider reply,
+    /// before addon claims and verified facts become indistinguishable.
+    func observeAvailability(for target: DetailSourceTarget, streams: [ScoredStream],
+                             verified: [String: Bool], complete: Bool, at date: Date = .now) {
+        guard enabled, let profile, target.profile?.uuidString.lowercased() == profile,
+              target.type == .movie, !verified.isEmpty else { return }
+        work.observeAvailability(for: target, streams: streams, verified: verified,
+                                 complete: complete, at: date, root: Self.root) { [weak self] record in
+            guard let self, self.profile == record.event.profile else { return }
+            if record.event.premium == false, let page = self.page, let premium = page.premium,
+               record.media.directID == premium.id.tmdb {
+                let remaining = RecsPage(hero: page.hero, rows: page.rows, spotlight: page.spotlight)
+                self.publish(remaining.isEmpty ? nil : remaining)
+            }
+            self.refreshRequested = true
+            self.schedule()
+        }
+    }
+
     private func schedule(delay: Duration = .seconds(3)) {
         guard !playing, !running, refresh == nil, nightlyDue || refreshRequested, profile != nil else { return }
         refresh = Task {
             do { try await Task.sleep(for: delay) } catch { return }
-            refresh = nil
-            guard !playing, !running, let profile else { return }
+            guard !Task.isCancelled else { return }
             let settings = Settings.shared
-            guard settings.activeProfileID?.uuidString.lowercased() == profile else { return }
+            guard !playing, !running, let profile, let owner = settings.activeProfileID,
+                  owner.uuidString.lowercased() == profile else { refresh = nil; return }
+            let root = Self.root
+            let history = Settings.historyFile(profileKey: profile)
+            let snapshot = ForYouSpotlight(
+                series: settings.home.seriesMetadata,
+                library: LibraryStore.fileURL == ProfileLibraryStorage.file("library", profileID: owner)
+                    ? LibraryStore.shared.items : [],
+                recent: WatchHistory.shared.fileURL == history ? WatchHistory.shared.entries : [],
+                page: page)
+            let artwork = ForYouSpotlightCache(settings: EnrichmentStore.shared.settings)
+            let prepare = Task.detached(priority: .background) {
+                await snapshot.metadata(resolved: ForYouSpotlightCache.identities(in: root, profile: owner),
+                                        cache: artwork) { key in
+                    await ResponseCache.shared.lookup(key)?.data
+                }
+            }
+            let metadata = await withTaskCancellationHandler {
+                await prepare.value
+            } onCancel: { prepare.cancel() }
+            guard !Task.isCancelled else { return }
+            refresh = nil
+            guard !playing, self.profile == profile, settings.activeProfileID == owner else { return }
             let nightly = nightlyDue
             let tmdb = EnrichmentStore.shared.settings
-            let request = RecsWork(root: Self.root, imageDirectory: ImagePipeline.diskDirectory,
-                profile: profile, history: Settings.historyFile(profileKey: profile),
+            let request = RecsWork(root: root, imageDirectory: ImagePipeline.diskDirectory,
+                profile: profile, history: history,
                 letterboxd: settings.letterboxdUsername.isEmpty ? nil : settings.letterboxdUsername,
-                credential: tmdb.tmdbEnabled ? tmdb.trimmedTMDBKey : "", nightly: nightly)
+                credential: tmdb.tmdbEnabled ? tmdb.trimmedTMDBKey : "", nightly: nightly,
+                spotlightMetadata: metadata.isEmpty ? nil : metadata)
             nightlyDue = false
             refreshRequested = false
             running = true
@@ -263,6 +305,7 @@ private final class ForYouWorkQueue: @unchecked Sendable {
     private var stopped = false
     private var pid: pid_t?
     private var buffered: [RecsRecord] = []
+    private var availability = ForYouAvailability()
     private var root: URL?
     private var pendingFlush: DispatchWorkItem?
     private let log = Logger(subsystem: "fastio", category: "recommendations")
@@ -275,18 +318,31 @@ private final class ForYouWorkQueue: @unchecked Sendable {
     }
 
     func enqueue(_ record: RecsRecord, root: URL) {
+        queue.async { [self] in append(record, root: root) }
+    }
+
+    func observeAvailability(for target: DetailSourceTarget, streams: [ScoredStream],
+                             verified: [String: Bool], complete: Bool, at date: Date, root: URL,
+                             changed: @escaping @MainActor @Sendable (RecsRecord) -> Void) {
         queue.async { [self] in
-            self.root = root
-            var record = record
-            record.event.timezoneOffsetMinutes = TimeZone.current.secondsFromGMT(for: record.event.date) / 60
-            buffered.append(record)
-            if buffered.count >= 64 {
-                flush()
-            } else if pendingFlush == nil {
-                let item = DispatchWorkItem { [weak self] in self?.flush() }
-                pendingFlush = item
-                queue.asyncAfter(deadline: .now() + 2, execute: item)
-            }
+            guard let record = availability.observe(for: target, streams: streams, verified: verified,
+                                                    complete: complete, at: date) else { return }
+            append(record, root: root)
+            DispatchQueue.main.async { changed(record) }
+        }
+    }
+
+    private func append(_ value: RecsRecord, root: URL) {
+        self.root = root
+        var record = value
+        record.event.timezoneOffsetMinutes = TimeZone.current.secondsFromGMT(for: record.event.date) / 60
+        buffered.append(record)
+        if buffered.count >= 64 {
+            flush()
+        } else if pendingFlush == nil {
+            let item = DispatchWorkItem { [weak self] in self?.flush() }
+            pendingFlush = item
+            queue.asyncAfter(deadline: .now() + 2, execute: item)
         }
     }
 
@@ -315,35 +371,12 @@ private final class ForYouWorkQueue: @unchecked Sendable {
                 let directory = root.appendingPathComponent(profile)
                 let saved = (try? Data(contentsOf: directory.appendingPathComponent("page.json")))
                     .flatMap { try? JSONDecoder().decode(RecsPage.self, from: $0) }
-                let page = saved.flatMap { Self.readyPage($0, imageDirectory: ImagePipeline.diskDirectory) }
+                let page = saved?.cached(in: ImagePipeline.diskDirectory)
                 let day = RecsWork.nightKey()
                 let nightly = try? String(contentsOf: directory.appendingPathComponent("nightly"), encoding: .utf8)
                 continuation.resume(returning: (page, day == nightly && saved == page))
             }
         }
-    }
-
-    private static func readyPage(_ page: RecsPage, imageDirectory: URL) -> RecsPage? {
-        guard page.version == RecsPage.currentVersion else { return nil }
-        func cached(_ url: String?) -> Bool {
-            guard let url else { return false }
-            let file = imageDirectory.appendingPathComponent(RecsPage.artworkCacheKey(url))
-            return FileManager.default.fileExists(atPath: file.path)
-        }
-        func feature(_ card: RecsPage.Card) -> RecsPage.Card? {
-            guard cached(card.poster) else { return nil }
-            return RecsPage.Card(id: card.id, name: card.name, poster: card.poster,
-                                 backdrop: cached(card.backdrop) ? card.backdrop : nil,
-                                 lane: card.lane, propensity: card.propensity)
-        }
-        let rows = page.rows.compactMap { row -> RecsPage.Row? in
-            let cards = row.cards.filter { cached($0.poster) }
-            let minimum = row.id.hasSuffix(":top") ? Recommender.maximumRowTitles : Recommender.minimumRowTitles
-            guard cards.count >= minimum else { return nil }
-            return RecsPage.Row(id: row.id, label: row.label, cards: cards)
-        }
-        let prepared = RecsPage(hero: page.hero.flatMap(feature), rows: rows, spotlight: page.spotlight.flatMap(feature))
-        return prepared.isEmpty ? nil : prepared
     }
 
     func run(_ work: RecsWork) async -> Bool {

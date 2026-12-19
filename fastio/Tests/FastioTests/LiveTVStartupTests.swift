@@ -4,6 +4,58 @@ import Testing
 import XCTest
 @testable import Fastio
 
+struct LiveTVRulerLayoutTests {
+    @Test(arguments: [CGFloat(436), 1_044])
+    func `the 9.12 pm clock keeps clear of adjacent half hour labels`(width: CGFloat) {
+        let nowX = (width * 42 / 180).rounded()
+        var layout = LiveTVRulerLayout(width: width, nowX: nowX, nowWidth: 48)
+        #expect(layout.now == (nowX - 24)...(nowX + 24))
+        let visible = (0..<6).filter { slot in
+            layout.placeTick(at: CGFloat(slot) * width / 6, labelWidth: slot < 3 ? 48 : 55)
+        }
+        #expect(visible == [0, 2, 3, 4, 5])
+    }
+
+    @Test func `the ruler respects shorter clocks and clips neither edge`() {
+        var compact = LiveTVRulerLayout(width: 1_044, nowX: 244, nowWidth: 34)
+        let fits = compact.placeTick(at: 174, labelWidth: 34)
+        #expect(fits)
+        #expect(LiveTVRulerLayout(width: 360, nowX: 5, nowWidth: 50).now == 0...50)
+        #expect(LiveTVRulerLayout(width: 360, nowX: 358, nowWidth: 50).now == 310...360)
+        var shifted = LiveTVRulerLayout(width: 300, nowX: nil, nowWidth: 0)
+        let visible = (0..<6).filter { slot in
+            shifted.placeTick(at: CGFloat(slot) * 50, labelWidth: 54)
+        }
+        #expect(visible == [0, 2, 4])
+    }
+}
+
+struct LiveTVProgrammeStripTests {
+    @Test func `the current underline ends at the ruler and stays inside a clipped programme`() {
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        let window = LiveTVGuideWindow(start: start)
+        let programme = IPTVProgramme(title: "Dune", start: start.addingTimeInterval(-1800), stop: start.addingTimeInterval(7800))
+        let cell = window.cells([programme], width: 900)[0]
+        #expect(cell.frame == CGRect(x: 2, y: 4, width: 646, height: 36))
+        let nowX = window.x(start.addingTimeInterval(2523), width: 900)
+        #expect(cell.frame.minX + cell.progressWidth(nowX: nowX) == nowX.rounded())
+        #expect(cell.progressWidth(nowX: -30) == 0)
+        #expect(cell.progressWidth(nowX: 900) == cell.frame.width)
+    }
+
+    @Test func `programme labels reserve the time and keep short titles next to it`() {
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        let programme = IPTVProgramme(title: "Cricket Live", start: start, stop: start.addingTimeInterval(1800))
+        let cell = LiveTVGuideCell(programme: programme, x: 60, width: 164)
+        let long = cell.titleFrame(size: CGSize(width: 240, height: 16), timeWidth: 42)
+        #expect(long == CGRect(x: 72, y: 14, width: 90, height: 16))
+        #expect(long.maxX + 8 + 42 == cell.frame.maxX - 10)
+        let short = cell.titleFrame(size: CGSize(width: 38.5, height: 16), timeWidth: 42)
+        #expect(short.width == 39)
+        #expect(cell.titleFrame(size: CGSize(width: 240, height: 16), timeWidth: nil).width == 140)
+    }
+}
+
 @MainActor struct LiveTVSourceMenuTests {
     @Test func `a closed source menu builds no items and each opening uses the latest lineup`() {
         NSApplication.shared.setActivationPolicy(.prohibited)

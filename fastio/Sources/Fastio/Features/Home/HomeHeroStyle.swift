@@ -117,16 +117,66 @@ enum HomeGalleryDepth {
     /// Cover height for a hero of `height`, leaving room for the title, facts
     /// and actions below the track.
     static func coverHeight(heroHeight: Double) -> Double {
-        min(460, max(220, heroHeight - 280))
+        min(460, max(220, heroHeight - 244))
     }
 
     static func coverWidth(heroHeight: Double) -> Double { (coverHeight(heroHeight: heroHeight) * 2 / 3).rounded() }
 
-    /// One step left or right, clamped to the ends (the track does not wrap,
-    /// so the order never jumps).
+    /// Short lists do not repeat a cover just to fill the opposite edge.
     static func step(from index: Int, by offset: Int, count: Int) -> Int {
         guard count > 0 else { return 0 }
         return min(max(index + offset, 0), count - 1)
+    }
+}
+
+/// Curved poster track. One slot always belongs to one title. On a turn the
+/// farthest cover passes around the back at zero opacity. Never interpolate
+/// that cover straight across the selected one.
+enum GalleryTrack {
+    static func index(_ position: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        let remainder = position % count
+        return remainder < 0 ? remainder + count : remainder
+    }
+
+    static func target(from position: Int, by steps: Int, count: Int) -> Int {
+        count > 2 ? position + steps : HomeGalleryDepth.step(from: position, by: steps, count: count)
+    }
+
+    static func distance(_ raw: Double, count: Int) -> Double {
+        guard raw.isFinite, count > 1 else { return 0 }
+        guard count > 2 else { return raw }
+        let period = Double(count)
+        let offset = raw.truncatingRemainder(dividingBy: period)
+        if offset >= period / 2 { return offset - period }
+        if offset < -period / 2 { return offset + period }
+        return offset
+    }
+
+    struct Pose: Equatable {
+        let x: Double
+        let opacity: Double
+        let scale: Double
+        let turn: Double
+    }
+
+    static func pose(offset: Double, count: Int, reduceMotion: Bool = false) -> Pose {
+        let d = distance(offset, count: count)
+        let a = abs(d)
+        let sign = d < 0 ? -1.0 : 1.0
+        let offset = min(a, 1) * 0.944 + min(max(0, a - 1), 1) * 0.69 + max(0, a - 2) * 0.545
+        let depth = HomeGalleryDepth.effect(distance: d, reduceMotion: reduceMotion)
+        let fade = count < 3 ? 1 : min(1, max(0, (Double(count) / 2 - a) * 2))
+        return Pose(x: sign * offset, opacity: depth.opacity * fade, scale: depth.scale, turn: depth.turn)
+    }
+
+    static func release(translation: Double, predicted: Double, pitch: Double) -> Int {
+        guard pitch.isFinite, pitch > 0, translation.isFinite, predicted.isFinite else { return 0 }
+        let delta = -translation / pitch
+        let projection = -predicted / pitch
+        let advance = min(3, max(-3, delta + min(0.75, max(-0.75, projection - delta))))
+        if abs(advance) > 0.23 && abs(advance) < 1 { return advance < 0 ? -1 : 1 }
+        return Int(advance.rounded())
     }
 }
 

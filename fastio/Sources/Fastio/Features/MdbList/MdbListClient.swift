@@ -194,12 +194,14 @@ public final class MdbListClient: ObservableObject {
 
     /// Refreshes an expired OAuth token. Returns nil only when the client is
     /// running in API-key mode (no OAuth session at all).
-    private func validToken() async throws -> String? {
-        let profile = store.activeProfileID
-        guard var token = store.state(for: .mdblist).token else {
-            if apiKey != nil { return nil }
+    @MainActor
+    private func validToken(profileID: String?, grant: String?) async throws -> String? {
+        let profile = profileID ?? store.activeProfileID ?? ""
+        guard let token = store.state(for: .mdblist, profileID: profile).token else {
+            if profileID == nil, grant == nil, apiKey != nil { return nil }
             throw TrackingError.notAuthenticated("MDBList")
         }
+        guard grant == nil || token.scrobbleGrant == grant else { throw CancellationError() }
         if let expires = token.expiresAt, expires.timeIntervalSinceNow > 60 {
             return token.accessToken
         }
@@ -215,31 +217,35 @@ public final class MdbListClient: ObservableObject {
             ]
         )
         try Task.checkCancellation()
-        guard profile == store.activeProfileID else { throw CancellationError() }
+        guard profileID != nil || profile == (store.activeProfileID ?? ""),
+              store.state(for: .mdblist, profileID: profile).token?.accessToken == token.accessToken
+        else { throw CancellationError() }
         guard response.isSuccess, let object = try? response.jsonObject() else {
             if response.status == 400 || response.status == 401 {
-                store.clear(.mdblist)
+                store.clear(.mdblist, profileID: profile)
             }
             throw TrackingError.http(status: response.status, body: response.body, provider: "MDBList")
         }
-        let previous = token.refreshToken
-        token = try Self.parseToken(object, previousRefresh: previous)
-        store.update(.mdblist) { state in state.token = token }
-        return token.accessToken
+        let replacement = token.refreshed(with: try Self.parseToken(object, previousRefresh: refresh))
+        store.update(.mdblist, profileID: profile) { $0.token = replacement }
+        return replacement.accessToken
     }
 
+    @MainActor
     public func request(
         path: String,
         method: String = "GET",
         query: [String: String] = [:],
-        json: Any? = nil
+        json: Any? = nil,
+        profileID: String? = nil,
+        grant: String? = nil
     ) async throws -> TrackingHTTPResponse {
         try Task.checkCancellation()
         var params = query
         var headers: [String: String] = ["Accept": "application/json"]
-        if let token = try await validToken() {
+        if let token = try await validToken(profileID: profileID, grant: grant) {
             headers["Authorization"] = "Bearer \(token)"
-        } else if let key = apiKey {
+        } else if profileID == nil, grant == nil, let key = apiKey {
             params["apikey"] = key
         } else {
             throw TrackingError.notAuthenticated("MDBList")
@@ -524,7 +530,9 @@ public final class MdbListClient: ObservableObject {
     public func scrobble(
         action: TrackingScrobbleAction,
         media: TrackingMediaReference,
-        progressPercent: Double?
+        progressPercent: Double?,
+        profileID: String? = nil,
+        grant: String? = nil
     ) async throws {
         var body: [String: Any] = [:]
         var ids: [String: Any] = [:]
@@ -546,7 +554,9 @@ public final class MdbListClient: ObservableObject {
         let response = try await request(
             path: "/scrobble/\(action.wireValue)",
             method: "POST",
-            json: body
+            json: body,
+            profileID: profileID,
+            grant: grant
         )
         guard response.isSuccess else {
             throw TrackingError.http(status: response.status, body: response.body, provider: "MDBList")

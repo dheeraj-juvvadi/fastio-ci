@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // MARK: - Gallery hero
@@ -11,8 +12,8 @@ import SwiftUI
 // It uses the same hero height as Classic, so switching styles never moves the
 // shelves, and the same selection, Play, Details and Library actions.
 //
-// Input: trackpad and wheel scroll the native horizontal ScrollView (vertical
-// scrolling passes through to Home), clicks select a side cover or open the
+// Input: horizontal swipes and mouse drags turn the track. Vertical scrolling
+// passes through to Home. Clicks select a side cover or open the
 // selected one, and ← → / Return / Space work when the track has focus. No
 // timers: nothing advances on its own, and a hidden Home does no work.
 
@@ -30,18 +31,17 @@ struct HomeHeroGallery: View {
     @ObservedObject private var history = WatchHistory.shared
     @ObservedObject private var library = LibraryStore.shared
 
-    @State private var centered: String?
-    @State private var trackWidth: CGFloat = 0
+    @State private var cursor: Int?
     @State private var ambient: AmbientArt?
     @State private var playPendingItemID: String?
     @FocusState private var trackFocused: Bool
 
     private var ids: [String] { entries.map(\.id) }
-    private var currentIndex: Int { centered.flatMap { ids.firstIndex(of: $0) } ?? 0 }
+    private var position: Int { cursor ?? selection.index(in: ids) ?? 0 }
+    private var currentIndex: Int { GalleryTrack.index(position, count: entries.count) }
     private var currentItem: MediaItem? { entries.isEmpty ? nil : entries[min(currentIndex, entries.count - 1)].item }
     private var coverHeight: CGFloat { CGFloat(HomeGalleryDepth.coverHeight(heroHeight: Double(height))) }
     private var coverWidth: CGFloat { CGFloat(HomeGalleryDepth.coverWidth(heroHeight: Double(height))) }
-    private var spacing: CGFloat { (coverWidth * 0.12).rounded() }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -57,18 +57,8 @@ struct HomeHeroGallery: View {
         .frame(height: height)
         .preference(key: AmbientArtKey.self, value: ambient)
         .artContext(!entries.isEmpty)
-        .onAppear {
-            let remembered = selection.index(in: ids).map { ids[$0] }
-            centered = remembered ?? ids.first
-            selection.id = centered
-        }
-        .onChange(of: ids) { _, current in
-            if centered.map({ !current.contains($0) }) ?? true { centered = current.first }
-        }
-        .onChange(of: centered) { _, id in
-            if let id { selection.id = id }
-            if playPendingItemID != nil { playPendingItemID = nil }
-        }
+        .onAppear { restoreSelection() }
+        .onChange(of: ids) { _, _ in restoreSelection() }
         .onDisappear { playPendingItemID = nil }
         .task(id: ambientSource) { await loadAmbient() }
     }
@@ -76,49 +66,9 @@ struct HomeHeroGallery: View {
     // MARK: Track
 
     private var track: some View {
-        let pitch = coverWidth + spacing
-        let width = trackWidth
-        let still = reduceMotion
-        return ScrollViewReader { reader in
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: spacing) {
-                    ForEach(entries) { entry in
-                        let selected = entry.id == (centered ?? ids.first)
-                        HomeGalleryCover(item: entry.item, width: coverWidth, height: coverHeight,
-                                         selected: selected, focused: selected && trackFocused)
-                            .visualEffect { content, proxy in
-                                let frame = proxy.frame(in: .scrollView(axis: .horizontal))
-                                let distance = pitch > 0 && width > 0 ? Double((frame.midX - width / 2) / pitch) : 0
-                                let effect = HomeGalleryDepth.effect(distance: distance, reduceMotion: still)
-                                return content
-                                    .scaleEffect(effect.scale)
-                                    .rotation3DEffect(.degrees(effect.turn), axis: (x: 0, y: 1, z: 0), perspective: 0.7)
-                                    .opacity(effect.opacity)
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture { tap(entry) }
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(entry.item.name)
-                            .accessibilityHint(selected ? "Opens details" : "Selects this title")
-                            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-                            .accessibilityAction { tap(entry) }
-                            .id(entry.id)
-                    }
-                }
-                .scrollTargetLayout()
-            }
-            .scrollIndicators(.never)
-            .scrollTargetBehavior(.viewAligned)
-            .scrollPosition(id: $centered, anchor: .center)
-            .contentMargins(.horizontal, max(0, (trackWidth - coverWidth) / 2), for: .scrollContent)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { trackWidth = $0 }
-            .onChange(of: trackWidth) { _, _ in
-                // The margins that centre a cover depend on the width; re-centre
-                // the selected cover when it is first known or the window resizes.
-                // Never on scroll, so a fling is never fought.
-                if let centered { reader.scrollTo(centered, anchor: .center) }
-            }
-        }
+        GalleryPosters(entries: entries, position: position, width: coverWidth, height: coverHeight,
+                       focused: trackFocused, active: screenIsActive, reduceMotion: reduceMotion,
+                       move: { _ = move($0) }, open: onOpenDetails)
         .focusable()
         .focused($trackFocused)
         .focusEffectDisabled()
@@ -172,7 +122,7 @@ struct HomeHeroGallery: View {
         return FGlassGroup(spacing: 10) {
             HStack(spacing: 10) {
                 Droplet(icon: "chevron.left", size: 36, accessibilityTitle: "Previous featured title") { _ = move(-1) }
-                    .disabled(currentIndex == 0)
+                    .disabled(entries.count < 3 && currentIndex == 0)
                 Droplet(icon: saved ? "bookmark.fill" : "bookmark", size: 48,
                         accessibilityTitle: saved ? "Remove \(item.name) from library" : "Add \(item.name) to library") {
                     _ = library.toggle(item)
@@ -190,26 +140,28 @@ struct HomeHeroGallery: View {
                     onOpenDetails(item)
                 }
                 Droplet(icon: "chevron.right", size: 36, accessibilityTitle: "Next featured title") { _ = move(1) }
-                    .disabled(currentIndex >= entries.count - 1)
+                    .disabled(entries.count < 3 && currentIndex >= entries.count - 1)
             }
         }
     }
 
     // MARK: Actions
 
-    private func tap(_ entry: HomeHeroEntry) {
-        if entry.id == centered {
-            onOpenDetails(entry.item)
-        } else {
-            withAnimation(reduceMotion ? nil : Motion.sheet) { centered = entry.id }
-        }
+    private func restoreSelection() {
+        let index = selection.index(in: ids) ?? 0
+        cursor = index
+        selection.id = ids.indices.contains(index) ? ids[index] : nil
+        playPendingItemID = nil
     }
 
     @discardableResult
     private func move(_ offset: Int) -> Bool {
-        let next = HomeGalleryDepth.step(from: currentIndex, by: offset, count: ids.count)
-        guard ids.indices.contains(next), next != currentIndex else { return false }
-        withAnimation(reduceMotion ? nil : Motion.sheet) { centered = ids[next] }
+        let next = GalleryTrack.target(from: position, by: offset, count: entries.count)
+        let index = GalleryTrack.index(next, count: entries.count)
+        guard entries.indices.contains(index), index != currentIndex else { return false }
+        selection.id = entries[index].id
+        playPendingItemID = nil
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.29, extraBounce: 0)) { cursor = next }
         return true
     }
 
@@ -224,7 +176,7 @@ struct HomeHeroGallery: View {
 
     /// Only while Home is the visible, active screen.
     private var ambientSource: URL? {
-        guard screenIsActive, scenePhase == .active, let item = currentItem else { return nil }
+        guard screenIsActive, scenePhase == .active || SnapshotHarness.isActive, let item = currentItem else { return nil }
         return (item.poster ?? item.background).flatMap(URL.init(string:))
     }
 
@@ -272,5 +224,126 @@ private struct HomeGalleryCover: View {
         .clipShape(shape)
         .overlay { shape.strokeBorder(Theme.ink.opacity(selected ? 0.18 : 0.08), lineWidth: 1) }
         .fFocusRing(shape, isFocused: focused)
+    }
+}
+
+
+/// Keep dragging local to the small set of covers. The metadata, history,
+/// playback buttons and the entire Home grid stay out of per-pixel updates.
+private struct GalleryPosters: View {
+    let entries: [HomeHeroEntry]
+    let position: Int
+    let width: CGFloat
+    let height: CGFloat
+    let focused: Bool
+    let active: Bool
+    let reduceMotion: Bool
+    let move: (Int) -> Void
+    let open: (MediaItem) -> Void
+
+    @GestureState private var translation: CGFloat = 0
+    private var pitch: CGFloat { max(1, width * 0.944) }
+
+    var body: some View {
+        ZStack {
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                let distance = GalleryTrack.distance(Double(index - position), count: entries.count)
+                let selected = distance == 0
+                let relative = Double(index - position) + Double(translation / pitch)
+                let pose = GalleryTrack.pose(offset: relative, count: entries.count, reduceMotion: reduceMotion)
+                HomeGalleryCover(item: entry.item, width: width, height: height,
+                                 selected: selected, focused: selected && focused)
+                    .contentShape(Rectangle())
+                    .onTapGesture { selected ? open(entry.item) : move(Int(distance)) }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(entry.item.name)
+                    .accessibilityHint(selected ? "Opens details" : "Selects this title")
+                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityAction { selected ? open(entry.item) : move(Int(distance)) }
+                    .modifier(GalleryProjection(relative: relative, count: entries.count, width: width,
+                                                reduceMotion: reduceMotion))
+                    .allowsHitTesting(pose.opacity > 0.1)
+                    .accessibilityHidden(pose.opacity < 0.1)
+                    .zIndex(1 - abs(distance))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .contentShape(Rectangle())
+        .simultaneousGesture(drag)
+        .overlay {
+            if active && entries.count > 1 { GalleryWheel(move: move) }
+        }
+        .animation(reduceMotion || translation != 0 ? nil : .snappy(duration: 0.29, extraBounce: 0),
+                   value: translation == 0)
+    }
+
+    private var drag: some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .local)
+            .updating($translation) { event, amount, transaction in
+                guard entries.count > 1, abs(event.translation.width) > abs(event.translation.height) else { return }
+                transaction.animation = nil
+                let movingPastEnd = entries.count == 2
+                    && ((position == 0 && event.translation.width > 0) || (position == 1 && event.translation.width < 0))
+                amount = event.translation.width * (movingPastEnd ? 0.15 : 1)
+            }
+            .onEnded { event in
+                guard abs(event.translation.width) > abs(event.translation.height) else { return }
+                move(GalleryTrack.release(translation: event.translation.width,
+                                          predicted: event.predictedEndTranslation.width, pitch: pitch))
+            }
+    }
+}
+
+/// Animate the unwrapped travel. Interpolating an x offset instead would
+/// send a jacket across the front when it wraps around the back.
+private struct GalleryProjection: AnimatableModifier {
+    var relative: Double
+    let count: Int
+    let width: CGFloat
+    let reduceMotion: Bool
+    var animatableData: Double {
+        get { relative }
+        set { relative = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let pose = GalleryTrack.pose(offset: relative, count: count, reduceMotion: reduceMotion)
+        return content
+            .scaleEffect(pose.scale)
+            .rotation3DEffect(.degrees(pose.turn), axis: (x: 0, y: 1, z: 0), perspective: 0.42)
+            .opacity(pose.opacity)
+            .offset(x: pose.x * width)
+    }
+}
+
+/// Only the pointer above this strip can turn it. AppKit continues to route
+/// vertical wheel events, normal clicks, drags and keyboard focus to Home.
+private struct GalleryWheel: NSViewRepresentable {
+    let move: (Int) -> Void
+
+    func makeNSView(context: Context) -> Surface { Surface() }
+    func updateNSView(_ view: Surface, context: Context) { view.move = move }
+
+    final class Surface: NSView {
+        var move: ((Int) -> Void)?
+        private var lastScroll: TimeInterval?
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let event = NSApp.currentEvent, event.type == .scrollWheel,
+                  abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) else { return nil }
+            return super.hitTest(point)
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            let dx = event.scrollingDeltaX
+            guard abs(dx) > abs(event.scrollingDeltaY), !event.modifierFlags.contains(.control) else {
+                super.scrollWheel(with: event)
+                return
+            }
+            guard event.momentumPhase.isEmpty, !event.hasPreciseScrollingDeltas || abs(dx) > 2 else { return }
+            let advance = lastScroll.map { event.timestamp - $0 > 0.145 } ?? true
+            lastScroll = event.timestamp
+            if advance || event.phase.contains(.began) { move(dx < 0 ? 1 : -1) }
+        }
     }
 }

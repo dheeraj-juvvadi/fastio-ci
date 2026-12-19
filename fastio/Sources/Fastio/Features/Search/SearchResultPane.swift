@@ -10,6 +10,7 @@ struct SearchResultPane<Trailing: View>: View {
     let highlightedID: String?
     let onFocusField: (() -> Void)?
     let onClear: (() -> Void)?
+    let onRetry: (() -> Void)?
     let onOpen: (MediaItem) -> Void
     let onPlay: (MediaItem) -> Void
     let onPerson: (SearchPerson) -> Void
@@ -62,7 +63,13 @@ struct SearchResultPane<Trailing: View>: View {
                     }
                     if !projection.people.isEmpty {
                         heading("People").padding(.top, projection.topHit == nil ? 0 : 14)
-                        people.id("search-people")
+                        if scope == .people {
+                            ForEach(projection.people) { hit in
+                                credit(hit, expanded: true)
+                            }
+                        } else {
+                            people.id("search-people")
+                        }
                     }
                     if !projection.titles.isEmpty {
                         if projection.fallbackMessage == nil {
@@ -110,6 +117,7 @@ struct SearchResultPane<Trailing: View>: View {
                 case .moveToList: beginNavigation(reader)
                 case .details, .play:
                     if let selected { activate(selected, details: command.action == .details) }
+                    else if command.action == .play { onRetry?() }
                 }
             }
             .onChange(of: scope) { _, _ in reader.scrollTo("search-start", anchor: .top) }
@@ -126,7 +134,8 @@ struct SearchResultPane<Trailing: View>: View {
 
     private func move(by delta: Int, reader: ScrollViewProxy) {
         let hits = projection.hits
-        let position = hits.firstIndex { $0.id == selected?.id }
+        let currentID = selected?.id
+        let position = hits.firstIndex { $0.id == currentID }
         guard let next = SearchListModel.step(from: position, by: delta, count: hits.count) else {
             focused = false
             if let onFocusField { onFocusField() } else { SearchFocusState.shared.request() }
@@ -134,7 +143,7 @@ struct SearchResultPane<Trailing: View>: View {
         }
         let hit = hits[next]
         selectionID = hit.id
-        reader.scrollTo(hit.person == nil ? hit.id : "search-people")
+        reader.scrollTo(hit.person == nil || scope == .people ? hit.id : "search-people")
     }
 
     private func activate(_ hit: SearchHit, details: Bool) {
@@ -159,18 +168,23 @@ struct SearchResultPane<Trailing: View>: View {
                         open: { onOpen(hit.item) }, play: { onPlay(hit.item) })
     }
 
+    @ViewBuilder private func credit(_ hit: SearchHit, expanded: Bool) -> some View {
+        if let person = hit.person {
+            SearchPersonRow(person: person, selected: selected?.id == hit.id,
+                            creditTitle: expanded ? hit.item.name : nil) {
+                selectionID = hit.id
+                focused = true
+            }
+            .accessibilityAction(named: "Details") { activate(hit, details: true) }
+        }
+    }
+
     private var people: some View {
         ScrollViewReader { reader in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 2) {
                     ForEach(projection.people) { hit in
-                        if let person = hit.person {
-                            SearchPersonRow(person: person, selected: selected?.id == hit.id) {
-                                selectionID = hit.id
-                                focused = true
-                            }
-                            .accessibilityAction(named: "Details") { activate(hit, details: true) }
-                        }
+                        credit(hit, expanded: false)
                     }
                 }
             }

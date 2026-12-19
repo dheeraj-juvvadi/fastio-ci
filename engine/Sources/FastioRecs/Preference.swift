@@ -62,6 +62,7 @@ struct Taste {
         let season: Int?
         let sessionInterest: Double
         let theatre: Bool
+        let premiumUntil: Date?
         let snoozed: Bool
         let eventOnly: Bool
         let premiumArrival: Date?
@@ -120,7 +121,6 @@ struct Taste {
             let rating = events.last { $0.signal == .rating }?.value
             let watches = events.filter { [.start, .progress, .finish, .rewatch].contains($0.signal) }
             let attended = events.last { $0.signal == .alreadySeen }
-            let locallyWatched = watches.contains { [.history, .stats, .supabase, .app].contains($0.source) }
             let finished = attended != nil || events.contains { $0.signal == .rating && $0.source != .app } || watches.contains { $0.signal == .finish || $0.signal == .rewatch || $0.value >= 0.9 && $0.signal == .progress }
             let watched = finished || !watches.isEmpty || events.contains {
                 $0.source == .history || $0.source == .letterboxd && $0.signal == .rating
@@ -170,10 +170,7 @@ struct Taste {
             let resting = now < restUntil
             let shown = resting || impressionKeys.count < 3 ? impressionKeys.count : 0
             let latestProgress = watches.last { [.history, .supabase, .app, .trakt, .simkl].contains($0.source) }
-            let theatre = !locallyWatched && watches.contains { watch in
-                watch.source == .letterboxd && (title.theatricalIndia ?? title.release)
-                    .map { (-3...18).contains(days(watch.date, since: $0)) } == true
-            }
+            let theatre = TheatreVisit(title: title, events: events, now: now)
             let currentAvailability = events.last { [.availability, .intent].contains($0.signal) }
             let copyHistory = events.filter { ($0.signal == .availability || $0.signal == .intent) && $0.cached != nil }
             let lastUncached = copyHistory.last { $0.cached == false }?.date ?? .distantPast
@@ -208,7 +205,8 @@ struct Taste {
                              core: core, resting: resting, rejected: excluded, shown: shown,
                              last: last.date, activity: latestProgress?.date, fraction: fraction,
                              season: latestProgress?.season, sessionInterest: max(-0.3, min(0.3, interest)),
-                             theatre: theatre, snoozed: snoozed, eventOnly: eventOnly, premiumArrival: arrived, cacheArrival: cachedArrival)
+                             theatre: theatre != nil, premiumUntil: theatre?.premiumUntil,
+                             snoozed: snoozed, eventOnly: eventOnly, premiumArrival: arrived, cacheArrival: cachedArrival)
         }
         self.items = items
         sampleCount = items.values.filter { $0.started || $0.finished || abs($0.score) > 0.05 }.count

@@ -110,6 +110,7 @@ final class EmbeddedMPV: @unchecked Sendable {
             observe("video-out-params/aspect", MPV_FORMAT_DOUBLE)
             observe("video-params/aspect", MPV_FORMAT_DOUBLE)
             observe("user-data/fastio-next", MPV_FORMAT_STRING)
+            observe("user-data/fastio-next-still", MPV_FORMAT_STRING)
             observe("user-data/fastio-scene-preview", MPV_FORMAT_STRING)
             observe("user-data/fastio-build-paused", MPV_FORMAT_STRING)
             observe("user-data/fastio-party-input", MPV_FORMAT_STRING)
@@ -461,7 +462,11 @@ final class EmbeddedMPV: @unchecked Sendable {
             } else if id == MPV_EVENT_FILE_LOADED {
                 emit("file-loaded", nil)
             } else if id == MPV_EVENT_PLAYBACK_RESTART {
-                emit("playback-restart", nil)
+                // The next time-pos notification can trail this event. Read
+                // the landed time on the event pump before reporting a seek.
+                var seconds = Double.nan
+                let result = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &seconds)
+                emit("playback-restart", result >= 0 && seconds.isFinite && seconds >= 0 ? seconds : nil)
             }
         }
     }

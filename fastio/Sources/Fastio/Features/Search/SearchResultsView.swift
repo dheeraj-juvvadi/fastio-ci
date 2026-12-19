@@ -16,6 +16,7 @@ struct SearchResultsView: View {
     var onClear: (() -> Void)?
     var onSelectRecent: ((String) -> Void)?
     var onDiscover: (() -> Void)?
+    var highlightedRecent: String?
 
     @Environment(\.screenIsActive) private var active
     @ObservedObject private var settings = Settings.shared
@@ -28,11 +29,11 @@ struct SearchResultsView: View {
     @State private var metadata = SearchFactSnapshot()
     @State private var playItem: MediaItem?
     @State private var person: SearchPerson?
+    @State private var recent: [MediaItem] = []
 
     private var working: Bool { store.isLoading || store.isPending || !store.loadingGroups.isEmpty }
 
     var body: some View {
-        let recent = recentTitles()
         let display = query.isEmpty ? recent : store.displayItems
         let known = query.isEmpty || store.selectedAddon != nil ? [] : recent
         let sections = query.isEmpty ? [] : store.visibleSections
@@ -54,7 +55,7 @@ struct SearchResultsView: View {
                             showsPeople: showsPeople, showsCounts: !query.isEmpty && (!waiting || !display.isEmpty))
             SearchResultPane(projection: projection, query: query, order: order, scope: $scope,
                              fieldCommand: fieldCommand, focusGeneration: topHitFocusGeneration,
-                             highlightedID: highlightedID, onFocusField: onFocusField, onClear: onClear,
+                             highlightedID: highlightedID, onFocusField: onFocusField, onClear: onClear, onRetry: onRetry,
                              onOpen: { onOpenDetails?($0) }, onPlay: { playItem = $0 }, onPerson: { person = $0 },
                              state: { state(for: $0, facts: facts) },
                              trailing: {
@@ -62,12 +63,17 @@ struct SearchResultsView: View {
                                                     empty: projection.hits.isEmpty, loading: waiting,
                                                     hasFallback: projection.fallbackMessage != nil,
                                                     onRetry: onRetry, onSeeAll: onSeeAll, onFocusField: onFocusField,
-                                                    onSelectRecent: onSelectRecent, onDiscover: onDiscover)
+                                                    onSelectRecent: onSelectRecent, onDiscover: onDiscover,
+                                                    highlightedRecent: highlightedRecent)
                              })
         }
         .frame(height: onDiscover == nil ? 560 : nil, alignment: .top)
         .padding(.horizontal, horizontalPadding)
         .environment(\.customPosterSurface, .search)
+        .onChange(of: active, initial: true) { _, _ in updateRecent() }
+        .onChange(of: searches.enabled) { _, _ in updateRecent() }
+        .onChange(of: history.entries) { _, _ in updateRecent() }
+        .onChange(of: library.items) { _, _ in updateRecent() }
         .task(id: active ? request : nil) {
             guard active, !store.isPending else { return }
             guard !display.isEmpty || !known.isEmpty else {
@@ -101,10 +107,11 @@ struct SearchResultsView: View {
         return codes
     }
 
-    private func recentTitles() -> [MediaItem] {
-        guard searches.enabled, query.isEmpty || store.selectedAddon == nil else { return [] }
-        let saved = Array(settings.home.seriesMetadata.values) + library.savedItems.map(\.mediaItem)
-        return SearchProjection.recent(entries: history.entries, saved: saved, enabled: searches.enabled)
+    private func updateRecent() {
+        guard searches.enabled else { recent = []; return }
+        guard active else { return }
+        let saved = Array(settings.home.seriesMetadata.values) + library.items.map(\.mediaItem)
+        recent = SearchProjection.recent(entries: history.entries, saved: saved, enabled: true)
     }
 
     private func state(for item: MediaItem, facts: [String: SearchTitleFacts]) -> SearchTitleState {
@@ -113,7 +120,12 @@ struct SearchResultsView: View {
         let entries = history.entries.filter { $0.itemID == item.id && aliases.contains($0.mediaType) }
         let marked = watched.items.contains { $0.itemID == item.id && aliases.contains($0.type) } ||
             entries.contains(where: \.isEffectivelyCompleted)
-        let progress = HomeHeroProgress.progress(for: item, entries: entries.filter { $0.progress > 0 || $0.watched })
+        var progress = HomeHeroProgress.progress(for: item, entries: entries.filter { $0.progress > 0 || $0.watched })
+        if item.type == .movie, progress.runtimeMinutes == nil,
+           let seconds = entries.max(by: { $0.updatedAt < $1.updatedAt })?.durationSeconds,
+           seconds >= WatchHistory.minRealContentDurationSeconds, seconds < 24 * 3600 {
+            progress.runtimeMinutes = Int((seconds / 60).rounded())
+        }
         return SearchTitleState(item: item, facts: facts[SearchFactsLogic.key(item)] ?? SearchTitleFacts(),
                                 progress: progress, watched: marked, saved: library.isSaved(id: item.id, type: type))
     }

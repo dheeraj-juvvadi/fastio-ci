@@ -100,17 +100,27 @@ struct SearchResultRow: View {
     private func save() { LibraryStore.shared.toggle(state.item) }
     private func toggleWatched() { WatchedStore.shared.toggle(state.item) }
 
+    @ViewBuilder private func posterArt(size: CGSize) -> some View {
+        let fallback = (state.item.poster ?? state.item.background).flatMap(URL.init(string:))
+        let preferences = Settings.shared.posters
+        if preferences.artSource == .pictorium {
+            PictoriumPosterArt(item: state.item, fallbackURL: fallback, targetSize: size,
+                               instance: preferences.pictoriumInstance,
+                               language: EnrichmentStore.shared.settings.tmdbLanguage)
+        } else {
+            CachedImage(url: fallback, targetSize: size, placeholder: { Theme.raised2 }, failure: {
+                Text(String(state.item.name.prefix(1))).jbs(15, .bold).foregroundStyle(Theme.ink2)
+            })
+        }
+    }
+
     private var poster: some View {
         let size = CGSize(width: 36, height: 54)
         return Theme.raised2
             .frame(width: size.width, height: size.height)
             .overlay {
                 if active {
-                    CachedImage(url: (state.item.poster ?? state.item.background).flatMap(URL.init(string:)),
-                                targetSize: size, placeholder: { Theme.raised2 }, failure: {
-                        Text(String(state.item.name.prefix(1))).jbs(15, .bold).foregroundStyle(Theme.ink2)
-                    })
-                    .customPoster(for: state.item, on: .search, size: size)
+                    posterArt(size: size).customPoster(for: state.item, on: .search, size: size)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 5))
@@ -136,6 +146,7 @@ struct SearchProgressLine: View {
 struct SearchPersonRow: View {
     let person: SearchPerson
     let selected: Bool
+    let creditTitle: String?
     let select: () -> Void
     @State private var hovered = false
 
@@ -145,10 +156,12 @@ struct SearchPersonRow: View {
                 SearchPortrait(person: person, size: 34)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(person.name).jbs(13, .regular).foregroundStyle(Theme.ink)
-                    if let role = person.role { Text(role).jbs(11, .regular).foregroundStyle(Theme.ink2) }
+                    if let role = joined([person.role, creditTitle]) {
+                        Text(role).jbs(12, .regular).foregroundStyle(Theme.ink2)
+                    }
                 }
                 .lineLimit(1)
-                .frame(maxWidth: 164, alignment: .leading)
+                .frame(maxWidth: creditTitle == nil ? 164 : .infinity, alignment: .leading)
             }
             .padding(.horizontal, 10)
             .frame(height: 50)

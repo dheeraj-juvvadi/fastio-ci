@@ -239,18 +239,22 @@ public final class SimklClient: ObservableObject {
 
     // MARK: Authorized API
 
-    private func token() throws -> String {
-        guard let token = store.state(for: .simkl).token else {
+    private func token(profileID: String? = nil, grant: String? = nil) throws -> String {
+        guard let token = store.state(for: .simkl, profileID: profileID).token else {
             throw TrackingError.notAuthenticated("Simkl")
         }
+        guard grant == nil || token.scrobbleGrant == grant else { throw CancellationError() }
         return token.accessToken
     }
 
+    @MainActor
     public func authorizedRequest(
         path: String,
         method: String = "GET",
         query: [String: String] = [:],
-        json: [String: Any]? = nil
+        json: [String: Any]? = nil,
+        profileID: String? = nil,
+        grant: String? = nil
     ) async throws -> TrackingHTTPResponse {
         try Task.checkCancellation()
         var params = query
@@ -261,7 +265,7 @@ public final class SimklClient: ObservableObject {
         var headers = [
             "User-Agent": "\(Self.appName)/\(Self.appVersion)",
             "Accept": "application/json",
-            "Authorization": "Bearer \(try token())",
+            "Authorization": "Bearer \(try token(profileID: profileID, grant: grant))",
         ]
         if json != nil { headers["Content-Type"] = "application/json" }
         return try await TrackingHTTP.request(url, method: method, headers: headers, json: json)
@@ -293,7 +297,9 @@ public final class SimklClient: ObservableObject {
     public func scrobble(
         action: TrackingScrobbleAction,
         media: TrackingMediaReference,
-        progressPercent: Double
+        progressPercent: Double,
+        profileID: String? = nil,
+        grant: String? = nil
     ) async throws {
         let clamped = min(max(progressPercent, 0), 100)
         let rounded = (clamped * 100).rounded() / 100
@@ -315,7 +321,9 @@ public final class SimklClient: ObservableObject {
         let response = try await authorizedRequest(
             path: "/scrobble/\(action.wireValue)",
             method: "POST",
-            json: body
+            json: body,
+            profileID: profileID,
+            grant: grant
         )
         // Source treats a 409 stop as success.
         guard response.isSuccess || (action == .stop && response.status == 409) else {

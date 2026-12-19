@@ -5,7 +5,25 @@ import SwiftUI
 extension RecsPage.Card {
     var mediaItem: MediaItem {
         MediaItem(id: "tmdb:\(id.tmdb)", type: id.kind == .movie ? .movie : .series,
-                  name: name, poster: poster, background: backdrop)
+                  name: name, poster: poster, background: backdrop, logo: logo)
+    }
+
+    func premiumEligible(at now: Date, history: [WatchHistoryEntry]) -> Bool {
+        guard template == "premium-home", id.kind == .movie, let premiumUntil, premiumUntil > now,
+              poster?.isEmpty == false else { return false }
+        let movieID = mediaItem.id
+        return !history.contains { $0.mediaType == "movie" && $0.itemID == movieID }
+    }
+
+    /// Use an actual provider video ID if known. A numeric episode metadata
+    /// identifier alone is not a valid playback ID.
+    func sourceVideo(for target: HomeSpotlightFacts.Episode, in item: MediaItem) -> Video {
+        if let video = item.videos?.first(where: {
+            $0.season == target.season && $0.episode == target.episode && !$0.id.isEmpty
+        }) { return video }
+        let suffix = ":\(target.season):\(target.episode)"
+        let playable = episodeID.flatMap { $0 == item.id + suffix ? $0 : nil }
+        return Video(id: playable ?? (item.id + suffix), season: target.season, episode: target.episode)
     }
 }
 
@@ -17,11 +35,13 @@ struct HomeForYouSlot<Fallback: View>: View {
     let focus: FocusState<String?>.Binding
     let open: (MediaItem) -> Void
     let play: (MediaItem) -> Void
+    let playEpisode: (MediaItem, Video) -> Void
     @ViewBuilder let fallback: () -> Fallback
 
     var body: some View {
         if let page = snapshotPage ?? ForYouHost.shared.page {
-            HomeForYou(page: page, padding: padding, heroHeight: heroHeight, focus: focus, open: open, play: play)
+            HomeForYou(page: page, padding: padding, heroHeight: heroHeight, focus: focus,
+                       open: open, play: play, playEpisode: playEpisode)
         } else {
             fallback()
         }
@@ -35,6 +55,7 @@ struct HomeForYou: View {
     let focus: FocusState<String?>.Binding
     let open: (MediaItem) -> Void
     let play: (MediaItem) -> Void
+    let playEpisode: (MediaItem, Video) -> Void
 
     var body: some View {
         // Home A, one grid: the header, the lead feature, every row and the
@@ -58,14 +79,21 @@ struct HomeForYou: View {
                                       rowFocus: focus, rowID: "for-you/" + row.id, recommendations: row.cards)
                     .id("for-you/" + row.id)
             }
+            if let premium = page.premium {
+                PremiumHomePick(card: premium, open: open, play: play)
+                    .padding(.horizontal, padding)
+                    .id(premium.id)
+            }
             if let spotlight = page.spotlight {
-                // Read once per render from local stores (not observed):
-                // only approved treatments with real data are drawn.
-                let facts = HomeSpotlightFacts.from(card: spotlight,
-                                                    known: Array(Settings.shared.home.seriesMetadata.values),
-                                                    history: WatchHistory.shared.entries)
+                let facts = spotlightFacts(spotlight)
                 if let treatment = facts.treatment {
-                    HomeSpotlightCard(card: spotlight, facts: facts, treatment: treatment, open: open, play: play)
+                    HomeSpotlightCard(card: spotlight, facts: facts, treatment: treatment, open: open) { item in
+                        if let target = facts.newEpisode {
+                            guard spotlightFacts(spotlight).newEpisode == target else { open(item); return }
+                            let series = Settings.shared.home.seriesMetadata[item.id] ?? item
+                            playEpisode(series, spotlight.sourceVideo(for: target, in: series))
+                        } else { play(item) }
+                    }
                         .padding(.horizontal, padding)
                         .padding(.top, treatment == .animeBreakout ? 44 : 0)
                         .id("spotlight/" + spotlight.mediaItem.id)
@@ -74,9 +102,43 @@ struct HomeForYou: View {
         }
     }
 
+    private func spotlightFacts(_ card: RecsPage.Card) -> HomeSpotlightFacts {
+        let known = Settings.shared.home.seriesMetadata[card.mediaItem.id].map { [$0] } ?? []
+        return HomeSpotlightFacts.from(card: card, known: known, history: WatchHistory.shared.entries)
+    }
+
     private func feature(_ card: RecsPage.Card, row: String, height: CGFloat) -> some View {
         ForYouFeature(card: card, row: row, height: height, open: open, play: play)
             .id(card.id)
+    }
+}
+
+/// Time-bounded proof belongs to a single feature, never to a full shelf.
+private struct PremiumHomePick: View {
+    let card: RecsPage.Card
+    let open: (MediaItem) -> Void
+    let play: (MediaItem) -> Void
+    @ObservedObject private var history = WatchHistory.shared
+    @Environment(\.screenIsActive) private var active
+    @State private var expired = false
+
+    var body: some View {
+        if !expired, card.premiumEligible(at: Date(), history: history.entries) {
+            VStack(alignment: .leading, spacing: 12) {
+                RowHeader(title: "Now available at home", action: nil) { EmptyView() }
+                ForYouFeature(card: card, row: "premium", height: 284, open: open) { item in
+                    if card.premiumEligible(at: Date(), history: history.entries) { play(item) }
+                    else { open(item) }
+                }
+                .clipShape(.rect(cornerRadius: Radius.card))
+            }
+            .task(id: active) {
+                guard active, let until = card.premiumUntil else { return }
+                do { try await Task.sleep(for: .seconds(max(0, until.timeIntervalSinceNow))) }
+                catch { return }
+                expired = true
+            }
+        }
     }
 }
 

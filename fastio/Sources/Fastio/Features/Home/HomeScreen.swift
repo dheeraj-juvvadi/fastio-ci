@@ -252,7 +252,7 @@ struct HomeScreen: View {
             if screenIsActive, path.isEmpty, collectionRequest == nil, shuffleTarget == nil,
                !showingContinueWatching {
                 HomeForYouSlot(snapshotPage: snapshotRecommendations, padding: padding, heroHeight: heroHeight,
-                               focus: $focusedCard, open: open, play: playTitle) {
+                               focus: $focusedCard, open: open, play: playTitle, playEpisode: playFeaturedEpisode) {
                     if shelfPlan.ids.isEmpty { emptyState }
                 }
             } else if shelfPlan.ids.isEmpty {
@@ -302,6 +302,10 @@ struct HomeScreen: View {
     private func playTitle(_ item: MediaItem) {
         if let onOpenDetails { onOpenDetails(item) }
         else { path.append(HomePlayRequest(item: item)) }
+    }
+
+    private func playFeaturedEpisode(_ item: MediaItem, _ video: Video) {
+        path.append(HomeSourceRequest(item: item, sources: DetailSourceRequest(video: video, startOver: false)))
     }
 
     private var emptyState: some View {

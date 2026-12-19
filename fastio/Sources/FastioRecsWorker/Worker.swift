@@ -90,14 +90,19 @@ enum RecsWorker {
         try await drain(work, resolver: resolver, store: store, engine: engine)
 
         var artworkCache = try ArtworkPrewarmer(directory: work.imageDirectory)
+        let localArt = RecsArtworkCache(directory: work.imageDirectory)
+        let supplied = work.spotlightMetadata ?? []
+        let metadata = Dictionary(supplied.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let now = Date.now
         var rejected = Set<TitleID>()
         var page = RecsPage(hero: nil, rows: [], spotlight: nil)
         // Retry once so artwork failures can be replaced by other qualifying titles.
         for attempt in 0...1 {
-            guard let result = try await engine.run(requiresPoster: true, excluding: rejected) else { return }
+            guard let result = try await engine.run(now: now, requiresPoster: true, excluding: rejected,
+                                                    spotlightMetadata: supplied, artwork: localArt) else { return }
             let shelves = result.page.rows.enumerated().filter { !$0.element.isProgress }
             let selected = shelves.flatMap { $0.element.titles } + result.page.spotlights.map(\.title)
-                + [result.page.hero].compactMap { $0 }
+                + [result.page.hero, result.page.premium?.title].compactMap { $0 }
             let ranked = Dictionary(uniqueKeysWithValues: result.ranked.map { ($0.title.id, $0) })
             let catalog = try await store.titles(ids: Set(selected).subtracting(ranked.keys))
             func card(_ id: TitleID) -> RecsPage.Card? {
@@ -108,31 +113,50 @@ enum RecsWorker {
                 }
                 return RecsPage.Card(id: id, name: title.name, poster: poster,
                                      backdrop: artwork(title.backdrop, width: 780),
-                                     lane: ranked[id]?.lane, propensity: ranked[id]?.propensity)
+                                     lane: ranked[id]?.lane, propensity: ranked[id]?.propensity,
+                                     era: result.page.periods?[id])
             }
-            let rows = shelves.map { index, row in
-                (row.template, RecsPage.Row(id: "\(index):\(row.template)", label: row.label, cards: row.titles.compactMap(card)))
+            let rows = shelves.map { index, row -> (String, RecsPage.Row) in
+                let cards = row.titles.compactMap { id -> RecsPage.Card? in
+                    guard row.isEra else { return card(id) }
+                    guard let title = ranked[id]?.title ?? catalog[id],
+                          let period = result.page.periods?[id] else { return nil }
+                    return localArt.eraCard(title, era: period, lane: ranked[id]?.lane, propensity: ranked[id]?.propensity,
+                                            metadata: metadata[id])
+                }
+                return (row.template, RecsPage.Row(id: "\(index):\(row.template)", label: row.label, cards: cards))
             }
             let hero = result.page.hero.flatMap(card)
-            let spotlights = result.page.spotlights.compactMap { card($0.title) }
-            let featured = [hero].compactMap { $0 } + spotlights
-            let cards = rows.flatMap { $0.1.cards } + featured
-            await artworkCache.warm(cards.compactMap(\.poster) + featured.compactMap(\.backdrop))
+            // Only the existing poster rails and hero use the normal prewarmer.
+            // Extra artwork is matched against the encoded disk tier below.
+            let cards = rows.filter { $0.0 != "current-era" && $0.0 != "nostalgia" }
+                .flatMap { $0.1.cards } + [hero].compactMap { $0 }
+            await artworkCache.warm(cards.compactMap(\.poster) + [hero?.backdrop].compactMap { $0 })
             for card in cards where !artworkCache.isReady(card.poster) { rejected.insert(card.id) }
             func feature(_ card: RecsPage.Card) -> RecsPage.Card? {
                 guard artworkCache.isReady(card.poster) else { return nil }
                 return RecsPage.Card(id: card.id, name: card.name, poster: card.poster,
                                      backdrop: artworkCache.isReady(card.backdrop) ? card.backdrop : nil,
-                                     lane: card.lane, propensity: card.propensity)
+                                     lane: card.lane, propensity: card.propensity, era: card.era)
             }
             let preparedRows = rows.compactMap { template, row -> RecsPage.Row? in
-                let cards = row.cards.filter { artworkCache.isReady($0.poster) }
+                let cacheOnly = template == "current-era" || template == "nostalgia"
+                let cards = cacheOnly ? row.cards : row.cards.filter { artworkCache.isReady($0.poster) }
                 let minimum = template == "top" ? Recommender.maximumRowTitles : Recommender.minimumRowTitles
                 guard cards.count >= minimum else { return nil }
                 return RecsPage.Row(id: row.id, label: row.label, cards: cards)
             }
-            page = RecsPage(hero: hero.flatMap(feature), rows: preparedRows,
-                            spotlight: spotlights.lazy.compactMap(feature).first)
+            let spotlight = result.page.spotlights.lazy.compactMap { subject -> RecsPage.Card? in
+                let id = subject.title
+                guard let title = ranked[id]?.title ?? catalog[id] else { return nil }
+                return localArt.spotlight(subject, title: title, metadata: metadata[id],
+                    lane: ranked[id]?.lane, propensity: ranked[id]?.propensity, era: result.page.periods?[id], now: now)
+            }.first
+            let premium = result.page.premium.flatMap { pick -> RecsPage.Card? in
+                guard let title = ranked[pick.title]?.title ?? catalog[pick.title] else { return nil }
+                return localArt.premium(pick, title: title, metadata: metadata[pick.title], now: now)
+            }
+            page = RecsPage(hero: hero.flatMap(feature), rows: preparedRows, spotlight: spotlight, premium: premium)
             if attempt == 1 || rejected.isEmpty { break }
         }
         if !page.isEmpty {
@@ -154,11 +178,13 @@ enum RecsWorker {
             var pending: [RecsRecord] = []
             var events: [Event] = []
             for record in batch {
+                guard record.event.profile == work.profile else { continue }
                 if record.event.signal == .sessionOpened {
                     events.append(record.event)
                     continue
                 }
-                guard let id = try await resolver.id(record.media, allowNetwork: work.nightly) else {
+                let availability = record.event.signal == .availability
+                guard let id = try await resolver.id(record.media, allowNetwork: work.nightly && !availability) else {
                     if record.media.imdb != nil && record.event.date > Date.now.addingTimeInterval(-30 * 86_400) {
                         pending.append(record)
                     }
@@ -192,6 +218,8 @@ enum RecsWorker {
 }
 
 private extension Page.Row {
+    var isEra: Bool { template == "current-era" || template == "nostalgia" }
+
     /// Home builds its own Continue Watching shelf from the current profile history.
     var isProgress: Bool {
         template == "continue" || template == "continue-watching" || template == "next-season"

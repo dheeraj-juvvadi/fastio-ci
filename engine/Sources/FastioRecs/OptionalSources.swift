@@ -220,7 +220,10 @@ extension RecsStore {
         let requested = Set(titles)
         var events = [Event]()
         for row in try await source.checkCached(requested.sorted()) where requested.contains(row.title) {
-            var event = Event(key: "availability:\(row.title):\(date.timeIntervalSince1970)", profile: profile,
+            // Preserve conflicting observations so a denial at the same
+            // timestamp wins independently of the batch's iteration order.
+            let key = "availability:\(row.title):\(date.timeIntervalSince1970):\(row.cached):\(row.premium)"
+            var event = Event(key: key, profile: profile,
                               title: row.title, date: date, source: .app, signal: .availability)
             event.cached = row.cached
             event.premium = row.premium

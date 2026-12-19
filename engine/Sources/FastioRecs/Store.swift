@@ -69,13 +69,16 @@ public actor RecsStore {
     public func profiles() throws -> [String] { try database.profiles() }
 
     public func recordPage(_ page: Page, profile: String, week: String, day: String? = nil) throws {
+        // Episode eligibility changes as soon as playback starts. Never pin a
+        // profile's episode or its local artwork reference for the whole week.
+        let weekly = page.spotlights.filter { $0.template != "new-episode" }
         let saved: [Page.Spotlight]? = try database.get("spotlights", profile, week)
         if let saved {
             let templates = Set(saved.map(\.template))
-            let additions = page.spotlights.filter { !templates.contains($0.template) }
+            let additions = weekly.filter { !templates.contains($0.template) }
             if !additions.isEmpty { try database.save([("spotlights", profile, week, saved + additions)]) }
         } else {
-            try database.save([("spotlights", profile, week, page.spotlights)])
+            try database.save([("spotlights", profile, week, weekly)])
         }
         if let day, let hero = page.hero { try database.save([("hero", profile, day, hero)]) }
     }
@@ -383,6 +386,8 @@ private final class Database {
             if !loadArtwork {
                 title.poster = nil
                 title.backdrop = nil
+                title.logo = nil
+                title.lastAiredEpisode = nil
             }
             result[title.id] = title
         }

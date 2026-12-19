@@ -6,7 +6,7 @@ struct LibraryPosterCard: View {
     var posterSurface: CustomPosterSurface = .library
     var isWatched = false
     var isSaved = true
-    var progress: Double? = nil
+    let status: String
     var collections: [UserCollection] = []
     var focus: FocusState<String?>.Binding
     var onOpen: () -> Void
@@ -24,11 +24,6 @@ struct LibraryPosterCard: View {
 
     private var key: String { "\(item.type.rawValue):\(item.id)" }
     private var focused: Bool { focus.wrappedValue == key }
-    private var caption: String {
-        let kind = item.type == .series || item.type == .tv ? "Series" : libraryDisplayTitle(item.type.rawValue)
-        return [kind, item.year.map(String.init)].compactMap { $0 }.joined(separator: " · ")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             Button(action: onOpen) { artwork }
@@ -36,14 +31,20 @@ struct LibraryPosterCard: View {
                 .focused(focus, equals: key)
                 .focusEffectDisabled()
                 .onMoveCommand(perform: onMove)
-                .onKeyPress(.return) { onOpen(); return .handled }
-                .onKeyPress(.space) { onToggleWatched(); return .handled }
+                .onKeyPress(keys: [.return], phases: [.down]) { key in
+                    if key.modifiers.contains(.command) { onPlay() } else { onOpen() }
+                    return .handled
+                }
+                .onKeyPress(keys: [.space], phases: [.down]) { _ in onToggleWatched(); return .handled }
                 .accessibilityAction(named: Text("Play"), onPlay)
                 .accessibilityAction(named: Text(isWatched ? "Mark unwatched" : "Mark watched"), onToggleWatched)
-                .accessibilityLabel("\(item.name), \(caption)\(isWatched ? ", watched" : "")")
-                .accessibilityHint("Return opens details. Space toggles watched.")
+                .accessibilityLabel("\(item.name), \(status)")
+                .accessibilityHint("Return opens details. Command-Return plays. Space toggles watched.")
+                .accessibilityAction(named: Text(isSaved ? "Remove from library" : "Add to library"), onToggleLibrary)
+                .accessibilityAction(named: Text("New collection"), onCreateCollection)
+                .help("\(item.name) · \(status)")
                 .overlay {
-                    if hovered || focused {
+                    if hovered && screenIsActive {
                         Droplet(icon: "play.fill", size: 40, accessibilityTitle: "Play \(item.name)", action: onPlay)
                             .environment(\.artContext, true)
                             .transition(.opacity)
@@ -51,18 +52,20 @@ struct LibraryPosterCard: View {
                 }
                 .catalogArtwork(RoundedRectangle(cornerRadius: Radius.artwork), surface: .posters, highlighted: hovered || focused)
                 .posterTilt(RoundedRectangle(cornerRadius: Radius.artwork))
-                .posterHover(isFocused: focused)
+                .fFocusRing(RoundedRectangle(cornerRadius: Radius.artwork + 2), isFocused: focused)
+                .onChange(of: screenIsActive) { _, active in if !active { hovered = false } }
                 .onHover { hovered = $0 }
                 .fMotion(Motion.snap, value: hovered)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name)
-                    .font(FFont.body.weight(.semibold))
+                    .font(FFont.body.weight(.medium))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(caption)
+                Text(status)
                     .font(FFont.caption)
-                    .foregroundStyle(Theme.ink3)
+                    .foregroundStyle(Theme.ink2)
+                    .monospacedDigit()
                     .lineLimit(1)
             }
             .accessibilityHidden(true)
@@ -76,28 +79,13 @@ struct LibraryPosterCard: View {
         Rectangle().fill(Theme.surface)
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .overlay {
-                posterImage
-                    .customPoster(for: item, on: posterSurface, size: CGSize(width: width ?? 176, height: (width ?? 176) * 1.5))
-                    .opacity(isWatched ? 0.6 : 1)
+                if screenIsActive {
+                    posterImage
+                        .customPoster(for: item, on: posterSurface, size: CGSize(width: width ?? 176, height: (width ?? 176) * 1.5))
+                }
             }
-            .posterPreview(item: item, hovered: hovered, preferences: settings.posters.previews, profile: settings.activeProfileID)
+            .posterPreview(item: item, hovered: hovered && screenIsActive, preferences: settings.posters.previews, profile: settings.activeProfileID)
             .clipShape(RoundedRectangle(cornerRadius: Radius.artwork))
-            .overlay(alignment: .bottom) {
-                if let progress, progress > 0, !isWatched {
-                    ProgressPill(fraction: progress).padding(8)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if isWatched {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.canvas)
-                        .frame(width: 22, height: 22)
-                        .background(Theme.ok, in: Circle())
-                        .padding(8)
-                        .accessibilityHidden(true)
-                }
-            }
     }
 
     @ViewBuilder private var posterImage: some View {
@@ -115,14 +103,15 @@ struct LibraryPosterCard: View {
                             else { HomeShimmer(corner: Radius.artwork) }
                         },
                         failure: {
-                            Text(item.name)
-                                .font(FFont.body)
-                                .foregroundStyle(Theme.ink3)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(3)
-                                .padding(12)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .background(Theme.surface)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(item.name).jbs(15, .semibold).lineLimit(4)
+                                    .foregroundStyle(Theme.ink)
+                                Text(joined([libraryDisplayTitle(item.type.rawValue), item.year.map(String.init)]) ?? "")
+                                    .font(FFont.caption).foregroundStyle(Theme.ink2)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                            .background(Theme.raised)
                         })
         }
     }

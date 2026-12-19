@@ -118,7 +118,7 @@ struct SearchScopeChip: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 7) {
-                Text(title).jbs(13, .semibold)
+                Text(title).jbs(13, isOn ? .semibold : .regular)
                 if let count, count > 0 || isOn {
                     Text("\(count)").jbs(12, .regular).monospacedDigit()
                         .foregroundStyle(isOn ? Theme.canvas.opacity(0.70) : Theme.ink2)
@@ -126,9 +126,9 @@ struct SearchScopeChip: View {
                 }
             }
             .lineLimit(1)
-            .foregroundStyle(isOn ? Theme.canvas : Theme.ink)
+            .foregroundStyle(isOn ? Theme.canvas : hovered ? Theme.ink : Theme.ink2)
             .padding(.horizontal, 14)
-            .frame(height: 32)
+            .frame(height: 30)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

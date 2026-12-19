@@ -539,7 +539,8 @@ struct HomeHeroSection: View {
         if let entry = currentEntry {
             let item = entry.item
             VStack(alignment: .leading, spacing: 0) {
-                TitleLogo(title: item.name, logo: item.logo, box: HeroMetrics.logo(width: width, height: height))
+                TitleLogo(title: item.name, logo: item.logo, box: HeroMetrics.logo(width: width, height: height),
+                          diskOnly: recommendation)
                     .riseOnAppear(0)
                 if !recommendation {
                     HeroFacts(item: item)

@@ -7,7 +7,8 @@ enum ImageURLSizer {
 
     static func rewrite(url: URL, pixelWidth: CGFloat) -> URL {
         guard let host = url.host?.lowercased() else { return url }
-        let target = max(1, Int(pixelWidth.rounded(.up)))
+        guard pixelWidth.isFinite else { return url }
+        let target = Int(min(4096, max(1, pixelWidth.rounded(.up))))
         switch host {
         case "image.tmdb.org":
             return tmdbRewrite(url, target: target)
@@ -18,24 +19,46 @@ enum ImageURLSizer {
         }
     }
 
+    /// The only interchangeable identifiers are public CDN files. Checking
+    /// the literal URL avoids treating a decoded slash, a parameter, a port,
+    /// or another authority as part of the public namespace.
+    private static let publicPrefix = "https://image.tmdb.org/t/p/"
+    private static let widthTiers = Array(Set(tmdbPosterWidths + tmdbBackdropWidths)).sorted()
+    private static let tiers = widthTiers.map { "w\($0)" } + ["h632", "original"]
+
+    private static func publicAsset(_ url: URL) -> (tier: String, file: String)? {
+        let value = url.absoluteString
+        guard value.hasPrefix(publicPrefix), value.utf8.count <= 300 else { return nil }
+        let parts = value.dropFirst(publicPrefix.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, tiers.contains(String(parts[0])) else { return nil }
+        let file = parts[1]
+        let components = file.split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count == 2, !components[0].isEmpty,
+              ["jpg", "jpeg", "png", "webp", "gif"].contains(components[1].lowercased()),
+              components[0].utf8.allSatisfy({ byte in
+                  (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45 || byte == 95
+              }) else { return nil }
+        return (String(parts[0]), String(file))
+    }
+
+    static func isPublicTMDBAsset(_ url: URL) -> Bool { publicAsset(url) != nil }
+
     private static func tmdbRewrite(_ url: URL, target: Int) -> URL {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url
-        }
-        var parts = components.path.split(separator: "/", omittingEmptySubsequences: false)
-            .map(String.init)
-        guard parts.count >= 5, parts[1] == "t", parts[2] == "p" else { return url }
-
-        let current = parts[3]
-        let isWidth = current == "original"
-            || (current.hasPrefix("w") && Int(current.dropFirst()) != nil)
-        guard isWidth else { return url }
-
-        let ladder = current == "w300" ? tmdbBackdropWidths : tmdbPosterWidths
+        guard let asset = publicAsset(url), asset.tier != "h632" else { return url }
+        let ladder = asset.tier == "w300" ? tmdbBackdropWidths : tmdbPosterWidths
         let chosen = ladder.first(where: { $0 >= target }).map { "w\($0)" } ?? "original"
-        parts[3] = chosen
-        components.path = parts.joined(separator: "/")
-        return components.url ?? url
+        return URL(string: publicPrefix + chosen + "/" + asset.file) ?? url
+    }
+
+    /// Disk probes only. The caller reads the exact URL first. Prefer the
+    /// smallest sufficient width, then original, then larger-to-smaller
+    /// thumbnails. h632 is TMDB's portrait height, not a width.
+    static func localTMDBAlternates(for url: URL, pixelWidth: CGFloat) -> [URL] {
+        guard let asset = publicAsset(url), pixelWidth.isFinite else { return [] }
+        let sufficient = widthTiers.filter { CGFloat($0) >= pixelWidth }.map { "w\($0)" }
+        let smaller = widthTiers.reversed().filter { CGFloat($0) < pixelWidth }.map { "w\($0)" }
+        let ordered = sufficient + ["original", "h632"] + smaller
+        return ordered.filter { $0 != asset.tier }.compactMap { URL(string: publicPrefix + $0 + "/" + asset.file) }
     }
 
     private static func metahubRewrite(_ url: URL, target: Int) -> URL {

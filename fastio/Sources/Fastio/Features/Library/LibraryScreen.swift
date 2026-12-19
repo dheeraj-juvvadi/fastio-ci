@@ -30,6 +30,7 @@ private enum LibraryBrowseRoute: Hashable {
     case cloud
     case calendar
     case home
+    case search
 }
 
 private struct LibraryStreamRequest: Identifiable {
@@ -90,6 +91,11 @@ struct LibraryScreen: View {
     @State private var removingKeys = Set<String>()
     @State private var hiddenRemovalKeys = Set<String>()
     @State private var gridRevision = UUID()
+    @State private var loadedRemoteTaskID: String?
+    @State private var visibleItems: [LibraryItem] = []
+    @State var playbackIndex = LibraryPlaybackIndex()
+    @State private var wallReady = false
+    @State private var initialFocusPending = true
 
     @State private var tab: LibraryTab = .saved
     @State private var path = NavigationPath()
@@ -109,15 +115,13 @@ struct LibraryScreen: View {
     /// source collection or the sort option changes (A6).
     @State private var sortedSections: [LibrarySection] = []
 
-    var horizontalPadding: CGFloat { 24 }
-
-    private var rightPadding: CGFloat { width + 76 < 1280 ? 32 : 48 }
-    private var gridWidth: CGFloat { max(128, width - horizontalPadding - rightPadding) }
-    private var columnCount: Int { max(1, Int((gridWidth + 20) / 186)) }
-
-    private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: max(128, gridCardWidth - 0.5), maximum: 210), spacing: 20)]
+    var horizontalPadding: CGFloat { width >= 1120 ? 48 : width >= 700 ? 28 : 16 }
+    private var rightPadding: CGFloat { horizontalPadding }
+    private var gridWidth: CGFloat { max(1, width - horizontalPadding - rightPadding) }
+    private var wallLayout: LibraryWallLayout {
+        LibraryWallLayout(width: gridWidth, preferredWidth: settings.posters.width)
     }
+    private var columns: [GridItem] { wallLayout.columns }
 
     private var remoteTaskID: String {
         "\(sourceIdentity)\(refreshID.uuidString)"
@@ -126,31 +130,21 @@ struct LibraryScreen: View {
     private var libraryScrollContent: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 24) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     header.id("library-top")
                     if let error = collections.persistenceError {
                         Text(error)
                             .foregroundStyle(Theme.ink2)
                             .padding(.horizontal, horizontalPadding)
                     }
-                    content
-                        .id(gridRevision)
-                        .transition(.opacity)
+                    if width > 0 { content }
                 }
-                .padding(.top, 56)
+                .padding(.top, 36)
                 .padding(.bottom, 48)
             }
             .onChange(of: gridRevision) { _, _ in proxy.scrollTo("library-top", anchor: .top) }
             .onChange(of: focusedPoster) { _, key in
-                if let key {
-                    if reduceMotion {
-                        proxy.scrollTo(key, anchor: .center)
-                    } else {
-                        withAnimation(Motion.snap) {
-                            proxy.scrollTo(key, anchor: .center)
-                        }
-                    }
-                }
+                if let key, screenIsActive { proxy.scrollTo(key) }
             }
         }
         .background(Theme.canvas)
@@ -176,6 +170,7 @@ struct LibraryScreen: View {
     private func browseDestination(for route: LibraryBrowseRoute) -> some View {
         switch route {
         case .home: HomeScreen()
+        case .search: SearchScreen()
         case .calendar: LibraryReleaseCalendar()
         case .cloud: DebridCloudScreen(isSheet: false)
         }
@@ -186,20 +181,33 @@ struct LibraryScreen: View {
             libraryScrollContent
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
-        .task(id: remoteTaskID) {
-            await loadRemoteAndRefresh()
+        .task(id: screenIsActive ? remoteTaskID : nil) {
+            guard screenIsActive else { return }
+            refreshSections()
+            if source != .local, loadedRemoteTaskID != remoteTaskID {
+                await loadRemoteAndRefresh()
+            }
         }
     }
 
     private var libraryContentWithProfileObservers: some View {
         libraryNavigationStack
             .onChange(of: settings.activeProfileID) { _, _ in resetForProfileChange() }
-            .onChange(of: sourceIdentity) { _, _ in showingProviderLists = false }
+            .onChange(of: sourceIdentity) { _, _ in
+                showingProviderLists = false
+                visibleItems = []
+                sortedSections = []
+                loadedRemoteTaskID = nil
+                refreshSections()
+            }
             .onChange(of: filters) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: selectedType) { _, _ in refreshSections(); resetGrid() }
-            .onChange(of: quickFilter) { _, _ in resetGrid() }
+            .onChange(of: quickFilter) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: source) { _, _ in resetForSourceChange() }
             .onChange(of: remote.snapshot?.items) { _, _ in refreshSections() }
+            .onChange(of: remote.snapshot?.watchedKeys) { _, _ in refreshSections() }
+            .onChange(of: watchedOverrides) { _, _ in refreshSections() }
+            .onChange(of: hiddenRemovalKeys) { _, _ in refreshSections() }
             .onChange(of: watched.items) { _, _ in refreshSections() }
             .onChange(of: history.entries) { _, _ in refreshSections() }
             .onChange(of: store.items) { _, _ in refreshSections() }
@@ -209,11 +217,13 @@ struct LibraryScreen: View {
         libraryContentWithProfileObservers
             .onChange(of: display.sortOption) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: shuffleSeed) { _, _ in refreshSections(); resetGrid() }
-            .onChange(of: extraSort) { _, _ in resetGrid() }
+            .onChange(of: extraSort) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: tab) { _, _ in resetGrid() }
             .onChange(of: expandedSection) { _, _ in resetGrid() }
             .onChange(of: selectedCollectionID) { _, _ in resetGrid() }
-            .onChange(of: usingShelves) { _, _ in resetGrid() }
+            .onChange(of: usingShelves) { _, _ in refreshSections(); resetGrid() }
+            .onChange(of: settings.home.dismissedEntries) { _, _ in refreshSections() }
+            .onChange(of: settings.home.upNextFromFurthest) { _, _ in refreshSections() }
             .onChange(of: screenIsActive) { _, isActive in
                 if !isActive {
                     focusedPoster = nil
@@ -228,12 +238,15 @@ struct LibraryScreen: View {
     }
 
     private func loadRemoteAndRefresh() async {
+        let requested = remoteTaskID
         await remote.load(
             source: source,
             profileID: settings.activeProfileID,
             identity: sourceIdentity,
             connected: sourceConnected
         )
+        guard !Task.isCancelled, requested == remoteTaskID, screenIsActive else { return }
+        loadedRemoteTaskID = requested
         refreshSections()
     }
 
@@ -244,6 +257,18 @@ struct LibraryScreen: View {
         showingNewCollection = false
         showingRename = false
         pendingDeleteID = nil
+        pendingCollectionItem = nil
+        renameCollectionID = nil
+        collectionDescription = ""
+        newCollectionTitle = ""
+        renameTitle = ""
+        showingSourceFilters = false
+        loadedRemoteTaskID = nil
+        visibleItems = []
+        sortedSections = []
+        playbackIndex = LibraryPlaybackIndex()
+        wallReady = false
+        initialFocusPending = true
         path = NavigationPath()
         expandedSection = nil
         selectedCollectionID = nil
@@ -264,6 +289,7 @@ struct LibraryScreen: View {
 
     private func resetForSourceChange() {
         expandedSection = nil
+        refreshSections()
         filters.listID = nil
         tab = .saved
         selectedCollectionID = nil
@@ -322,33 +348,91 @@ struct LibraryScreen: View {
     // MARK: Header + source row
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                Text("Library").jbs(34, .bold).tracking(-0.8).foregroundStyle(Theme.ink)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("\(tab.title).").jbs(30, .semibold).tracking(-0.6).foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text("\(sourceItems.count) titles, \(inProgressCount) in progress")
-                    .jbs(15).monospacedDigit().foregroundStyle(Theme.ink2)
-                    .contentTransition(.numericText())
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                if wallReady && !remote.loading {
+                    Text(titleCount).jbs(14).monospacedDigit().foregroundStyle(Theme.ink2)
+                        .lineLimit(1)
+                        .contentTransition(.numericText())
+                }
                 Spacer(minLength: 0)
                 if cloudSettings.settings.cloudLibraryEnabled {
-                    PillButton(title: "Cloud library", icon: "cloud", height: 32) { path.append(LibraryBrowseRoute.cloud) }
+                    Droplet(icon: "cloud", size: 32, accessibilityTitle: "Cloud library") {
+                        path.append(LibraryBrowseRoute.cloud)
+                    }
                 }
                 if source == .local {
-                    PillButton(title: "Release calendar", icon: "calendar", height: 32) { path.append(LibraryBrowseRoute.calendar) }
+                    Droplet(icon: "calendar", size: 32, accessibilityTitle: "Release calendar") {
+                        path.append(LibraryBrowseRoute.calendar)
+                    }
                 }
             }
-            // What to show on the left; how to show it on the right.
-            HStack(spacing: 12) {
-                TextTabs(items: LibraryQuickFilter.allCases.map { (Optional($0), $0.rawValue) },
-                         selection: Binding(get: { tab == .saved ? quickFilter : nil },
-                                            set: { if let filter = $0 { selectQuickFilter(filter) } }))
-                Spacer(minLength: 12)
-                sortControl
-                sourceControls
+            if width >= 840 {
+                HStack(spacing: 8) {
+                    quickFilters
+                    Spacer(minLength: 12)
+                    wallControls
+                }
+                .padding(.vertical, 4)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        quickFilters
+                        wallControls
+                    }.padding(4)
+                }
             }
         }
         .padding(.leading, horizontalPadding)
         .padding(.trailing, rightPadding)
+    }
+
+    private var titleCount: String {
+        let count: Int
+        switch tab {
+        case .saved:
+            if let expandedSection { count = visibleItems.lazy.filter { $0.type == expandedSection }.count }
+            else { count = visibleItems.count }
+        case .continueWatching: count = history.continueWatching.count
+        case .watched: count = watchedPosterItems.count
+        case .collections:
+            if let selectedCollectionID { count = collections.collection(id: selectedCollectionID)?.items.count ?? 0 }
+            else {
+                let total = collections.collections.count
+                return "\(total) \(total == 1 ? "collection" : "collections")"
+            }
+        }
+        return "\(count) \(count == 1 ? "title" : "titles")"
+    }
+
+    private var quickFilters: some View {
+        HStack(spacing: 6) {
+            ForEach(LibraryQuickFilter.allCases) { filter in
+                LibraryWallFilter(filter: filter, selected: tab == .saved && quickFilter == filter) {
+                    selectQuickFilter(filter)
+                }
+                .onKeyPress(.downArrow) {
+                    guard screenIsActive, let first = keyboardItems.first else { return .ignored }
+                    focusedPoster = first.libraryPosterKey
+                    return .handled
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var wallControls: some View {
+        if tab == .saved {
+            let count = filters.count + (selectedType == nil ? 0 : 1)
+            Droplet(icon: "line.3.horizontal.decrease", size: 32, isOn: count > 0,
+                    accessibilityTitle: count == 0 ? "Search and filters" : "\(count) filters applied") {
+                showingSourceFilters = true
+            }
+            sortControl
+        }
+        sourceControls
     }
 
     private var sortControl: some View {
@@ -388,9 +472,9 @@ struct LibraryScreen: View {
 
     var libraryLoadingGrid: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
-            ForEach(0..<16, id: \.self) { _ in
+            ForEach(0..<(wallLayout.count * 2), id: \.self) { _ in
                 VStack(alignment: .leading, spacing: 9) {
-                    if reduceMotion {
+                    if reduceMotion || !screenIsActive {
                         RoundedRectangle(cornerRadius: Radius.artwork).fill(Theme.surface)
                             .aspectRatio(2.0 / 3.0, contentMode: .fit)
                     } else {
@@ -437,79 +521,41 @@ struct LibraryScreen: View {
 
     private func resetGrid() {
         focusedPoster = nil
-        withAnimation(Motion.animation(.easeOut(duration: 0.16), reduceMotion: reduceMotion)) {
-            gridRevision = UUID()
-        }
-    }
-
-    private var inProgressEntries: [WatchHistoryEntry] {
-        history.continueWatching.filter { $0.progress > 0 && !$0.isEffectivelyCompleted }
-    }
-
-    private var inProgressCount: Int {
-        if source == .local {
-            return Set(inProgressEntries.filter { watchedOverrides["\($0.mediaType):\($0.itemID)"] != true }
-                .map { "\($0.mediaType):\($0.itemID)" }).count
-        }
-        let entries = inProgressEntries
-        return sourceItems.lazy.filter { resumeEntry(for: $0.mediaItem, among: entries) != nil }.count
-    }
-
-    private func resumeEntry(for item: MediaItem, among entries: [WatchHistoryEntry]? = nil) -> WatchHistoryEntry? {
-        if watchedOverrides[item.libraryPosterKey] == true { return nil }
-        let aliases = watchedTypeAliases(item.type.rawValue)
-        return (entries ?? inProgressEntries).first { $0.itemID == item.id && aliases.contains($0.mediaType) }
+        gridRevision = UUID()
     }
 
     private func titleIsWatched(_ item: LibraryItem) -> Bool {
-        watchedOverrides[item.displayKey] ?? (watched.isPosterWatched(id: item.id, type: item.type)
-            || (source != .local && remote.snapshot?.watchedKeys.contains(item.displayKey) == true)
-        )
+        playbackIndex.isWatched(item)
     }
 
-    private var visibleItems: [LibraryItem] {
+    private func projectItems(using index: LibraryPlaybackIndex) -> [LibraryItem] {
         var candidates = sourceItems
-        let progressEntries = quickFilter == .progress ? inProgressEntries : []
         if source == .local && quickFilter == .progress {
             var seen = Set(candidates.map(\.displayKey))
-            for entry in progressEntries {
-                let item = (settings.home.seriesMetadata[entry.itemID] ?? entry.mediaItem).toLibraryItem(savedAt: entry.updatedAt)
+            for entry in index.resumable.values {
+                let media = watchedTypeAliases("series").contains(entry.mediaType)
+                    ? settings.home.seriesMetadata[entry.itemID] ?? entry.mediaItem : entry.mediaItem
+                let item = media.toLibraryItem(savedAt: entry.updatedAt)
                 if seen.insert(item.displayKey).inserted { candidates.append(item) }
             }
         } else if source == .local && quickFilter == .watched {
             var seen = Set(candidates.map(\.displayKey))
             for entry in watchedPosterItems {
-                let item = entry.toLibraryItem()
+                let item = entry.toLibraryItem(savedAt: index.latest[LibraryPlaybackIndex.key(entry.id, entry.type.rawValue)] ?? .distantPast)
                 if seen.insert(item.displayKey).inserted { candidates.append(item) }
             }
         }
-        let matches = candidates.filter { item in
-            guard !hiddenRemovalKeys.contains(item.displayKey),
-                  (selectedType == nil || item.type == selectedType),
-                  filters.includes(item, isWatched: titleIsWatched(item)) else { return false }
-            switch quickFilter {
-            case .all: return true
-            case .movies: return watchedTypeAliases("movie").contains(item.type)
-            case .series: return watchedTypeAliases("series").contains(item.type)
-            case .progress: return resumeEntry(for: item.mediaItem, among: progressEntries) != nil
-            case .watched: return titleIsWatched(item)
-            }
-        }
+        let matches = index.filtered(candidates, quick: quickFilter, type: selectedType,
+                                     filters: filters, hidden: hiddenRemovalKeys)
         let sorted = sortLibraryItems(matches, option: display.sortOption == .default ? .addedDesc : display.sortOption, shuffleSeed: shuffleSeed)
         guard let extraSort else { return sorted }
-        let latestHistory = Dictionary(grouping: history.entries, by: \.itemID).mapValues {
-            $0.map(\.updatedAt).max() ?? .distantPast
-        }
-        let latestWatched = Dictionary(grouping: watched.items, by: \.itemID).mapValues {
-            $0.map(\.markedAt).max() ?? .distantPast
-        }
         return sorted.sorted { left, right in
             if extraSort == .rating {
                 let leftRating = left.rating ?? -1, rightRating = right.rating ?? -1
                 if leftRating != rightRating { return leftRating > rightRating }
             } else {
-                let leftDate = max(latestHistory[left.id] ?? .distantPast, latestWatched[left.id] ?? .distantPast)
-                let rightDate = max(latestHistory[right.id] ?? .distantPast, latestWatched[right.id] ?? .distantPast)
+                let leftDate = index.latest[LibraryPlaybackIndex.key(left.id, left.type)] ?? .distantPast
+                let rightDate = index.latest[LibraryPlaybackIndex.key(right.id, right.type)] ?? .distantPast
                 if leftDate != rightDate { return leftDate > rightDate }
             }
             return left.name.localizedStandardCompare(right.name) == .orderedAscending
@@ -517,34 +563,49 @@ struct LibraryScreen: View {
     }
 
     private func posterGrid(_ items: [MediaItem]) -> some View {
-        let progress = inProgressEntries
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: 28) {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
             ForEach(items.filter { !hiddenRemovalKeys.contains($0.libraryPosterKey) }, id: \.libraryPosterKey) { item in
-                posterCard(item, width: gridCardWidth, progress: progress)
+                posterCard(item, width: wallLayout.cardWidth)
+                    .onAppear {
+                        guard screenIsActive, initialFocusPending, path.isEmpty, tab == .saved,
+                              items.first?.libraryPosterKey == item.libraryPosterKey else { return }
+                        initialFocusPending = false
+                        focusedPoster = item.libraryPosterKey
+                    }
             }
         }
         .padding(.leading, horizontalPadding)
         .padding(.trailing, rightPadding)
     }
 
-    private var libraryEmptyState: some View {
-        VStack(spacing: 16) {
-            GhostPile(kind: .posters)
-            SectionTitle(quickFilter == .progress ? "No titles in progress." :
-                         sourceItems.isEmpty && filters.count == 0 && quickFilter == .all ? "Nothing here yet." : "No matching titles.")
-            if sourceItems.isEmpty && quickFilter == .all && filters.count == 0 {
-                PillButton(title: "Browse Home", icon: "house") {
-                    if let selectAppTab { selectAppTab(.home) } else { path.append(LibraryBrowseRoute.home) }
-                }
-            } else {
-                PillButton(title: "Reset filters", icon: "arrow.counterclockwise") {
-                    filters = LibraryFilters()
-                    selectQuickFilter(.all)
+    @ViewBuilder private var libraryEmptyState: some View {
+        if source == .local, store.items.allSatisfy({ hiddenRemovalKeys.contains($0.displayKey) }),
+           quickFilter == .all, filters.count == 0, selectedType == nil {
+            LibraryWallEmpty(layout: wallLayout, onSearch: {
+                if let selectAppTab {
+                    selectAppTab(.search)
+                    SearchFocusState.shared.request()
+                } else { path.append(LibraryBrowseRoute.search) }
+            }, onHome: {
+                if let selectAppTab { selectAppTab(.home) } else { path.append(LibraryBrowseRoute.home) }
+            })
+            .padding(.horizontal, horizontalPadding)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                if source != .local, sourceItems.isEmpty {
+                    SectionTitle("No titles from \(source.rawValue).")
+                    PillButton(title: "Refresh", icon: "arrow.clockwise", action: refreshSource)
+                } else {
+                    SectionTitle(quickFilter == .progress ? "No titles in progress." : "No matching titles.")
+                    PillButton(title: "Reset filters", icon: "arrow.counterclockwise") {
+                        filters = LibraryFilters()
+                        selectQuickFilter(.all)
+                    }
                 }
             }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, 24)
         }
-        .frame(maxWidth: .infinity, minHeight: 320)
-        .padding(.horizontal, horizontalPadding)
     }
 
     private var keyboardItems: [MediaItem] {
@@ -552,31 +613,25 @@ struct LibraryScreen: View {
             return collection.items.map(\.mediaItem)
         }
         if let expandedSection {
-            return sortLibraryItems(filteredItems.filter { $0.type == expandedSection }, option: display.sortOption, shuffleSeed: shuffleSeed).map(\.mediaItem)
+            return visibleItems.filter { $0.type == expandedSection }.map(\.mediaItem)
         }
         if tab == .watched { return watchedPosterItems }
-        if usingShelves { return sortedSections.flatMap { $0.items.prefix(Self.previewLimit).map(\.mediaItem) } }
+        if usingShelves && tab == .saved { return sortedSections.flatMap { $0.items.prefix(Self.previewLimit).map(\.mediaItem) } }
         return visibleItems.map(\.mediaItem)
     }
 
     private func moveFocus(from item: MediaItem, direction: MoveCommandDirection) {
         let items = keyboardItems.filter { !hiddenRemovalKeys.contains($0.libraryPosterKey) }
         guard let index = items.firstIndex(where: { $0.libraryPosterKey == item.libraryPosterKey }) else { return }
-        let distance = usingShelves ? 1 : columnCount
-        let next: Int
-        switch direction {
-        case .left: next = index - 1
-        case .right: next = index + 1
-        case .up: next = index - distance
-        case .down: next = index + distance
-        @unknown default: return
+        let layout = usingShelves && expandedSection == nil && tab == .saved ? LibraryWallLayout(width: 1) : wallLayout
+        if let next = layout.destination(from: index, direction: direction, total: items.count) {
+            focusedPoster = items[next].libraryPosterKey
         }
-        if items.indices.contains(next) { focusedPoster = items[next].libraryPosterKey }
     }
 
     private func play(_ item: MediaItem) {
         lastPlayedItem = item
-        if let entry = resumeEntry(for: item) {
+        if let entry = playbackIndex.resume(item) {
             resumePlayback.play(entry, startOver: false, item: item) {
                 streamRequest = LibraryStreamRequest(item: item, entry: entry)
             }
@@ -686,14 +741,30 @@ struct LibraryScreen: View {
     static let previewLimit = 18
 
     private func refreshSections() {
-        sortedSections = sortLibrarySections(sourceSections, option: display.sortOption, shuffleSeed: shuffleSeed)
-            .filter { !$0.items.isEmpty }
+        guard screenIsActive else { return }
+        let remoteMarks = source != .local && remote.identity == sourceIdentity ? remote.snapshot?.watchedKeys : nil
+        let index = LibraryPlaybackIndex(entries: history.entries, watched: watched.items,
+                                         overrides: watchedOverrides, remoteWatched: remoteMarks ?? [],
+                                         preferences: settings.home)
+        playbackIndex = index
+        let projected = projectItems(using: index)
+        visibleItems = projected
+        wallReady = true
+        if usingShelves {
+            sortedSections = Dictionary(grouping: projected, by: \.type).map { type, items in
+                LibrarySection(type: type, displayTitle: libraryDisplayTitle(type), items: items)
+            }.sorted { $0.displayTitle < $1.displayTitle }
+        } else {
+            sortedSections = []
+        }
     }
 
     @ViewBuilder
     var savedContent: some View {
         let matches = visibleItems
-        if matches.isEmpty {
+        if !wallReady {
+            libraryLoadingGrid
+        } else if matches.isEmpty {
             libraryEmptyState
         } else if usingShelves {
             horizontalShelves
@@ -715,7 +786,6 @@ struct LibraryScreen: View {
 
     private func shelf(_ section: LibrarySection) -> some View {
         let preview = Array(section.items.prefix(Self.previewLimit))
-        let progress = inProgressEntries
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 SectionTitle(section.displayTitle)
@@ -729,7 +799,7 @@ struct LibraryScreen: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(preview) { item in
-                        posterCard(item.mediaItem, width: min(176, max(128, settings.posters.width)), progress: progress)
+                        posterCard(item.mediaItem, width: min(176, max(128, settings.posters.width)))
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
@@ -739,7 +809,7 @@ struct LibraryScreen: View {
     }
 
     func sectionGrid(_ sectionType: String) -> some View {
-        let items = sortLibraryItems(filteredItems.filter { $0.type == sectionType }, option: display.sortOption, shuffleSeed: shuffleSeed)
+        let items = visibleItems.filter { $0.type == sectionType }
         return VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
                 Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Back to library") { expandedSection = nil }
@@ -751,16 +821,16 @@ struct LibraryScreen: View {
         }
     }
 
-    private var gridCardWidth: CGFloat { min(210, (gridWidth - CGFloat(columnCount - 1) * 20) / CGFloat(columnCount)) }
-
-    private func posterCard(_ item: MediaItem, width cardWidth: CGFloat, progress: [WatchHistoryEntry]) -> some View {
-        LibraryPosterCard(
+    private func posterCard(_ item: MediaItem, width cardWidth: CGFloat) -> some View {
+        let saved = store.isSaved(id: item.id, type: item.type.rawValue)
+        let metadata = item.type == .series || item.type == .tv ? settings.home.seriesMetadata[item.id] : nil
+        return LibraryPosterCard(
             item: item,
             width: cardWidth,
             posterSurface: selectedCollectionID == nil ? .library : .collections,
             isWatched: titleIsWatched(item.toLibraryItem()),
-            isSaved: store.isSaved(id: item.id, type: item.type.rawValue),
-            progress: resumeEntry(for: item, among: progress)?.progress,
+            isSaved: saved,
+            status: playbackIndex.caption(for: item, metadata: metadata, saved: saved),
             collections: collections.ordered,
             focus: $focusedPoster,
             onOpen: { open(item) },

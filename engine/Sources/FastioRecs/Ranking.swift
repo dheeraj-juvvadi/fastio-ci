@@ -52,12 +52,15 @@ struct FeatureIndex {
     let premiumScaleEvidence: Bool
     let gemPopularity: [String: Double]
     let largestMarket: String?
+    let periods: [TitleID: TastePeriod]
 
     init(_ snapshot: Snapshot, now: Date, tuning: Tuning, groupMarket: Bool = true, editorial: Bool = true, editorialMarket: Bool = true) {
         self.snapshot = snapshot
         self.now = now
         let taste = Taste(snapshot, now: now, tuning: tuning)
         self.taste = taste
+        periods = editorial && groupMarket && editorialMarket
+            ? TastePeriod.matches(taste: taste, titles: snapshot.titles, now: now) : [:]
         self.editorial = editorial && groupMarket ? EditorialTaste(taste: taste, now: now, shrinkage: tuning.shrinkage) : nil
         var formats = Set<ViewingFormat>()
         var scale = Set<ScaleTrait>()
@@ -143,6 +146,7 @@ struct FeatureIndex {
         let recent = snapshot.trends.filter { $0.date <= now && days(now, since: $0.date) <= 28 }
         var trend = [TitleID: Double]()
         var animeTrend = [TitleID: Double]()
+        var weeklyAnime = [TitleID: Double]()
         var twins = [TitleID: Double]()
         let trendSources = Dictionary(grouping: recent) { "\($0.title):\($0.source)" }
         for sequence in trendSources.values {
@@ -158,9 +162,15 @@ struct FeatureIndex {
             if last.source == "anilist" || last.source == "animeKarma" {
                 animeTrend[last.title, default: 0] += current
             }
+            if last.source == "tmdb-week", snapshot.titles[last.title]?.anime == true,
+               days(now, since: last.date) <= 7 {
+                weeklyAnime[last.title, default: 0] += current
+            }
         }
         self.trend = trend
-        self.animeTrend = animeTrend
+        // A profile may have the existing weekly feed but no community
+        // integration. Only use its real anime entries in that case.
+        self.animeTrend = animeTrend.isEmpty ? weeklyAnime : animeTrend
         twinTrend = twins
         var popularity = [String: (sum: Double, squares: Double, count: Double)]()
         if groupMarket && tuning.popularityWeight > 0 {
@@ -432,11 +442,12 @@ public struct Recommender: Sendable {
     }
 
     func isRewatch(_ id: TitleID, in index: FeatureIndex) -> Bool {
-        guard let item = index.taste.items[id], item.watched else { return false }
+        guard let item = index.taste.items[id], item.watched, !item.rejected, !item.resting, !item.snoozed,
+              index.taste.grouped[id]?.contains(where: { $0.signal == .alreadySeen }) != true else { return false }
         if item.theatre {
-            return item.premiumArrival.map { at in
-                (0...30).contains(days(index.now, since: at)) && at > (item.activity ?? .distantPast)
-            } ?? false
+            let rating = index.taste.grouped[id]?.last { $0.signal == .rating }?.value
+            return !item.eventOnly && item.score > 0 && (rating ?? 3) >= 3 &&
+                item.premiumUntil.map { $0 > index.now } == true
         }
         return item.finished && item.score > 0.15 && index.taste.behavior.due(id, now: index.now) >= 0.23
     }
@@ -473,7 +484,8 @@ public struct Recommender: Sendable {
             let release = firstRelease.map { abs(days(now, since: $0)) <= 60 } == true
             let broad = (index.quality(title) - 6) * 0.12 + index.popularityTieBreak(title, weight: popularityWeight)
             let moment = ablation == .withoutTiming ? 0 : index.trend[title.id, default: 0] + (release ? 0.65 : 0)
-            return (title.id, broad + 0.34 * community + 0.75 * following + languageStrength * language + 0.18 * moment)
+            let current = index.periods[title.id] == .current && ablation != .withoutTiming ? 0.20 : 0
+            return (title.id, broad + 0.34 * community + 0.75 * following + languageStrength * language + 0.18 * moment + current)
         }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
         var pool = [Ranked]()
         var languageCandidates = [String: Int]()
@@ -520,17 +532,21 @@ public struct Recommender: Sendable {
                 + index.popularityTieBreak(title, weight: popularityWeight)
                 + tuning.threadStrength * index.personalThread(features) * (editorial ? 0.65 : 0)
                 - 0.4 * aversion * tuning.negativeAffinity
+            let era = ablation == .withoutTiming || features.known ? nil : index.periods[id]
             pool.append(Ranked(title: title, features: features, franchises: title.franchiseKeys,
-                people: title.diversityPeople, content: ContentSignature(title), personalEligible: personalEligible, score: lightScore))
+                people: title.diversityPeople, content: ContentSignature(title), personalEligible: personalEligible,
+                era: era, score: lightScore + (era == .current ? 0.20 : 0)))
         }
         // Canonical titles must earn their place against the full eligible pool, before retrieval quotas.
         let cutoff = Self.upperDecile(eligibleLove)
         pool.sort { $0.score == $1.score ? $0.title.id < $1.title.id : $0.score > $1.score }
         if editorial {
-            // Reserve recently relevant anti-taste titles for the event lane without letting them crowd out personal retrieval.
-            let personal = pool.filter { $0.personalEligible }.prefix(200)
+            // Keep a bounded set of dormant matches for their own shelf.
+            // The event lane keeps its independent candidate budget.
+            let nostalgia = pool.filter { $0.personalEligible && $0.era == .nostalgia }.prefix(32)
+            let personal = pool.filter { $0.personalEligible && $0.era != .nostalgia }.prefix(200 - nostalgia.count)
             let events = pool.filter { !$0.personalEligible }.prefix(max(0, tuning.eventCap * 4))
-            pool = Array(personal) + events
+            pool = Array(personal) + nostalgia + events
         } else {
             pool = Array(pool.prefix(200))
         }
@@ -541,7 +557,8 @@ public struct Recommender: Sendable {
             let probabilities = model.predict(editorial ? f.personalValues : f.values)
             let score = scoreTitle(title, features: f, index: index, model: model, probabilities: probabilities,
                                    tuning: tuning, ablation: ablation)
-            pool[position].score = score.value
+            let period = pool[position].era
+            pool[position].score = score.value + (score.event ? 0 : period == .current ? 0.24 : period == .nostalgia ? -0.24 : 0)
             pool[position].probabilities = probabilities
             let likelyLoved = probabilities[.highRating, default: 0] >= loveThreshold
             if ablation != .withoutLanes {
@@ -643,6 +660,7 @@ public struct Recommender: Sendable {
         let people: Set<String>
         let content: ContentSignature
         let personalEligible: Bool
+        let era: TastePeriod?
         var score: Double
         var probabilities: [Outcome: Double] = [:]
         var lane: Lane = .love
@@ -650,7 +668,8 @@ public struct Recommender: Sendable {
 
         func recommendation(lane: Lane, propensity: Double) -> Recommendation {
             Recommendation(title: title, lane: lane, score: score, probabilities: probabilities,
-                           cluster: features.cluster, thread: features.thread, known: features.known, propensity: propensity)
+                           cluster: features.cluster, thread: features.thread, known: features.known, propensity: propensity,
+                           era: lane == .event ? nil : era)
         }
     }
 
@@ -665,6 +684,7 @@ public struct Recommender: Sendable {
         let languageMass = index.taste.languages.mapValues { maxLanguage > 0 ? sqrt($0 / maxLanguage) : 0 }
         var eventSlots = 0
         var comfortSlots = 0
+        var nostalgiaSlots = 0
         var wildcardSlots = 0
         let quota = Int((Double(min(20, limit)) * tuning.exploration).rounded(.up))
         var generator = RandomSequence(seed: UInt64(max(1, index.now.timeIntervalSince1970)))
@@ -679,6 +699,7 @@ public struct Recommender: Sendable {
                      item.people.contains(where: { personCounts[$0, default: 0] >= 2 })) { return nil }
                 if item.lane == .event && eventSlots >= max(0, tuning.eventCap * (index.editorial == nil ? max(1, limit / 20) : 1)) { return nil }
                 if enforcePresentationCaps && item.lane == .comfort && comfortSlots >= max(0, tuning.comfortCap * max(1, limit / 20)) { return nil }
+                if enforcePresentationCaps && item.era == .nostalgia && nostalgiaSlots >= 2 && result.count < 20 { return nil }
                 if enforcePresentationCaps && item.lane == .discovery && wildcardSlots >= quota { return nil }
                 let clusterDecay = log1p(Double(clusterCounts[item.features.cluster, default: 0]))
                 let personDecay = item.people.map { log1p(Double(personCounts[$0, default: 0])) }.max() ?? 0
@@ -694,7 +715,9 @@ public struct Recommender: Sendable {
                         pick.features.repeatedCredit && pick.features.thread != nil && index.personalThread(pick.features) >= 0.14
                 }
             } else { [] as [(index: Int, value: Double)] }
-            let choices = threaded.isEmpty ? ranked : threaded
+            let ordinary = result.count < 3 ? ranked.filter { pool[$0.index].era != .nostalgia } : ranked
+            let freshThreads = threaded.filter { pool[$0.index].era != .nostalgia }
+            let choices = !freshThreads.isEmpty ? freshThreads : !ordinary.isEmpty ? ordinary : ranked
             guard let best = choices.first else { break }
             let wildcards = choices.filter { ranked in
                 let item = pool[ranked.index]
@@ -728,6 +751,7 @@ public struct Recommender: Sendable {
             if lane == .event { eventSlots += 1 }
             if lane == .discovery { wildcardSlots += 1 }
             if lane == .comfort { comfortSlots += 1 }
+            if item.era == .nostalgia { nostalgiaSlots += 1 }
             for franchise in item.franchises { franchises[franchise, default: 0] += 1 }
             for person in item.people { personCounts[person, default: 0] += 1 }
             clusterCounts[item.features.cluster, default: 0] += 1

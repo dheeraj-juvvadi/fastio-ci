@@ -38,6 +38,16 @@ final class SearchInspectorTests: XCTestCase {
         XCTAssertTrue(unrelated.hits.isEmpty)
     }
 
+    func testASingleTitleStaysFirstWhenCreditsArrive() {
+        let facts = [SearchFactsLogic.key(dune): SearchTitleFacts(people: [director])]
+        let loading = SearchProjection(items: [dune], query: "dune", scope: .all, facts: [:], loading: true)
+        let settled = SearchProjection(items: [dune], query: "dune", scope: .all, facts: facts)
+        XCTAssertEqual(loading.selection(nil)?.id, settled.selection(nil)?.id)
+        XCTAssertEqual(settled.topHit?.item, dune)
+        XCTAssertNil(settled.selection(nil)?.person)
+        XCTAssertEqual(settled.hits.count, 2)
+    }
+
     func testLanguageFilterNeverGuessesAndAlternateResultsAreExplicit() {
         let facts = [SearchFactsLogic.key(dune): SearchTitleFacts(languageCode: "en")]
         let filtered = SearchProjection(items: [dune, second, show], query: "dune", scope: .language("en"), facts: facts)

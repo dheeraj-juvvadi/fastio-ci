@@ -100,10 +100,13 @@ public struct Title: Codable, Sendable {
     public var keywords: [String] = []
     public var overview: String = ""
     public var release: Date?
+    /// A year from an old diary import is not evidence of an opening date.
+    public var releaseIsYearOnly: Bool?
     public var digitalRelease: Date?
     public var theatricalIndia: Date?
     public var nextEpisode: Date?
     public var nextSeason: Int?
+    public var lastAiredEpisode: SpotlightEpisode?
     public var runtime: Int?
     public var certification: String?
     public var vote: Double = 0
@@ -118,6 +121,7 @@ public struct Title: Codable, Sendable {
     public var embeddingVersion: Int?
     public var poster: String?
     public var backdrop: String?
+    public var logo: String?
     public var anime: Bool = false
     public var detailed: Bool = false
     public var segmentMix: [SegmentKind: Double]?
@@ -146,12 +150,21 @@ public struct Title: Codable, Sendable {
         if result.origin.isEmpty { result.origin = fallback.origin }
         if result.genres.isEmpty { result.genres = fallback.genres }
         if result.overview.isEmpty { result.overview = fallback.overview }
-        result.release = result.release ?? fallback.release
+        if result.release == nil || result.releaseIsYearOnly == true &&
+            fallback.release != nil && fallback.releaseIsYearOnly != true {
+            result.release = fallback.release
+            result.releaseIsYearOnly = fallback.releaseIsYearOnly
+        }
         result.digitalRelease = result.digitalRelease ?? fallback.digitalRelease
         result.theatricalIndia = result.theatricalIndia ?? fallback.theatricalIndia
         result.certification = result.certification ?? fallback.certification
         result.poster = result.poster ?? fallback.poster
         result.backdrop = result.backdrop ?? fallback.backdrop
+        result.logo = result.logo ?? fallback.logo
+        if let episode = fallback.lastAiredEpisode,
+           episode.released > (result.lastAiredEpisode?.released ?? .distantPast) {
+            result.lastAiredEpisode = episode
+        }
         result.franchise = result.franchise ?? fallback.franchise
         result.predecessor = result.predecessor ?? fallback.predecessor
         result.collectionPosition = result.collectionPosition ?? fallback.collectionPosition
@@ -228,6 +241,7 @@ public struct Trend: Codable, Sendable {
 }
 
 public enum Lane: String, CaseIterable, Codable, Sendable { case love, event, comfort, discovery }
+public enum TastePeriod: String, Codable, Sendable { case current, nostalgia }
 public enum Outcome: String, CaseIterable, Codable, Sendable {
     case details, start, finish, highRating, rewatch, abandon, notInterested
 }
@@ -241,6 +255,7 @@ public struct Recommendation: Codable, Sendable {
     public let thread: String?
     public let known: Bool
     public let propensity: Double
+    public internal(set) var era: TastePeriod? = nil
 }
 
 public struct Page: Codable, Sendable {
@@ -254,10 +269,26 @@ public struct Page: Codable, Sendable {
         public let title: TitleID
         public let subject: String
         public let personID: Int?
+        public let episode: SpotlightEpisode?
+
+        public init(template: String, title: TitleID, subject: String, personID: Int? = nil,
+                    episode: SpotlightEpisode? = nil) {
+            self.template = template
+            self.title = title
+            self.subject = subject
+            self.personID = personID
+            self.episode = episode
+        }
+    }
+    public struct PremiumPick: Codable, Sendable {
+        public let title: TitleID
+        public let until: Date
     }
     public let hero: TitleID?
     public let rows: [Row]
     public let spotlights: [Spotlight]
+    public internal(set) var premium: PremiumPick? = nil
+    public internal(set) var periods: [TitleID: TastePeriod]? = nil
 }
 
 enum RecsError: Error, CustomStringConvertible {

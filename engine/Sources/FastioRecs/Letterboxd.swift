@@ -82,7 +82,10 @@ struct Letterboxd {
                 else { missed.insert(entry.slug) }
             }
             guard var title = result else { continue }
-            if title.release == nil, let year = entry.year { title.release = parseDate("\(year)-01-01") }
+            if title.release == nil, let year = entry.year {
+                title.release = parseDate("\(year)-01-01")
+                title.releaseIsYearOnly = true
+            }
             titles[title.id] = title
             // Untimestamped ratings are valid for recommendations from the observation date forward.
             let at = entry.watched ?? entry.published ?? Date.now

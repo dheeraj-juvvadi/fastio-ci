@@ -11,11 +11,14 @@ extension Recommender {
     @concurrent public func page(_ snapshot: Snapshot, now: Date = .now, tuning: Tuning = Tuning(),
                                  priorHero: TitleID? = nil, currentHero: TitleID? = nil,
                                  savedSpotlights: [Page.Spotlight]? = nil,
-                                 requiresPoster: Bool = false, excluding: Set<TitleID> = []) async -> Page {
+                                 requiresPoster: Bool = false, excluding: Set<TitleID> = [],
+                                 spotlightMetadata: [SpotlightMetadata] = [],
+                                 artwork: (any RecommendationArtwork)? = nil) async -> Page {
         let job = Task(priority: .background) {
             buildPage(snapshot, now: now, tuning: tuning, priorHero: priorHero,
                       currentHero: currentHero, savedSpotlights: savedSpotlights,
-                      requiresPoster: requiresPoster, excluding: excluding)
+                      requiresPoster: requiresPoster, excluding: excluding, spotlightMetadata: spotlightMetadata,
+                      artwork: artwork)
         }
         return await withTaskCancellationHandler {
             await job.value
@@ -33,7 +36,8 @@ extension Recommender {
 
     private func buildPage(_ snapshot: Snapshot, now: Date, tuning: Tuning, priorHero: TitleID?,
                            currentHero: TitleID?, savedSpotlights: [Page.Spotlight]?, requiresPoster: Bool,
-                           excluding: Set<TitleID>) -> Page {
+                           excluding: Set<TitleID>, spotlightMetadata: [SpotlightMetadata],
+                           artwork: (any RecommendationArtwork)?) -> Page {
         let index = FeatureIndex(snapshot, now: now, tuning: tuning)
         let model = MultiTask.fit(snapshot, now: now, tuning: tuning)
         let ranked = rank(snapshot, now: now, tuning: tuning, limit: 400, allowUpcoming: true,
@@ -44,7 +48,25 @@ extension Recommender {
         func seen(_ id: TitleID) -> Bool {
             index.taste.items[id]?.watched == true
         }
-        let displayable = ranked.filter { canDisplay($0.title) }
+        let metadata = Dictionary(spotlightMetadata.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func spotlightDisplayable(_ title: Title) -> Bool {
+            canDisplay(title) || (!excluding.contains(title.id) && metadata[title.id]?.poster?.isEmpty == false)
+        }
+        func cachedPoster(_ title: Title) -> Bool {
+            spotlightDisplayable(title) && (artwork?.hasPoster(for: title, metadata: metadata[title.id]) ?? true)
+        }
+        func canFeature(_ subject: Page.Spotlight, _ title: Title) -> Bool {
+            artwork?.hasSpotlight(subject, for: title, metadata: metadata[title.id], now: now) ?? true
+        }
+        let premium = premiumPick(in: index, canDisplay: cachedPoster)
+        let nostalgia = ranked.filter {
+            $0.era == .nostalgia && $0.lane != .event && !$0.known && !seen($0.title.id) &&
+                cachedPoster($0.title) && $0.title.release.map { $0 <= now } == true
+        }
+        let displayable = ranked.filter {
+            canDisplay($0.title) && index.periods[$0.title.id] != .nostalgia &&
+                index.taste.items[$0.title.id]?.theatre != true
+        }
         let presentation = displayable.filter { $0.lane != .event && !seen($0.title.id) }
         let live = presentation.filter { $0.title.release.map { $0 <= now } ?? $0.title.detailed }
         let future = presentation.filter { row in row.title.release.map { (0...115).contains(days($0, since: now)) } ?? false }
@@ -70,6 +92,10 @@ extension Recommender {
         propose("top", "Top picks", live.filter {
             !$0.known && (index.canonicalReach[$0.title.id] == nil || aboveFold.contains($0.title.id))
         }, priority: 1.21, minimum: Self.maximumRowTitles)
+        propose("current-era", "Right now", ranked.filter {
+            $0.era == .current && !$0.known && cachedPoster($0.title)
+        }, priority: 1.15)
+        propose("nostalgia", "A little nostalgia", nostalgia, priority: 0.94)
         propose("fortnight", "New for you", displayable.filter { item in
             let dates = [item.title.release, item.title.digitalRelease].compactMap { $0 }
             return !seen(item.title.id) && dates.contains { abs(days(now, since: $0)) <= 14 } &&
@@ -95,7 +121,9 @@ extension Recommender {
             let existing = Set(gems.map { $0.title.id })
             let recovered = rank(snapshot, now: now, tuning: tuning, limit: 28, allowRepeat: false,
                                  fitted: model, enforcePresentationCaps: false, scope: .hiddenGems, prepared: index)
-            gems += recovered.filter { canDisplay($0.title) && !existing.contains($0.title.id) && qualifiesAsGem($0) }
+            gems += recovered.filter {
+                $0.era != .nostalgia && canDisplay($0.title) && !existing.contains($0.title.id) && qualifiesAsGem($0)
+            }
         }
         propose("discovery", "Hidden gems", gems.sorted {
             let a = $0.score + index.taste.behavior.surprise(for: $0.title)
@@ -214,22 +242,41 @@ extension Recommender {
             for group in Set(winner.titles.map(\.cluster)) { exposures[group, default: 0] += 1 }
         }
 
+        func hasFilmArt(_ title: Title) -> Bool {
+            title.id.kind == .movie && !title.anime &&
+                (title.logo?.isEmpty == false || metadata[title.id]?.logo?.isEmpty == false)
+        }
+        let hasAnimeTaste = index.taste.items.values.contains {
+            $0.title.anime && $0.score > 0 && !$0.rejected && !$0.snoozed && !$0.eventOnly
+        }
         let existing = (savedSpotlights ?? []).filter { spotlight in
-            guard let title = snapshot.titles[spotlight.title], canDisplay(title), index.supportsFormat(title),
+            guard let title = snapshot.titles[spotlight.title], spotlightDisplayable(title), index.supportsFormat(title),
+                  index.periods[title.id] != .nostalgia,
                   eligible(title, in: index, allowUpcoming: true, allowRepeat: false),
-                  index.aversion(title) < FeatureIndex.aversionLimit,
-                  index.passed(title, index.features(title)) else { return false }
+                  index.aversion(title) < FeatureIndex.aversionLimit else { return false }
+            let features = index.features(title)
+            guard !features.known, index.passed(title, features), canFeature(spotlight, title) else { return false }
             switch spotlight.template {
-            case "anime-of-the-week": return (editorial?.animeFit(title) ?? 0) > 0
-            case "big-screen-night": return index.bigScreen(title)
-            default: return true
+            case "anime-of-the-week":
+                return hasAnimeTaste && title.anime && (editorial?.animeFit(title) ?? 0) > 0 &&
+                    title.release.map { $0 <= now } == true
+            case "big-screen-night": return index.bigScreen(title) && (!requiresPoster || hasFilmArt(title))
+            case "new-in-language", "coming-soon", "film-title-art": return hasFilmArt(title)
+            // Standalone callers can still read a saved legacy subject, but
+            // no new person treatment is generated or sent to Home.
+            case "from-person": return !requiresPoster
+            default: return false
             }
         }
         let occupiedTemplates = Set(existing.map(\.template))
-        var spotlightLive = live
-        let displayed = Set(live.map { $0.title.id })
-        for id in index.animeTrend.keys.sorted() where !displayed.contains(id) {
-            guard let title = snapshot.titles[id], canDisplay(title), title.release.map({ $0 <= now }) == true,
+        var spotlightLive = ranked.filter { pick in
+            pick.lane != .event && !pick.known && pick.era != .nostalgia && !seen(pick.title.id) &&
+                spotlightDisplayable(pick.title) && (pick.title.release.map { $0 <= now } ?? pick.title.detailed)
+        }
+        let displayed = Set(spotlightLive.map { $0.title.id })
+        for id in index.animeTrend.keys.sorted() where hasAnimeTaste && !displayed.contains(id) {
+            guard let title = snapshot.titles[id], spotlightDisplayable(title), index.periods[id] != .nostalgia,
+                  title.release.map({ $0 <= now }) == true,
                   eligible(title, in: index, allowUpcoming: false, allowRepeat: false) else { continue }
             let feature = index.features(title)
             guard index.supportsFormat(title), index.passed(title, feature),
@@ -237,8 +284,11 @@ extension Recommender {
             spotlightLive.append(Recommendation(title: title, lane: .love, score: 0, probabilities: [:],
                 cluster: feature.cluster, thread: feature.thread, known: feature.known, propensity: 1))
         }
-        let generated = spotlights(live: spotlightLive, future: future, index: index, recent: presentation, retained: existing)
-        let subjects = existing + generated.filter { !occupiedTemplates.contains($0.template) }
+        let generated = spotlights(live: spotlightLive, future: future, index: index, retained: existing,
+                                   requiresArtwork: requiresPoster, hasAnimeTaste: hasAnimeTaste,
+                                   hasFilmArt: hasFilmArt, canFeature: canFeature)
+        let episode = episodeSpotlight(in: index, metadata: metadata, canDisplay: spotlightDisplayable, canFeature: canFeature)
+        let subjects = [episode].compactMap { $0 } + existing + generated.filter { !occupiedTemplates.contains($0.template) }
         let spotlightTitles = Set(subjects.map(\.title))
         let evening = Taste.weekend(now) && (17...23).contains(Calendar.current.component(.hour, from: now))
         func timely(_ pick: Recommendation) -> Bool {
@@ -278,7 +328,8 @@ extension Recommender {
             if let alternate = rankedFallback.first(where: { $0.title.id != priorHero }) { return alternate.title.id }
             if let first = primary.first { return first.title.id }
             return snapshot.titles.values.lazy.filter { title in
-                canDisplay(title) && !occupied.contains(title.id) && eligible(title, in: index, allowUpcoming: false, allowRepeat: false) &&
+                canDisplay(title) && !occupied.contains(title.id) && index.periods[title.id] != .nostalgia &&
+                    eligible(title, in: index, allowUpcoming: false, allowRepeat: false) &&
                     index.canonicalReach[title.id] == nil && index.supportsFormat(title) &&
                     index.aversion(title) < FeatureIndex.aversionLimit &&
                     index.quality(title) >= index.qualityFloor(title) &&
@@ -314,7 +365,9 @@ extension Recommender {
                 if hero != nil { break }
             }
         }
-        return Page(hero: hero, rows: rows, spotlights: subjects)
+        let presented = Set(rows.flatMap(\.titles)).union(spotlightTitles).union([hero].compactMap { $0 })
+        let periods = index.periods.filter { presented.contains($0.key) }
+        return Page(hero: hero, rows: rows, spotlights: subjects, premium: premium, periods: periods.isEmpty ? nil : periods)
     }
 
     /// Home renders each row as a full-width rail: 10 is the fewest that fills it, 20 the most worth scrolling.
@@ -339,31 +392,36 @@ extension Recommender {
     }
 
     func spotlights(live: [Recommendation], future: [Recommendation], index: FeatureIndex,
-                            recent: [Recommendation], retained: [Page.Spotlight]) -> [Page.Spotlight] {
+                    retained: [Page.Spotlight], requiresArtwork: Bool, hasAnimeTaste: Bool, hasFilmArt: (Title) -> Bool,
+                    canFeature: (Page.Spotlight, Title) -> Bool) -> [Page.Spotlight] {
         var subjects = [Page.Spotlight]()
         var used = Set(retained.map(\.title))
         let occupied = Set(retained.map(\.template))
-        func pick(_ kind: String, from entries: [Recommendation], score: (Recommendation) -> Double,
-                  subject: (Recommendation) -> (String, Int?)) {
+        func choose(_ kind: String, from entries: [(Title, Double)]) {
+            let sorted = entries.sorted { a, b in a.1 == b.1 ? a.0.id < b.0.id : a.1 > b.1 }
+            for (title, _) in sorted {
+                let subject = Page.Spotlight(template: kind, title: title.id, subject: title.name)
+                guard canFeature(subject, title) else { continue }
+                used.insert(title.id)
+                subjects.append(subject)
+                return
+            }
+        }
+        func pick(_ kind: String, from entries: [Recommendation], score: (Recommendation) -> Double) {
             guard !occupied.contains(kind) else { return }
-            let winner = entries.filter {
+            let candidates = entries.filter {
                 !used.contains($0.title.id) && !$0.known && $0.lane != .event && $0.title.quality >= index.qualityFloor($0.title)
-            }.compactMap { entry -> (Recommendation, Double)? in
+            }.compactMap { entry -> (Title, Double)? in
                 let fit = index.features(entry.title)
                 guard fit.personal >= 0.30 || fit.person >= 0.24 || fit.registerFit >= 0.6 else { return nil }
                 let personal = fit.personal + 0.65 * fit.person + 0.55 * fit.registerFit
                 let timing = 0.15 + score(entry)
                 let twins = 0.55 + index.twinTrend[entry.title.id, default: 0]
-                return (entry, personal * personal * timing * twins)
-            }.max { left, right in
-                left.1 == right.1 ? left.0.title.id > right.0.title.id : left.1 < right.1
+                return (entry.title, personal * personal * timing * twins)
             }
-            guard let winner = winner?.0 else { return }
-            let (name, person) = subject(winner)
-            used.insert(winner.title.id)
-            subjects.append(Page.Spotlight(template: kind, title: winner.title.id, subject: name, personID: person))
+            choose(kind, from: candidates)
         }
-        if !occupied.contains("anime-of-the-week") {
+        if hasAnimeTaste && !occupied.contains("anime-of-the-week") {
             let anime = live.compactMap { entry -> (Title, Double)? in
                 let title = entry.title
                 let trend = index.animeTrend[title.id, default: 0]
@@ -373,37 +431,21 @@ extension Recommender {
                 let trendWeight = 0.35 + min(1, trend)
                 let twins = 1 + min(1, index.twinTrend[title.id, default: 0])
                 return (title, register * register * trendWeight * twins)
-            }.max { a, b in a.1 == b.1 ? a.0.id > b.0.id : a.1 < b.1 }
-            if let winner = anime?.0 {
-                used.insert(winner.id)
-                subjects.append(Page.Spotlight(template: "anime-of-the-week", title: winner.id, subject: winner.name, personID: nil))
             }
+            choose("anime-of-the-week", from: anime)
         }
-        let new = live.filter { candidate in
+        let films = live.filter { $0.title.id.kind == .movie && !$0.title.anime && (!requiresArtwork || hasFilmArt($0.title)) }
+        let new = films.filter { candidate in
             candidate.title.release.map { (0...30).contains(days(index.now, since: $0)) } == true
                 && index.taste.languages[candidate.title.language, default: 0] > 0.2
         }
-        pick("new-in-language", from: new, score: { index.features($0.title).moment + min(1, index.trend[$0.title.id, default: 0]) }, subject: { row in
-            let lead = row.title.credits.filter { $0.role == .cast }.min { $0.billing < $1.billing }
-            return (lead?.name ?? row.title.name, lead?.id)
-        })
-        let featured = recent.filter { $0.title.release.map { abs(days(index.now, since: $0)) <= 90 } == true }
-        func favorite(_ pick: Recommendation) -> Credit? {
-            pick.title.credits.filter {
-                $0.role != .banner && index.taste.positiveCredits[$0.affinityKey, default: 0] >= 2 &&
-                    (index.editorial?.people[$0.affinityKey] ?? 0) > 0.12 &&
-                    (pick.title.id.kind == .movie || index.editorial?.matchesSeries(pick.title, credit: $0) == true)
-            }.max { a, b in
-                index.taste.affinity["\(a.key):\(a.role.rawValue)", default: 0] <
-                    index.taste.affinity["\(b.key):\(b.role.rawValue)", default: 0]
-            }
+        func momentum(_ pick: Recommendation) -> Double {
+            index.features(pick.title).moment + min(1, index.trend[pick.title.id, default: 0])
         }
-        pick("from-person", from: featured.filter { favorite($0) != nil }, score: { index.features($0.title).moment + min(1, index.trend[$0.title.id, default: 0]) }, subject: { recommendation in
-            let person = favorite(recommendation)
-            return (person?.name ?? recommendation.title.name, person?.id)
-        })
-        pick("big-screen-night", from: live.filter { index.bigScreen($0.title) }, score: { index.features($0.title).moment + min(1, index.trend[$0.title.id, default: 0]) }, subject: { ($0.title.name, nil) })
-        pick("coming-soon", from: future, score: { index.features($0.title).moment + min(1, index.trend[$0.title.id, default: 0]) }, subject: { ($0.title.name, nil) })
+        pick("new-in-language", from: new, score: momentum)
+        pick("big-screen-night", from: films.filter { index.bigScreen($0.title) }, score: momentum)
+        pick("film-title-art", from: films.filter { hasFilmArt($0.title) }, score: { $0.score })
+        pick("coming-soon", from: future.filter { hasFilmArt($0.title) }, score: momentum)
         return subjects
     }
 }
@@ -433,14 +475,17 @@ public actor RecommendationEngine {
     }
 
     public func run(now: Date = .now, weeklyTune: Bool = false, limit: Int = 30,
-                    requiresPoster: Bool = false, excluding: Set<TitleID> = []) async throws -> RecommendationOutput? {
+                    requiresPoster: Bool = false, excluding: Set<TitleID> = [],
+                    spotlightMetadata: [SpotlightMetadata] = [],
+                    artwork: (any RecommendationArtwork)? = nil) async throws -> RecommendationOutput? {
         guard !playing else { return nil }
         if let refresh { return try await refresh.value }
         let store = self.store
         let profile = self.profile
         let task = Task(priority: .background) {
             try await Self.compute(store: store, profile: profile, now: now, weeklyTune: weeklyTune, limit: limit,
-                                   requiresPoster: requiresPoster, excluding: excluding)
+                                   requiresPoster: requiresPoster, excluding: excluding, spotlightMetadata: spotlightMetadata,
+                                   artwork: artwork)
         }
         refresh = task
         defer { refresh = nil }
@@ -448,7 +493,9 @@ public actor RecommendationEngine {
     }
 
     @concurrent private static func compute(store: RecsStore, profile: String, now: Date, weeklyTune: Bool,
-                                           limit: Int, requiresPoster: Bool, excluding: Set<TitleID>) async throws -> RecommendationOutput? {
+                                           limit: Int, requiresPoster: Bool, excluding: Set<TitleID>,
+                                           spotlightMetadata: [SpotlightMetadata],
+                                           artwork: (any RecommendationArtwork)?) async throws -> RecommendationOutput? {
         let recommender = Recommender()
         let tuning = try await store.configuration(profile: profile) ?? Tuning()
         let week = Self.week(now)
@@ -468,7 +515,8 @@ public actor RecommendationEngine {
         let ranked = await recommender.recommend(snapshot, now: now, tuning: chosen, limit: limit)
         try Task.checkCancellation()
         let page = await recommender.page(snapshot, now: now, tuning: chosen, priorHero: hero, currentHero: currentHero,
-                                          savedSpotlights: saved, requiresPoster: requiresPoster, excluding: excluding)
+                                          savedSpotlights: saved, requiresPoster: requiresPoster, excluding: excluding,
+                                          spotlightMetadata: spotlightMetadata, artwork: artwork)
         let taste = await recommender.tastePage(snapshot, now: now, tuning: chosen)
         try Task.checkCancellation()
         try await store.recordPage(page, profile: profile, week: week + "-v3", day: currentDay)

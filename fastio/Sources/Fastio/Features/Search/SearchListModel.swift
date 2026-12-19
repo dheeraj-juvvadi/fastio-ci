@@ -135,7 +135,6 @@ struct SearchHit: Identifiable, Equatable {
 /// Once the viewer chooses a row, preserve its identity when ranks change.
 struct SearchProjection {
     let counts: SearchChipCounts
-    let languages: [String: String]
     let hits: [SearchHit]
     let people: [SearchHit]
     let titles: [SearchHit]
@@ -145,7 +144,6 @@ struct SearchProjection {
     init(items: [MediaItem], query: String, scope: SearchScope,
          facts: [String: SearchTitleFacts], known: [MediaItem] = [], loading: Bool = false) {
         let codes = facts.compactMapValues(\.languageCode)
-        languages = codes
         let credits = Self.credits(items: items, known: known, query: query, facts: facts)
         counts = SearchListModel.counts(all: items, people: credits.count, languages: codes)
         people = scope == .all || scope == .people ? credits : []
@@ -159,7 +157,8 @@ struct SearchProjection {
             fallbackMessage = nil
         }
         var rows = displayed.map { SearchHit(item: $0) }
-        topHit = !query.isEmpty && fallbackMessage == nil && rows.count > 1 ? rows.removeFirst() : nil
+        let showTopHit = !rows.isEmpty && (rows.count > 1 || !people.isEmpty)
+        topHit = !query.isEmpty && fallbackMessage == nil && showTopHit ? rows.removeFirst() : nil
         titles = rows
         hits = (topHit.map { [$0] } ?? []) + people + titles
     }

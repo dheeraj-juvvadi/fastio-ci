@@ -7,6 +7,7 @@ struct SearchInspector: View {
     let open: () -> Void
     let openPerson: () -> Void
     @Environment(\.screenIsActive) private var active
+    @State private var backdropFailed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -16,10 +17,10 @@ struct SearchInspector: View {
                     title(person.name)
                 }
                 .padding(20)
-            } else if state.item.background != nil {
+            } else if state.item.background != nil && !backdropFailed {
                 art
             } else {
-                title(state.item.name).padding(20)
+                compactTitle
             }
             VStack(alignment: .leading, spacing: 16) {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
@@ -42,6 +43,31 @@ struct SearchInspector: View {
         .clipShape(RoundedRectangle(cornerRadius: Radius.panel))
         .overlay(RoundedRectangle(cornerRadius: Radius.panel).strokeBorder(Theme.fill2, lineWidth: 1))
         .accessibilityElement(children: .contain)
+        .onChange(of: state.item.background) { _, _ in backdropFailed = false }
+    }
+
+    /// A missing backdrop is a compact portrait header, never a large blank
+    /// rectangle. The poster may already be resident from the selected row.
+    private var compactTitle: some View {
+        HStack(spacing: 16) {
+            if active, let poster = state.item.poster.flatMap(URL.init(string:)) {
+                let size = CGSize(width: 64, height: 96)
+                Theme.raised
+                    .frame(width: size.width, height: size.height)
+                    .overlay {
+                        CachedImage(url: poster, targetSize: size, placeholder: { Theme.raised }, failure: { monogram })
+                            .customPoster(for: state.item, on: .search, size: size)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .accessibilityHidden(true)
+            }
+            title(state.item.name)
+        }
+        .padding(20)
+    }
+
+    private var monogram: some View {
+        Text(String(state.item.name.prefix(1))).jbs(22, .semibold).foregroundStyle(Theme.ink2)
     }
 
     private var art: some View {
@@ -52,7 +78,9 @@ struct SearchInspector: View {
                     if active {
                         CachedImage(url: state.item.background.flatMap(URL.init(string:)),
                                     targetSize: geometry.size, focus: UnitPoint(x: 0.5, y: 0.32),
-                                    placeholder: { Theme.raised }, failure: { Theme.raised })
+                                    placeholder: { Theme.raised }, failure: {
+                            Theme.raised.onAppear { backdropFailed = true }
+                        })
                             .customPoster(for: state.item, on: .search, shape: .landscape, size: geometry.size)
                     }
                 }
@@ -85,7 +113,7 @@ struct SearchInspector: View {
             fact("Type", item.type == .movie ? "Movie" : discoverTypeLabel(item.type.rawValue))
         }
         fact("Year", item.year.map(String.init))
-        if let minutes = facts.runtimeMinutes ?? runtimeMinutes(from: item.runtime), minutes > 0 {
+        if let minutes = facts.runtimeMinutes ?? runtimeMinutes(from: item.runtime) ?? state.progress.runtimeMinutes, minutes > 0 {
             fact("Runtime", formatMinutes(minutes))
         }
         fact("Language", facts.languageCode.map(SearchFactsLogic.languageName))

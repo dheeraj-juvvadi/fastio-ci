@@ -156,6 +156,7 @@ struct SettingsLedgerPreview: View {
     @ObservedObject private var auth = AuthStore.shared
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var darkScene = false
+    @ObservedObject private var library = LibraryStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -293,33 +294,27 @@ struct SettingsLedgerPreview: View {
             .accessibilityHidden(true)
     }
 
+    /// No provider request, library migration or bundle-only mock art. Use
+    /// the current profile's readily available covers, including its labels.
+    private var previewItems: [LibraryItem] {
+        let saved = library.items.prefix(12)
+        let chosen = Array(saved.filter { $0.poster != nil }.prefix(5))
+        return chosen.isEmpty ? SettingsPreviewArt.defaults : chosen
+    }
+
     private var appearancePreview: some View {
         let look = appearance.settings
         let posters = settings.posters
+        let items = previewItems
         return VStack(alignment: .leading, spacing: 14) {
             (look.amoledEnabled ? Color.black : SettingsLedgerStyle.canvas).aspectRatio(1.6, contentMode: .fit)
                 .overlay {
                     GeometryReader { geometry in
                         let scale = geometry.size.width / 560
                         ZStack(alignment: .topLeading) {
-                            if settings.home.showHero {
-                                artwork("SettingsDune").scaledToFill()
-                                    .frame(width: geometry.size.width, height: geometry.size.height).clipped()
-                                LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .leading, endPoint: .trailing)
-                                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                VStack(alignment: .leading, spacing: 8 * scale) {
-                                    if look.titleDisplay == .logo, Self.artImages["SettingsDuneLogo"] != nil {
-                                        artwork("SettingsDuneLogo").scaledToFit()
-                                            .frame(width: 140 * scale, height: 44 * scale)
-                                    } else {
-                                        Text("Dune: Part Two").font(.system(size: 26 * scale, weight: .bold))
-                                    }
-                                    Text("2024 · Science Fiction · 2h 46m").font(.system(size: 11 * scale))
-                                    Text("Play").font(.system(size: 10 * scale, weight: .semibold))
-                                        .foregroundStyle(.black).padding(.horizontal, 13 * scale).padding(.vertical, 5 * scale)
-                                        .background(.white, in: Capsule())
-                                }
-                                .foregroundStyle(.white).padding(.leading, 40 * scale).padding(.top, 90 * scale)
+                            if settings.home.showHero, let featured = items.first {
+                                SettingsPreviewArt(items: items, featured: featured, scale: scale,
+                                    gallery: settings.home.heroStyle == .gallery, logo: look.titleDisplay == .logo)
                             }
                             if look.navBarGlowEnabled {
                                 LinearGradient(colors: [Theme.lamp.opacity(0.23), .clear], startPoint: .leading, endPoint: .trailing)
@@ -334,8 +329,8 @@ struct SettingsLedgerPreview: View {
                                 VStack(alignment: .leading, spacing: 6 * scale) {
                                     Text("Continue watching").font(.system(size: 14 * scale, weight: .semibold))
                                     HStack(spacing: 8 * scale) {
-                                        ForEach(["SettingsLinkClick", "SettingsDune", "SettingsSpiderVerse"], id: \.self) { name in
-                                            artwork(name).scaledToFill()
+                                        ForEach(Array(items.prefix(3).enumerated()), id: \.offset) { _, item in
+                                            SettingsPreviewArt.cover(item, wide: true)
                                                 .frame(width: 150 * scale, height: 63 * scale).clipped()
                                                 .overlay(alignment: .bottomLeading) {
                                                     Capsule().fill(Theme.lamp).frame(width: 24 * scale, height: 2 * scale).padding(4 * scale)
@@ -357,10 +352,9 @@ struct SettingsLedgerPreview: View {
             GeometryReader { geometry in
                 let width = min(geometry.size.width / 2.25, posters.cardWidth * (geometry.size.width < 320 ? 0.8 : 1))
                 HStack(alignment: .top, spacing: 12) {
-                    poster("SettingsHailMary", title: "Project Hail Mary", year: "2026", width: width)
-                    poster("SettingsApothecary", title: "The Apothecary Diaries", year: "2023", width: width)
-                    poster("SettingsSpiderVerse", title: "Spider-Man: Across the Spider-Verse", year: "2023", width: width)
-                    poster("SettingsDunePoster", title: "Dune", year: "2021", width: width)
+                    ForEach(Array(items.prefix(4).enumerated()), id: \.offset) { _, item in
+                        poster(item, width: width)
+                    }
                 }
                 .frame(width: geometry.size.width, alignment: .leading).clipped()
             }
@@ -368,15 +362,15 @@ struct SettingsLedgerPreview: View {
         }
     }
 
-    private func poster(_ name: String, title: String, year: String, width: CGFloat) -> some View {
+    private func poster(_ item: LibraryItem, width: CGFloat) -> some View {
         let model = settings.posters
         let corner = model.shape == .circle ? width / 2 : 12
         let shape = RoundedRectangle(cornerRadius: corner)
         return VStack(alignment: .leading, spacing: 6) {
-            artwork(name).scaledToFill().frame(width: width, height: width / model.shape.aspect).clipped()
+            SettingsPreviewArt.cover(item).frame(width: width, height: width / model.shape.aspect).clipped()
                 .overlay(alignment: .topTrailing) {
                     if model.badgeSource != .none {
-                        Text(posterBadge(year: year))
+                        Text(posterBadge(year: item.releaseInfo ?? ""))
                             .font(.system(size: 10, design: .monospaced))
                             .padding(.horizontal, 5).padding(.vertical, 3)
                             .background(.black.opacity(0.75), in: Capsule()).padding(6)
@@ -385,7 +379,7 @@ struct SettingsLedgerPreview: View {
                 .clipShape(shape)
                 .overlay(shape.strokeBorder(.white.opacity(model.showBorder ? 0.17 : 0)))
                 .shadow(color: .black.opacity(model.showShadow ? 0.6 : 0), radius: 4, y: 2)
-            if model.labels == .always { Text(title).font(.system(size: 12)).lineLimit(1) }
+            if model.labels == .always { Text(item.name).font(.system(size: 12)).lineLimit(1) }
         }.frame(width: width, alignment: .leading)
     }
 
@@ -396,7 +390,7 @@ struct SettingsLedgerPreview: View {
         case .none: ""
         case .year: year
         case .rating: "★"
-        case .ratingAndYear: "★ · \(year)"
+        case .ratingAndYear: year.isEmpty ? "★" : "★ · \(year)"
         }
     }
 

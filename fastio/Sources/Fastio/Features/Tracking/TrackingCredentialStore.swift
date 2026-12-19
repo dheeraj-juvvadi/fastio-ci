@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 
 // MARK: - Tracker credential store
 //
@@ -21,6 +22,21 @@ public struct TrackerToken: Codable, Sendable, Equatable {
     public var username: String?
     public var accountID: Int?
     public var scope: String?
+
+    // A queued stop belongs to one authorization. Keep its opaque identity
+    // across token rotation, without putting credentials into the queue.
+    private var originalGrant: String?
+    var scrobbleGrant: String {
+        originalGrant ?? Data(SHA256.hash(data: Data(accessToken.utf8))).base64EncodedString()
+    }
+
+    func refreshed(with replacement: TrackerToken) -> TrackerToken {
+        var result = replacement
+        result.originalGrant = scrobbleGrant
+        result.accountID = accountID
+        result.username = username
+        return result
+    }
 
     public init(
         accessToken: String,
@@ -174,6 +190,7 @@ public final class TrackingCredentialStore: ObservableObject {
     // MARK: Credentials
 
     public func setCredentials(_ value: TrackerClientCredentials) {
+        guard credentials != value else { return }
         credentials = value
     }
 
@@ -191,6 +208,7 @@ public final class TrackingCredentialStore: ObservableObject {
         var states = profileStates[key] ?? [:]
         var state = states[provider.rawValue] ?? TrackerAuthState()
         mutate(&state)
+        guard state != states[provider.rawValue] else { return }
         states[provider.rawValue] = state
         profileStates[key] = states
     }
@@ -198,7 +216,7 @@ public final class TrackingCredentialStore: ObservableObject {
     public func clear(_ provider: TrackingProviderId, profileID: String? = nil) {
         let key = profileID ?? activeProfileID ?? ""
         guard var states = profileStates[key] else { return }
-        states.removeValue(forKey: provider.rawValue)
+        guard states.removeValue(forKey: provider.rawValue) != nil else { return }
         profileStates[key] = states
     }
 

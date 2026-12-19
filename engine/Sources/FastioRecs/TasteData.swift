@@ -182,26 +182,46 @@ struct Behavior {
     }
 
     private static func eras(watches: [Event], titles: [TitleID: Title], now: Date) -> [TasteEra] {
-        let cal = Calendar(identifier: .gregorian)
-        var phases = [String: [Date: [Event]]]()
-        for event in watches {
-            guard let title = titles[event.title] else { continue }
-            let bucket = cal.dateInterval(of: .month, for: event.date)?.start ?? event.date
-            let label = title.id.kind == .tv ? title.name :
-                ([languageName(title.language), title.genre].filter { !$0.isEmpty }.joined(separator: " "))
-            guard !label.isEmpty else { continue }
-            phases[label, default: [:]][bucket, default: []].append(event)
+        enum Phase: Hashable {
+            case series(TitleID)
+            case films(language: String, genre: String, anime: Bool)
         }
-        return phases.flatMap { label, windows -> [TasteEra] in
-            let active = windows.filter { _, records in
-                let episodes = Set(records.compactMap { event in event.episode.map { episode in "\(event.season ?? 0):\(episode)" } })
-                let films = Set(records.filter { $0.title.kind == .movie }.map(\.title))
-                return episodes.count >= 4 || films.count >= 4
-            }.sorted { $0.key < $1.key }
+        var cal = Calendar(identifier: .gregorian)
+        var phases = [Phase: [Int: [String: Event]]]()
+        for event in watches where event.date <= now {
+            guard let title = titles[event.title] else { continue }
+            cal.timeZone = event.timezoneOffsetMinutes.flatMap { TimeZone(secondsFromGMT: $0 * 60) } ?? .gmt
+            let month = cal.dateComponents([.year, .month], from: event.date)
+            guard let year = month.year, let number = month.month else { continue }
+            let bucket = year * 12 + number
+            let phase: Phase
+            let key: String
+            if title.id.kind == .tv {
+                guard let episode = event.episode, episode > 0, (event.season ?? 1) > 0 else { continue }
+                phase = .series(title.id)
+                key = "\(event.season ?? 0):\(episode)"
+            } else {
+                guard !title.language.isEmpty, !title.genre.isEmpty else { continue }
+                phase = .films(language: title.language, genre: title.genre, anime: title.anime)
+                key = title.id.description
+            }
+            // History imports and the player may both report the same finish.
+            if let previous = phases[phase]?[bucket]?[key], previous.date >= event.date { continue }
+            phases[phase, default: [:]][bucket, default: [:]][key] = event
+        }
+        return phases.flatMap { phase, windows -> [TasteEra] in
+            let label: String
+            switch phase {
+            case .series(let id): label = titles[id]?.name ?? ""
+            case .films(let language, let genre, _): label = "\(languageName(language)) \(genre)"
+            }
+            guard !label.isEmpty else { return [] }
+            let active = windows.filter { $0.value.count >= 4 }.sorted { $0.key < $1.key }
             var merged = [[Event]]()
-            var previous: Date?
-            for (month, events) in active {
-                if let previous, days(month, since: previous) <= 32, !merged.isEmpty { merged[merged.count - 1] += events }
+            var previous: Int?
+            for (month, records) in active {
+                let events = Array(records.values)
+                if let previous, month == previous + 1, !merged.isEmpty { merged[merged.count - 1] += events }
                 else { merged.append(events) }
                 previous = month
             }
@@ -211,7 +231,11 @@ struct Behavior {
                 return TasteEra(label: label, start: start, end: end, watches: events.count,
                                 current: days(now, since: end) <= 45, examples: Array(Set(events.map(\.title)).sorted().prefix(8)))
             }
-        }.sorted { ($0.end, $0.label) > ($1.end, $1.label) }
+        }.sorted { a, b in
+            if a.end != b.end { return a.end > b.end }
+            if a.label != b.label { return a.label < b.label }
+            return a.examples.lexicographicallyPrecedes(b.examples)
+        }
     }
 }
 

@@ -3,11 +3,9 @@ import CoreGraphics
 
 // MARK: - CachedImage
 //
-// AsyncImage replacement backed by `ImagePipeline`: decodes a downsampled
-// CGImage off the main thread, fades it in over 150 ms and reuses the memory +
-// disk tiers. `targetSize` is the on-screen point size; the pipeline converts
-// it to pixels with the current display scale. The load task is cancelled when
-// the view disappears.
+// ImagePipeline downsamples away from the main thread. Only slow loads fade
+// in. The view releases its decoded image when it disappears or is covered.
+// targetSize is measured in points and converted to pixels at display scale.
 
 struct CachedImage<Placeholder: View, Failure: View>: View {
     let url: URL?
@@ -21,10 +19,12 @@ struct CachedImage<Placeholder: View, Failure: View>: View {
     var placeholder: () -> Placeholder
     var failure: () -> Failure
 
+    @Environment(\.screenIsActive) private var screenActive
+    @Environment(\.artworkIsVisible) private var tabVisible
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: CGImageBox?
-    @State private var failed = false
+    @State private var loadedRequest: Request?
     /// True for the first frame of a slow arrival, so the image fades in. No
     /// blur: a screen of posters arriving at once was a screen of live filters.
     @State private var developing = false
@@ -47,28 +47,48 @@ struct CachedImage<Placeholder: View, Failure: View>: View {
         self.failure = failure
     }
 
-    private var loadID: String {
-        guard let url else { return "none" }
-        return "\(url.absoluteString)#\(Int(targetSize.width))x\(Int(targetSize.height))"
+    private struct Request: Equatable {
+        let url: URL?
+        let size: CGSize
+        let scale: CGFloat
+        let diskOnly: Bool
+        let profileRevision: UInt64
+    }
+
+    private var request: Request? {
+        let visibility = ArtworkVisibility.shared
+        guard ArtworkRetention.permitsView(tab: tabVisible, screenActive: screenActive,
+                                           suspended: visibility.suspended, offscreenHost: visibility.offscreenHost)
+        else { return nil }
+        let size = CGSize(width: targetSize.width.rounded(), height: targetSize.height.rounded())
+        return Request(url: url, size: size, scale: displayScale, diskOnly: diskOnly,
+                       profileRevision: visibility.profileRevision)
     }
 
     var body: some View {
-        content
-            .task(id: loadID) { await load() }
-            .animation(.easeInOut(duration: 0.15), value: image == nil)
-            .onDisappear { if diskOnly { image = nil } }
+        let request = request
+        content(for: request)
+            .task(id: request) {
+                guard let request else { release(); return }
+                await load(request)
+            }
+            .onDisappear(perform: release)
     }
 
     @ViewBuilder
-    private var content: some View {
-        if let image {
-            CatalogArtworkFrames(box: image, content: picture)
-                .opacity(developing ? 0 : 1)
-                .background { if developing { placeholder() } }
-        } else if failed {
-            failure()
+    private func content(for request: Request?) -> some View {
+        if let request {
+            if let image, loadedRequest == request {
+                CatalogArtworkFrames(box: image, content: picture)
+                    .opacity(developing ? 0 : 1)
+                    .background { if developing { placeholder() } }
+            } else if loadedRequest == request || request.url == nil {
+                failure()
+            } else {
+                placeholder()
+            }
         } else {
-            placeholder()
+            Color.clear
         }
     }
 
@@ -105,40 +125,36 @@ struct CachedImage<Placeholder: View, Failure: View>: View {
         return CGSize(width: width * ratio, height: height * ratio)
     }
 
+    private func release() {
+        if image != nil { image = nil }
+        if loadedRequest != nil { loadedRequest = nil }
+        if developing { developing = false }
+    }
+
     @MainActor
-    private func load() async {
-        guard let url else {
-            failed = true
-            return
-        }
-        image = nil
-        failed = false
-        developing = false
-        let started = ContinuousClock.now
-        let box = if diskOnly {
-            await ImagePipeline.shared.diskArtwork(for: url, targetSize: targetSize, scale: displayScale)
-        } else {
-            await ImagePipeline.shared.imageBox(for: url, targetSize: targetSize, scale: displayScale)
-        }
+    private func load(_ request: Request) async {
         guard !Task.isCancelled else { return }
-        if let box {
-            // Memory hits (under ~80 ms) appear at once; anything fetched or
-            // decoded fades in.
-            guard !reduceMotion, ContinuousClock.now - started > .milliseconds(80) else {
-                withAnimation(.easeInOut(duration: 0.15)) { image = box }
-                return
-            }
-            var still = Transaction()
-            still.disablesAnimations = true
-            withTransaction(still) {
-                developing = true
-                image = box
-            }
-            // Let the hidden first frame draw before fading it in.
-            try? await Task.sleep(for: .milliseconds(16))
-            withAnimation(.easeOut(duration: 0.2)) { developing = false }
+        release()
+        guard let url = request.url else { return }
+        let started = ContinuousClock.now
+        let box = if request.diskOnly {
+            await ImagePipeline.shared.diskArtwork(for: url, targetSize: request.size, scale: request.scale)
         } else {
-            failed = true
+            await ImagePipeline.shared.imageBox(for: url, targetSize: request.size, scale: request.scale)
         }
+        guard !Task.isCancelled, self.request == request else { return }
+        let fade = box != nil && !reduceMotion && !ArtworkVisibility.shared.offscreenHost &&
+            ContinuousClock.now - started > .milliseconds(80)
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) {
+            loadedRequest = request
+            image = box
+            developing = fade
+        }
+        guard fade else { return }
+        do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+        guard !Task.isCancelled, loadedRequest == request else { return }
+        withAnimation(.easeOut(duration: 0.2)) { developing = false }
     }
 }

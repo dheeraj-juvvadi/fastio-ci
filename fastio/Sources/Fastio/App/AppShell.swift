@@ -387,6 +387,7 @@ struct AppShell: View {
                         .offset(y: tab == item || reduceMotion ? 0 : 8)
                         .allowsHitTesting(tab == item)
                         .accessibilityHidden(tab != item)
+                        .environment(\.artworkIsVisible, tab == item)
                         .environment(\.screenIsActive, tab == item && windowIsKey)
                 }
             }

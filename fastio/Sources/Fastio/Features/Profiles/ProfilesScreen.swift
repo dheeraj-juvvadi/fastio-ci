@@ -14,6 +14,7 @@ struct ProfilesScreen: View {
     @Environment(\.settingsContentWidth) private var contentWidth
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var picker = ProfilePickerState()
     @State private var sheet: ProfileSheet?
     @State private var pendingDelete: Profile?
     @State private var editMode = false
@@ -46,7 +47,40 @@ struct ProfilesScreen: View {
         }
     }
 
+    @ViewBuilder
     var body: some View {
+        if !compact, let onSelect {
+            if sheet == nil {
+                ProfilePickerView(state: $picker) { action in
+                    switch action {
+                    case .enter(let profile):
+                        ProfileChoice.enter(profile)
+                        onSelect()
+                    case .edit(let profile):
+                        sheet = .edit(profile)
+                    case .create:
+                        sheet = .create
+                    }
+                }
+                .artContext(false)
+            } else {
+                ScrollView {
+                    inlinePanel
+                        .padding(.horizontal, 16)
+                        .padding(.top, 32)
+                        .padding(.bottom, 16)
+                }
+                .padding(.bottom, 80)
+                .background(Theme.canvas)
+                .artContext(false)
+                .onExitCommand(perform: closeEditor)
+            }
+        } else {
+            management
+        }
+    }
+
+    private var management: some View {
         content
             .artContext(false)
             .onAppear {
@@ -331,6 +365,9 @@ struct ProfilesScreen: View {
         profile.usesPrimaryPlugins = draft.usesPrimaryPlugins
         if let pin = draft.pin { profile.setPIN(pin.isEmpty ? nil : pin) }
         settings.updateProfile(profile)
+        if !compact, onSelect != nil, picker.selection != .profile(profile.id) {
+            picker.selection = .profile(profile.id)
+        }
         closeEditor()
     }
 

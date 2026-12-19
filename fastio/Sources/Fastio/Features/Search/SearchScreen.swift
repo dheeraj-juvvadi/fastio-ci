@@ -152,6 +152,7 @@ struct SearchScreen: View {
     @State private var query: String
     @FocusState private var focused: Bool
     @State private var command: SearchFieldCommand?
+    @State private var recentSelection = SearchKeyboardSelection()
     @State private var searchTask: Task<Void, Never>?
     @State private var lastRequested: String?
     @State private var searchProfile: UUID?
@@ -171,7 +172,8 @@ struct SearchScreen: View {
                 let inset: CGFloat = geometry.size.width >= 1120 ? 48 : geometry.size.width >= 700 ? 28 : 16
                 VStack(alignment: .leading, spacing: 12) {
                     SearchFieldView(query: $query, isFocused: $focused, onSubmit: submit,
-                                    onMoveDown: { send(.moveToList); return true },
+                                    onMoveUp: { moveRecent(-1) },
+                                    onMoveDown: moveDown,
                                     selectAllGeneration: focusRequest.generation,
                                     onDetails: { send(.details) })
                     SearchResultsView(
@@ -182,7 +184,8 @@ struct SearchScreen: View {
                         onFocusField: { focused = true },
                         onClear: clear,
                         onSelectRecent: { value in query = value; focused = true },
-                        onDiscover: { showingDiscover = true }
+                        onDiscover: { showingDiscover = true },
+                        highlightedRecent: selectedRecent
                     )
                     .id(settings.activeProfileID)
                 }
@@ -229,6 +232,7 @@ struct SearchScreen: View {
         .onChange(of: focusRequest.generation) { _, _ in applyFocusRequest() }
         .onChange(of: focused) { _, now in
             if now && active && !SnapshotHarness.isActive { TitleIndexWarmer.shared.warmConnections(settings.addons) }
+            if !now { recentSelection.clear() }
         }
         .onChange(of: settings.activeProfileID) { _, _ in
             clear()
@@ -239,13 +243,33 @@ struct SearchScreen: View {
             lastRequested = nil
         }
         .onChange(of: settings.addons) { _, _ in scheduleSearch() }
-        .onChange(of: query) { _, _ in scheduleSearch() }
-        .onDisappear { searchTask?.cancel(); store.clear() }
+        .onChange(of: query) { _, _ in recentSelection.clear(); scheduleSearch() }
+        .onDisappear { searchTask?.cancel(); store.clear(); lastRequested = nil }
         .onChange(of: store.isLoading) { _, now in
             guard !now, active, !SnapshotHarness.isActive, searchProfile == settings.activeProfileID,
                   let value = lastRequested, value == trimmed, !store.sections.isEmpty else { return }
             history.record(value)
         }
+    }
+
+    private var selectedRecent: String? {
+        guard trimmed.isEmpty, focused,
+              let index = recentSelection.resolvedIndex(count: history.visible.count) else { return nil }
+        return history.visible[index]
+    }
+
+    private func moveRecent(_ step: Int) -> Bool {
+        guard trimmed.isEmpty, !history.visible.isEmpty else { return false }
+        recentSelection.move(by: step, count: history.visible.count)
+        return true
+    }
+
+    private func moveDown() -> Bool {
+        if recentSelection.hasSelection || WatchHistory.shared.entries.isEmpty {
+            if moveRecent(1) { return true }
+        }
+        send(.moveToList)
+        return true
     }
 
     private func send(_ action: SearchFieldCommand.Action) {
@@ -266,7 +290,7 @@ struct SearchScreen: View {
     }
 
     private func open(_ item: MediaItem) {
-        if !SnapshotHarness.isActive, let media = RecsMedia(item: item) {
+        if history.enabled, !SnapshotHarness.isActive, let media = RecsMedia(item: item) {
             ForYouHost.shared.record(.search, media: media)
         }
         if let onOpenDetails { onOpenDetails(item) } else { path.append(item) }
@@ -292,9 +316,10 @@ struct SearchScreen: View {
     }
 
     private func submit() {
+        if let selectedRecent { query = selectedRecent; return }
         guard !trimmed.isEmpty else { return }
         if !SnapshotHarness.isActive { history.record(trimmed) }
-        if !store.displayItems.isEmpty { send(.play) }
+        if !store.displayItems.isEmpty || (lastRequested == trimmed && !store.isLoading) { send(.play) }
         else { searchTask?.cancel(); requestSearch() }
     }
 }
