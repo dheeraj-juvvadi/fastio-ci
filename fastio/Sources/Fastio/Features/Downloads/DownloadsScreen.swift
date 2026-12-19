@@ -14,11 +14,14 @@ struct DownloadsScreen: View {
     @State private var confirmationID: UUID?
     @FocusState private var focusedID: UUID?
 
+    @Environment(\.mountsBrowseContent) private var mountsBrowseContent
+    @State private var scrollMemory = BrowseScrollMemory()
+
     var body: some View {
         Group {
             if embeddedPage {
                 content(width: settingsWidth)
-            } else {
+            } else if mountsBrowseContent {
                 GeometryReader { geometry in
                     let rightPadding: CGFloat = geometry.size.width + 76 < 1280 ? 32 : 48
                     let width = inlinePage ? geometry.size.width : geometry.size.width - 24 - rightPadding
@@ -35,6 +38,7 @@ struct DownloadsScreen: View {
                             .padding(.bottom, 40)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .restoreBrowseScroll(scrollMemory)
                         .scrollIndicators(.hidden)
                         .task(id: rowTarget) {
                             guard let rowTarget else { return }
@@ -70,6 +74,7 @@ struct DownloadsScreen: View {
             Text(manager.playbackError ?? "")
         }
         .onChange(of: manager.profileID) { _, _ in
+            scrollMemory.reset()
             details = nil
             confirmationID = nil
         }

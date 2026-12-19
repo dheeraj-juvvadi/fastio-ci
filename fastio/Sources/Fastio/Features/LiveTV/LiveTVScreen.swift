@@ -363,7 +363,11 @@ private struct VisibleLiveTV: View {
     }
 
     @ViewBuilder private var status: some View {
-        if store.loading { ProgressView(String(localized: "Loading channels…")).controlSize(.small) }
+        // The selected source is already waiting for its lineup on the
+        // first turn, before the asynchronous fetch reports its own status.
+        if store.loading || store.awaitingLineup {
+            ProgressView(String(localized: "Loading channels…")).controlSize(.small)
+        }
         if let error = store.error { retryRow(error) { revision = UUID() } }
         if let error = store.guideError {
             retryRow(error) {
@@ -372,17 +376,13 @@ private struct VisibleLiveTV: View {
                 guideTask = Task { await store.loadGuide() }
             }
         } else if store.guideLoading {
-            Text("Loading programme guide…").font(FFont.caption).foregroundStyle(Theme.ink2)
+            Text(verbatim: String(localized: "Loading programme guide…")).font(FFont.caption).foregroundStyle(Theme.ink2)
         }
     }
 
     private func sourceLine(_ source: IPTVSource) -> String {
-        var parts = [source.kind.rawValue]
-        let count = store.channels.count
-        if count > 0 || !store.loading { parts.append(count.formatted() + (count == 1 ? " channel" : " channels")) }
-        if store.skipped > 0 { parts.append("\(store.skipped.formatted()) unsupported skipped") }
-        if let fetched = store.guideFetchedAt { parts.append("guide " + liveTVTime(fetched)) }
-        return parts.joined(separator: " · ")
+        guard let summary = store.summary, !store.awaitingLineup else { return source.kind.rawValue }
+        return source.kind.rawValue + " · " + summary.label
     }
 
     private func retryRow(_ error: String, action: @escaping () -> Void) -> some View {

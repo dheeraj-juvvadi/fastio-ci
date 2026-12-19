@@ -2820,8 +2820,12 @@ impl Shared {
                     let ahead = if self.request_span.load(Ordering::Relaxed) >= 8 * BLOCK {
                         8 * BLOCK
                     } else { 4 * BLOCK };
-                    let ceiling = region.start.saturating_add(ahead)
-                        .max(self.cursor.load(Ordering::Relaxed).saturating_add(ahead))
+                    // A warm may start just before its estimated playhead.
+                    // Count that prefix against the same pre-play byte limit.
+                    let cursor = if generation == 0 && !self.read_started.load(Ordering::Acquire) {
+                        region.start
+                    } else { self.cursor.load(Ordering::Relaxed) };
+                    let ceiling = region.start.max(cursor).saturating_add(ahead)
                         .max(self.demand_end.load(Ordering::Acquire))
                         .max(region.demand_end.load(Ordering::Acquire));
                     if position >= ceiling {
@@ -3804,6 +3808,20 @@ impl Shared {
         let bps = self.seed.load(Ordering::Relaxed).max(1) as f64;
         let dur = (total as f64 * 8.0 / bps).max(1.0);
         ((t.max(0.0) / dur) * total as f64) as u64 % total.max(1)
+    }
+
+    /// An estimated resume can fall just beyond the cached header. Starting
+    /// mid-block leaves a hole before the estimate: the opening read then
+    /// cancels the warm response and requests the same bytes again. Bridge
+    /// only the adjacent block of the bounded (at most 8 MiB) opening head.
+    fn adjacent_warm_start(&self, byte: u64) -> u64 {
+        let block = byte / BLOCK;
+        if !(1..=8).contains(&block) || byte.is_multiple_of(BLOCK)
+            || !self.startup.index_done() || self.index.lock().expect("index").is_some() {
+            return byte;
+        }
+        let start = block * BLOCK;
+        if !self.cold.has_byte(start) && self.cached_run_end(0) == Some(start) { start } else { byte }
     }
 
     /// A2: the cue at or before `t`, so a far seek can be snapped to the same
@@ -6068,8 +6086,9 @@ impl Cache {
             shared.cursor.store(byte, Ordering::Relaxed);
             shared.read_pos.store(byte, Ordering::Relaxed);
             if !shared.cold.has_byte(byte) && !shared.hot.lock().expect("hot").map.contains_key(&(byte / BLOCK)) {
-                eprintln!("nvp: warm at={at:.1} byte={byte} background={background}");
-                let _ = shared.start_stream(byte, total, false, true,
+                let start = if at > 0.0 && !background { shared.adjacent_warm_start(byte) } else { byte };
+                eprintln!("nvp: warm at={at:.1} byte={byte} background={background} start={start}");
+                let _ = shared.start_stream(start, total, false, true,
                     std::time::Instant::now(), shared.req_gen.load(Ordering::Relaxed));
             }
             shared.signal();
@@ -9527,6 +9546,82 @@ mod tests {
         assert_eq!(Some(seed), media_bitrate(real, 120.0), "bitrate still sized from the hint");
         assert_eq!(reason, None, "the real end marked the origin down");
         assert!(took < std::time::Duration::from_secs(5), "the read took {took:?}");
+    }
+
+    #[test]
+    fn adjacent_warm_reuses_the_header_boundary_for_an_earlier_keyframe() {
+        // A small unindexed movie. The estimated resume and the actual
+        // keyframe are both in the first block after the opening header.
+        let total = 22 * BLOCK;
+        let origin = VirtualOrigin::start(total, std::time::Duration::ZERO, 100_000_000);
+        let url = format!("http://127.0.0.1:{}/media", origin.port);
+        let dir = std::env::temp_dir().join(format!("nvp-adjacent-warm-{}", std::process::id()))
+            .to_string_lossy().into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Config { hot_mb: 12, dir: dir.clone(), ahead_mb: 8, chunk_mb: 2 };
+        let cache = Cache::start_key(&url, cfg, Some(130.0), None, &url).unwrap();
+        let shared = cache.shared.clone();
+        let policy = crate::origin::real_test_policy();
+        crate::origin::install_test_policy(shared.scope, policy.clone());
+        let estimate = shared.byte_for_time(17.0);
+        let keyframe = shared.byte_for_time(16.0);
+        assert!(2 * BLOCK < keyframe && keyframe < estimate && estimate < 3 * BLOCK);
+        cache.warm(17.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let parked = loop {
+            let found = shared.streams.regions.lock().unwrap().iter().find(|region|
+                !region.metadata && !region.cancel.cancelled()
+                    && region.position.load(Ordering::Acquire) >= region.start + 4 * BLOCK).cloned();
+            if let Some(region) = found { break region; }
+            assert!(std::time::Instant::now() < deadline, "warm response did not reach the startup window");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(parked.start, 2 * BLOCK);
+        assert!(parked.position.load(Ordering::Acquire) <= parked.start + 4 * BLOCK + 65536);
+        assert_eq!(shared.resume_byte.load(Ordering::Relaxed), estimate);
+        assert_eq!(shared.cursor.load(Ordering::Relaxed), estimate);
+        cache.prime_resume(17.0);
+        let header = 2 * BLOCK as usize + 65536;
+        assert_eq!(read_fast(cache.port(), 0, header), header);
+        assert_eq!(read_fast(cache.port(), keyframe, BLOCK as usize), BLOCK as usize);
+        assert!(!parked.cancel.cancelled(), "opening the movie replaced its parked response");
+        drop_cache_bounded(cache);
+        assert!(parked.cancel.cancelled());
+        assert!(shared.stop_cancel.cancelled());
+        assert!(shared.streams.regions.lock().unwrap().is_empty());
+        assert_eq!(policy.held_connections(), 0);
+        crate::origin::remove_test_policy(shared.scope);
+        assert_eq!(origin.fetches().iter().map(|(_, off, _)| *off).collect::<Vec<_>>(),
+            [0, 2 * BLOCK], "header, resume and earlier keyframe must share two responses");
+        assert_eq!(origin.accepts_in_a_minute(), 2);
+        drop(shared);
+        drop(origin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn adjacent_warm_preserves_indexed_and_nonadjacent_offsets() {
+        let total = 256 * BLOCK;
+        let (cache, origin, dir) = hang_regression_cache("adjacent-warm-bounds", total);
+        let shared = &cache.shared;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !shared.startup.index_done() {
+            assert!(std::time::Instant::now() < deadline, "fixture header did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let estimate = 3 * BLOCK - 1;
+        assert_eq!(shared.adjacent_warm_start(estimate), 2 * BLOCK);
+        for offset in [0, 1, BLOCK + 1, 2 * BLOCK, 3 * BLOCK + 1, 212 * BLOCK + 19] {
+            assert_eq!(shared.adjacent_warm_start(offset), offset);
+        }
+        *shared.index.lock().unwrap() = Some(Arc::new(SeekIndex {
+            times: vec![0., 17.], bytes: vec![0, estimate], total, duration_s: Some(130.),
+        }));
+        assert_eq!(shared.adjacent_warm_start(estimate), estimate);
+        assert!(origin.fetches().is_empty());
+        drop_cache_bounded(cache);
+        drop(origin);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

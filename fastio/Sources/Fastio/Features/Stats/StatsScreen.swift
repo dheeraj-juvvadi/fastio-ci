@@ -16,6 +16,9 @@ struct StatsScreen: View {
     @State private var path = NavigationPath()
     @State private var width: CGFloat = 1100
     @State private var sourceRequest: StatsSourceRequest?
+    @State private var scrollMemory = BrowseScrollMemory()
+    @State private var skylineGrown = false
+    @Environment(\.mountsBrowseContent) private var mountsBrowseContent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let calendar = Calendar.current
 
@@ -24,42 +27,15 @@ struct StatsScreen: View {
         _selected = State(initialValue: selected)
     }
 
-    private var stats: ViewingStats? { ledger.document.map { ViewingStats.make(period: period, document: $0) } }
-    private var unfinished: [UnfinishedTitle] { UnfinishedTitle.list(history.continueWatching) }
     private var trailing: CGFloat { width + 76 < 1280 ? 32 : 48 }
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 36) {
-                    if ledger.loadFailed {
-                        header(nil)
-                        Text("Your viewing record could not be read. The file was left untouched and nothing is being counted.")
-                            .jbs(15).foregroundStyle(Theme.ink2).frame(maxWidth: 520, alignment: .leading)
-                    } else if let stats {
-                        header(stats)
-                        if stats.seconds > 0 { recap(stats) } else { empty(stats) }
-                    } else {
-                        header(nil)
-                    }
-                    if !unfinished.isEmpty { unfinishedSection }
-                    if let stats, stats.seconds > 0 {
-                        titlesSection(stats)
-                        if !stats.isSparse { hoursSection(stats) }
-                    }
-                }
-                .padding(.leading, HeroMetrics.leading)
-                .padding(.trailing, trailing)
-                .padding(.top, 56)
-                .padding(.bottom, 64)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .scrollClipDisabled()
-            .background(Theme.canvas)
-            .artContext(false)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-            .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
-            .navigationDestination(for: TasteMode.self) { TasteDestination(initial: $0) }
+            BrowseScrollHost(mounted: mountsBrowseContent) { statsScroll }
+                .background(Theme.canvas)
+                .artContext(false)
+                .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
+                .navigationDestination(for: TasteMode.self) { TasteDestination(initial: $0) }
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
         .onChange(of: period) { _, _ in selected = nil }
@@ -69,6 +45,40 @@ struct StatsScreen: View {
                                season: request.entry.season, episode: request.entry.episode) : nil,
                            onClose: { sourceRequest = nil })
         }
+    }
+
+    private var statsScroll: some View {
+        // Both projections traverse history. Share one result per mounted
+        // render without keeping either history projection on the tab owner.
+        let stats = ledger.document.map { ViewingStats.make(period: period, document: $0) }
+        let unfinished = UnfinishedTitle.list(history.continueWatching)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 36) {
+                if ledger.loadFailed {
+                    header(nil)
+                    Text("Your viewing record could not be read. The file was left untouched and nothing is being counted.")
+                        .jbs(15).foregroundStyle(Theme.ink2).frame(maxWidth: 520, alignment: .leading)
+                } else if let stats {
+                    header(stats)
+                    if stats.seconds > 0 { recap(stats) } else { empty(stats) }
+                } else {
+                    header(nil)
+                }
+                if !unfinished.isEmpty { unfinishedSection(unfinished) }
+                if let stats, stats.seconds > 0 {
+                    titlesSection(stats)
+                    if !stats.isSparse { hoursSection(stats) }
+                }
+            }
+            .padding(.leading, HeroMetrics.leading)
+            .padding(.trailing, trailing)
+            .padding(.top, 56)
+            .padding(.bottom, 64)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .restoreBrowseScroll(scrollMemory)
+        .scrollClipDisabled()
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
     // MARK: Header
@@ -141,7 +151,7 @@ struct StatsScreen: View {
             }
             .accessibilityElement(children: .combine)
 
-            ArtSkyline(stats: stats, selected: $selected)
+            ArtSkyline(stats: stats, selected: $selected, grown: $skylineGrown)
             drilldown(stats)
         }
     }
@@ -205,7 +215,7 @@ struct StatsScreen: View {
 
     // MARK: Unfinished
 
-    private var unfinishedSection: some View {
+    private func unfinishedSection(_ unfinished: [UnfinishedTitle]) -> some View {
         let movies = unfinished.filter { !$0.entry.isEpisode }
         let episodes = unfinished.filter { $0.entry.isEpisode }
         let left = unfinished.compactMap(\.minutesLeft).reduce(0, +)
@@ -275,9 +285,9 @@ private struct StatsSourceRequest: Identifiable {
 private struct ArtSkyline: View {
     let stats: ViewingStats
     @Binding var selected: String?
+    @Binding var grown: Bool
     @FocusState private var focused: Bool
     @State private var hovered: String?
-    @State private var grown = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let height: CGFloat = 260

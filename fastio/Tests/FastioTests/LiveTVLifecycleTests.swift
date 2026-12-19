@@ -113,13 +113,29 @@ import Testing
         let first = IPTVSource(id: UUID(), name: "One", kind: .playlist)
         let second = IPTVSource(id: UUID(), name: "Two", kind: .playlist)
         let sources = IPTVSourceList(sources: [first, second], selected: first.id)
-        store.installPreview(sources: sources, index: lineup("News"), guide: .init(), fetchedAt: nil)
+        let date = Date(timeIntervalSinceReferenceDate: 1_000)
+        store.installPreview(sources: sources, index: lineup("News"), guide: .init(), fetchedAt: date)
         #expect(!store.awaitingLineup)
+        #expect(store.summary?.label == "\(1.formatted()) channel · guide \(liveTVTime(date))")
         try store.select(second.id)
         #expect(store.awaitingLineup)
         #expect(store.channels.isEmpty)
+        #expect(store.summary == nil)
+        #expect(store.guideFetchedAt == nil)
         store.installPreview(sources: store.document, index: .empty, guide: .init(), fetchedAt: nil)
         #expect(!store.awaitingLineup)
+        #expect(store.summary?.label == "\(0.formatted()) channels")
+    }
+
+    @Test func lineupSummaryKeepsLocalizedCountsAndTheActualGuideTime() {
+        let date = Date(timeIntervalSinceReferenceDate: 12_345)
+        let summary = IPTVLineupSummary(count: 30_000, skipped: 1_023, fetchedAt: date)
+        let counts = "\(30_000.formatted()) channels · \(1_023.formatted()) unsupported skipped"
+        #expect(summary.label == counts + " · guide " + liveTVTime(date))
+        #expect(summary.fetchedAt == date)
+        let noGuide = IPTVLineupSummary(count: 30_000, skipped: 1_023)
+        #expect(noGuide.label == counts)
+        #expect(noGuide.fetchedAt == nil)
     }
 
     private func lineup(_ name: String) -> IPTVChannelIndex {

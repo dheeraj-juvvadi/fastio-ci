@@ -52,6 +52,20 @@ struct LibraryWidthKey: PreferenceKey {
     }
 }
 
+/// Keep destinations on a stable navigation root. The inactive branch keeps
+/// the viewport but neither builds the scroll tree nor retains its contents.
+struct BrowseScrollHost<Content: View>: View {
+    private let content: Content?
+
+    init(mounted: Bool, @ViewBuilder content: () -> Content) {
+        self.content = mounted ? content() : nil
+    }
+
+    var body: some View {
+        if let content { content } else { Color.clear }
+    }
+}
+
 struct LibraryScreen: View {
     @ObservedObject var store = LibraryStore.shared
     @ObservedObject var display = LibraryDisplaySettings.shared
@@ -76,6 +90,8 @@ struct LibraryScreen: View {
     @ObservedObject private var resumePlayback = ResumePlaybackCoordinator.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.screenIsActive) private var screenIsActive
+    @Environment(\.mountsBrowseContent) private var mountsBrowseContent
+    @State private var scrollMemory = BrowseScrollMemory()
     @Environment(\.selectAppTab) private var selectAppTab
     @FocusState private var focusedPoster: String?
     @State private var quickFilter = LibraryQuickFilter.all
@@ -127,6 +143,8 @@ struct LibraryScreen: View {
         "\(sourceIdentity)\(refreshID.uuidString)"
     }
 
+    private var canRefreshLibrary: Bool { mountsBrowseContent && screenIsActive }
+
     private var libraryScrollContent: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -142,11 +160,27 @@ struct LibraryScreen: View {
                 .padding(.top, 36)
                 .padding(.bottom, 48)
             }
+            .restoreBrowseScroll(scrollMemory)
             .onChange(of: gridRevision) { _, _ in proxy.scrollTo("library-top", anchor: .top) }
             .onChange(of: focusedPoster) { _, key in
                 if let key, screenIsActive { proxy.scrollTo(key) }
             }
         }
+        // Do not retain previous collections for SwiftUI equality checks
+        // while hidden. The activation task refreshes from current stores.
+        .onChange(of: remote.snapshot?.items) { _, _ in refreshSections() }
+        .onChange(of: remote.snapshot?.watchedKeys) { _, _ in refreshSections() }
+        .onChange(of: watchedOverrides) { _, _ in refreshSections() }
+        .onChange(of: hiddenRemovalKeys) { _, _ in refreshSections() }
+        .onChange(of: watched.items) { _, _ in refreshSections() }
+        .onChange(of: history.entries) { _, _ in refreshSections() }
+        .onChange(of: store.items) { _, _ in refreshSections() }
+        .onChange(of: settings.home.dismissedEntries) { _, _ in refreshSections() }
+        .onChange(of: settings.home.upNextFromFurthest) { _, _ in refreshSections() }
+    }
+
+    private var libraryRoot: some View {
+        BrowseScrollHost(mounted: mountsBrowseContent) { libraryScrollContent }
         .background(Theme.canvas)
         .environment(\.artContext, false)
         .background(
@@ -178,11 +212,11 @@ struct LibraryScreen: View {
 
     private var libraryNavigationStack: some View {
         NavigationStack(path: $path) {
-            libraryScrollContent
+            libraryRoot
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
-        .task(id: screenIsActive ? remoteTaskID : nil) {
-            guard screenIsActive else { return }
+        .task(id: canRefreshLibrary ? remoteTaskID : nil) {
+            guard canRefreshLibrary, !Task.isCancelled else { return }
             refreshSections()
             if source != .local, loadedRemoteTaskID != remoteTaskID {
                 await loadRemoteAndRefresh()
@@ -204,13 +238,6 @@ struct LibraryScreen: View {
             .onChange(of: selectedType) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: quickFilter) { _, _ in refreshSections(); resetGrid() }
             .onChange(of: source) { _, _ in resetForSourceChange() }
-            .onChange(of: remote.snapshot?.items) { _, _ in refreshSections() }
-            .onChange(of: remote.snapshot?.watchedKeys) { _, _ in refreshSections() }
-            .onChange(of: watchedOverrides) { _, _ in refreshSections() }
-            .onChange(of: hiddenRemovalKeys) { _, _ in refreshSections() }
-            .onChange(of: watched.items) { _, _ in refreshSections() }
-            .onChange(of: history.entries) { _, _ in refreshSections() }
-            .onChange(of: store.items) { _, _ in refreshSections() }
     }
 
     private var libraryContent: some View {
@@ -222,8 +249,6 @@ struct LibraryScreen: View {
             .onChange(of: expandedSection) { _, _ in resetGrid() }
             .onChange(of: selectedCollectionID) { _, _ in resetGrid() }
             .onChange(of: usingShelves) { _, _ in refreshSections(); resetGrid() }
-            .onChange(of: settings.home.dismissedEntries) { _, _ in refreshSections() }
-            .onChange(of: settings.home.upNextFromFurthest) { _, _ in refreshSections() }
             .onChange(of: screenIsActive) { _, isActive in
                 if !isActive {
                     focusedPoster = nil
@@ -245,7 +270,7 @@ struct LibraryScreen: View {
             identity: sourceIdentity,
             connected: sourceConnected
         )
-        guard !Task.isCancelled, requested == remoteTaskID, screenIsActive else { return }
+        guard !Task.isCancelled, canRefreshLibrary, requested == remoteTaskID else { return }
         loadedRemoteTaskID = requested
         refreshSections()
     }
@@ -521,6 +546,7 @@ struct LibraryScreen: View {
 
     private func resetGrid() {
         focusedPoster = nil
+        scrollMemory.reset()
         gridRevision = UUID()
     }
 
@@ -741,7 +767,7 @@ struct LibraryScreen: View {
     static let previewLimit = 18
 
     private func refreshSections() {
-        guard screenIsActive else { return }
+        guard canRefreshLibrary else { return }
         let remoteMarks = source != .local && remote.identity == sourceIdentity ? remote.snapshot?.watchedKeys : nil
         let index = LibraryPlaybackIndex(entries: history.entries, watched: watched.items,
                                          overrides: watchedOverrides, remoteWatched: remoteMarks ?? [],

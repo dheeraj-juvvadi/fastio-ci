@@ -2,6 +2,15 @@
 import PackageDescription
 import Foundation
 
+// libass reads every file under osd-fonts-dir. Keep that directory free of
+// poster and onboarding assets. Source-only CI includes a resource marker.
+let bundledResources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("Sources/Fastio/Resources")
+let appResources: [Resource] = FileManager.default.fileExists(
+    atPath: bundledResources.appendingPathComponent("Fonts").path
+) ? [.copy("Resources/Fonts"), .process("Resources/Marks"), .process("Resources/Onboarding")]
+  : [.process("Resources")]
+
 // Release packaging only (scripts/build_dmg.sh): emit App Intents const values
 // so Siri and Shortcuts can see the intents. Unset for debug builds and tests.
 let appIntentsFlags: [SwiftSetting] = ProcessInfo.processInfo.environment["FASTIO_APPINTENTS_CONSTVALS"].map {
@@ -46,9 +55,7 @@ let package = Package(
             name: "Fastio",
             dependencies: ["CMPV", "CSceneDecode", "CNuvioEngine", "CReleaseUpdater", "FastioRecsBridge", .product(name: "FastioRecs", package: "engine")],
             path: "Sources/Fastio",
-            resources: [
-                .process("Resources")
-            ],
+            resources: appResources,
             swiftSettings: appIntentsFlags
         ),
         .executableTarget(name: "fastioctl", path: "Sources/fastioctl"),

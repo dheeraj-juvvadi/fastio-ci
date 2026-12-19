@@ -73,42 +73,50 @@ struct DiscoverScreen: View {
     }
 
 
+    @Environment(\.mountsBrowseContent) private var mountsBrowseContent
+    @State private var scrollMemory = BrowseScrollMemory()
+
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header
-                    content.padding(.top, 18)
+            Group {
+                if mountsBrowseContent {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            header
+                            content.padding(.top, 18)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.trailing, trailingPadding - padding)
+                        .padding(.bottom, 44)
+                    }
+                    .restoreBrowseScroll(scrollMemory)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                    // The next page is asked for by scrolling towards it. A marker view
+                    // under the grid "appears" after every page, so the whole catalog
+                    // (4,164 titles) loaded itself and re-diffed the grid each time.
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        geometry.contentSize.height > 0 &&
+                            geometry.contentOffset.y + geometry.containerSize.height > geometry.contentSize.height - 900
+                    } action: { _, near in
+                        nearEnd = near
+                        if near, trimmed.isEmpty { discover.loadMore() }
+                    }
+                    .task(id: discover.isLoading) {
+                        // A short page can leave the end still in view once laid out.
+                        guard !discover.isLoading else { return }
+                        try? await Task.sleep(for: .milliseconds(250))
+                        if !Task.isCancelled, nearEnd, trimmed.isEmpty { discover.loadMore() }
+                    }
+                    .background(Theme.canvas)
+                    .artContext(false)
+                    .background {
+                        Button("Play top hit") { playItem = resultTargets.first }
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .frame(width: 0, height: 0).opacity(0)
+                            .disabled(trimmed.isEmpty || resultTargets.isEmpty)
+                            .accessibilityHidden(true)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, trailingPadding - padding)
-                .padding(.bottom, 44)
-            }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-            // The next page is asked for by scrolling towards it. A marker view
-            // under the grid "appears" after every page, so the whole catalog
-            // (4,164 titles) loaded itself and re-diffed the grid each time.
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentSize.height > 0 &&
-                    geometry.contentOffset.y + geometry.containerSize.height > geometry.contentSize.height - 900
-            } action: { _, near in
-                nearEnd = near
-                if near, trimmed.isEmpty { discover.loadMore() }
-            }
-            .task(id: discover.isLoading) {
-                // A short page can leave the end still in view once laid out.
-                guard !discover.isLoading else { return }
-                try? await Task.sleep(for: .milliseconds(250))
-                if !Task.isCancelled, nearEnd, trimmed.isEmpty { discover.loadMore() }
-            }
-            .background(Theme.canvas)
-            .artContext(false)
-            .background {
-                Button("Play top hit") { playItem = resultTargets.first }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .frame(width: 0, height: 0).opacity(0)
-                    .disabled(trimmed.isEmpty || resultTargets.isEmpty)
-                    .accessibilityHidden(true)
             }
             .navigationDestination(for: DiscoverGridTarget.self) { target in
                 DiscoverCatalogGridScreen(target: target, store: searchStore, onOpenDetails: open)
@@ -135,7 +143,9 @@ struct DiscoverScreen: View {
             if let initialType { discover.selectType(initialType) }
             if !trimmed.isEmpty { searchStore.search(query: trimmed, addons: settings.addons) }
         }
+        .onChange(of: settings.activeProfileID) { _, _ in scrollMemory.reset() }
         .onChange(of: query) { _, _ in
+            scrollMemory.reset()
             keyboardSelection.clear()
             scheduleSearch()
         }

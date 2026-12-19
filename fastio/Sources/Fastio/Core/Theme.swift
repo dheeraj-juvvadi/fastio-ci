@@ -320,9 +320,11 @@ enum FontRegistrar {
             bases.append(e.appendingPathComponent("Resources"))
         }
         for base in bases {
-            if let bundle = Bundle(url: base.appendingPathComponent(bundleName)),
-               let url = bundle.url(forResource: name, withExtension: ext) {
-                return url
+            if let bundle = Bundle(url: base.appendingPathComponent(bundleName)) {
+                if ext == "ttf", let font = bundle.url(forResource: name, withExtension: ext, subdirectory: "Fonts") {
+                    return font
+                }
+                if let url = bundle.url(forResource: name, withExtension: ext) { return url }
             }
             let direct = base.appendingPathComponent(name).appendingPathExtension(ext)
             if FileManager.default.fileExists(atPath: direct.path) { return direct }

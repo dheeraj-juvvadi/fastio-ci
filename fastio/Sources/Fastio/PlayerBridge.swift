@@ -1314,14 +1314,19 @@ final class MpvIPC: @unchecked Sendable {
         self.path = path
     }
 
-    func start(deadline: Date) {
+    /// Only the playback owner subscribes to the transport. The track and
+    /// caption clients register their own properties when the socket opens.
+    func start(deadline: Date, observePlayback: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
             while !self.isStopped() && Date() < deadline {
                 if let connected = MpvIPC.connectOnce(path: self.path) {
-                    self.store(fd: connected)
-                    self.sendObserves()
-                    self.onReady?()
+                    guard self.install(connected) else {
+                        Darwin.close(connected)
+                        return
+                    }
+                    if observePlayback { self.sendObserves() }
+                    if !self.isStopped() { self.onReady?() }
                     self.readLoop()
                     return
                 }
@@ -1332,31 +1337,29 @@ final class MpvIPC: @unchecked Sendable {
     }
 
     func quit() {
-        send(#"{"command":["quit"]}"#)
+        command(["quit"])
     }
 
     /// X2: hand the seek grid to the OSC once per file. Lua keeps it in memory,
     /// so far seeks need no socket round-trip (and cannot block the player).
     func scriptMessage(_ name: String, _ body: String) {
-        let payload: [Any] = ["script-message", name, body]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        send(String(decoding: data, as: UTF8.self))
+        command(["script-message", name, body])
     }
 
     func command(_ values: [Any]) {
+        // mpv interprets anything other than a JSON object as a plain input
+        // command. In particular a bare JSON array is treated as its name.
         guard let data = try? JSONSerialization.data(withJSONObject: ["command": values]) else { return }
-        send(String(decoding: data, as: UTF8.self))
+        send(data)
     }
 
     func close() {
-        lock.lock()
-        stopped = true
-        let existing = fd
-        fd = -1
-        lock.unlock()
-        if existing >= 0 {
-            shutdown(existing, Int32(SHUT_RDWR))
-            Darwin.close(existing)
+        // Interrupt the reader without waiting for a writer on the main
+        // thread. The reader owns final close after both sides have drained.
+        lock.withLock {
+            guard !stopped else { return }
+            stopped = true
+            if fd >= 0 { shutdown(fd, Int32(SHUT_RDWR)) }
         }
     }
 
@@ -1367,13 +1370,17 @@ final class MpvIPC: @unchecked Sendable {
         return stopped
     }
 
-    private func store(fd value: Int32) {
-        lock.lock(); fd = value; lock.unlock()
+    private func install(_ value: Int32) -> Bool {
+        lock.withLock {
+            guard !stopped, fd < 0 else { return false }
+            fd = value
+            return true
+        }
     }
 
     private func currentFD() -> Int32 {
         lock.lock(); defer { lock.unlock() }
-        return fd
+        return stopped ? -1 : fd
     }
 
     private func sendObserves() {
@@ -1392,24 +1399,22 @@ final class MpvIPC: @unchecked Sendable {
             ["observe_property", 12, "aid"],
             ["observe_property", 13, "sid"]
         ]
-        for observe in observes {
-            guard let payload = try? JSONSerialization.data(withJSONObject: observe) else { continue }
-            send(String(decoding: payload, as: UTF8.self))
-        }
+        for observe in observes { command(observe) }
     }
 
-    private func send(_ line: String) {
+    private func send(_ payload: Data) {
         writeLock.lock()
         defer { writeLock.unlock() }
         let target = currentFD()
         guard target >= 0 else { return }
-        var data = Data(line.utf8)
+        var data = payload
         data.append(0x0A)
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var offset = 0
             while offset < data.count {
                 let written = write(target, base + offset, data.count - offset)
+                if written < 0, errno == EINTR { continue }
                 if written <= 0 { return }
                 offset += written
             }
@@ -1435,7 +1440,9 @@ final class MpvIPC: @unchecked Sendable {
         let existing = fd
         fd = -1
         lock.unlock()
-        if existing >= 0 { Darwin.close(existing) }
+        if existing >= 0 {
+            _ = writeLock.withLock { Darwin.close(existing) }
+        }
         if !isStopped() { onClose?() }
     }
 
@@ -1484,6 +1491,12 @@ final class MpvIPC: @unchecked Sendable {
             }
         }
         guard result == 0 else {
+            Darwin.close(socketFD)
+            return nil
+        }
+        // A session can end between a property change and its reply.
+        var one: Int32 = 1
+        guard setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             Darwin.close(socketFD)
             return nil
         }

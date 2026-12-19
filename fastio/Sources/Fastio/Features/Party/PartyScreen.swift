@@ -38,22 +38,28 @@ struct PartyScreen: View {
     }
     private var trailing: CGFloat { width + 76 < 1280 ? 32 : 48 }
 
+    @Environment(\.mountsBrowseContent) private var mountsBrowseContent
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 36) {
-                if let room = store.room, signedIn {
-                    if store.isCompanion { companionView(room) } else { roomView(room) }
-                } else {
-                    header
-                    if signedIn { entryView } else { signInView }
+        Group {
+            if mountsBrowseContent || store.room != nil {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 36) {
+                        if let room = store.room, signedIn {
+                            if store.isCompanion { companionView(room) } else { roomView(room) }
+                        } else {
+                            header
+                            if signedIn { entryView } else { signInView }
+                        }
+                        status
+                    }
+                    .padding(.leading, HeroMetrics.leading)
+                    .padding(.trailing, trailing)
+                    .padding(.top, 44)
+                    .padding(.bottom, 64)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                status
             }
-            .padding(.leading, HeroMetrics.leading)
-            .padding(.trailing, trailing)
-            .padding(.top, 44)
-            .padding(.bottom, 64)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Theme.canvas)
         .artContext(false)

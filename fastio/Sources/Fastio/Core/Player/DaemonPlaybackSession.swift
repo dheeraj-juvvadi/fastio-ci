@@ -256,7 +256,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
             cachePoller = NvpCachePoller(ipc: connection, onHealth: { [weak self] health in
                 Task { @MainActor in self?.handle(health) }
             })
-            connection.start(deadline: Date().addingTimeInterval(5))
+            connection.start(deadline: Date().addingTimeInterval(5), observePlayback: true)
         }
     }
 

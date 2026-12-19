@@ -400,6 +400,7 @@ struct AppShell: View {
                         .accessibilityHidden(tab != item)
                         .environment(\.artworkIsVisible, tab == item)
                         .environment(\.screenIsActive, tab == item && windowIsKey)
+                        .modifier(BrowseContentLifetime(selected: tab == item))
                 }
             }
         }

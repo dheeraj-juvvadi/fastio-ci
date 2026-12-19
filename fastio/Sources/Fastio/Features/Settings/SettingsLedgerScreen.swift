@@ -42,30 +42,36 @@ struct SettingsScreen: View {
     private var title: String { showingChanges ? "Changed" : area == .overview ? "Settings" : area.title }
     private var textQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    @Environment(\.mountsBrowseContent) private var mountsBrowseContent
+
     var body: some View {
-        GeometryReader { geometry in
-            let compact = geometry.size.width < 1100
-            let width = geometry.size.width - (compact ? 48 : 68)
-            let gap: CGFloat = compact ? 28 : 56
-            let columns = width >= 780
-            let rowWidth = columns ? min(640, width * (compact ? 0.65 : 0.54)) : width
-            let edits = changed
-            VStack(alignment: .leading, spacing: 0) {
-                header(compact: compact)
-                if !searchOpen && !showingChanges && area != .overview { chapterBar(edits) }
-                workspace(width: width, rowWidth: rowWidth, gap: gap, columns: columns, edits: edits)
-                footer(changedCount: edits.count)
-            }
-            .padding(.leading, compact ? 20 : 28)
-            .padding(.trailing, compact ? 28 : 40)
-            .overlay(alignment: .bottomTrailing) {
-                if undoVisible, let action = history.lastAction {
-                    HStack(spacing: 14) {
-                        Text(action).lineLimit(1)
-                        Button("Undo ⌘Z") { history.undo(); undoVisible = false }
-                            .buttonStyle(.bordered)
+        Group {
+            if mountsBrowseContent || area != .overview || searchOpen || showingChanges {
+                GeometryReader { geometry in
+                    let compact = geometry.size.width < 1100
+                    let width = geometry.size.width - (compact ? 48 : 68)
+                    let gap: CGFloat = compact ? 28 : 56
+                    let columns = width >= 780
+                    let rowWidth = columns ? min(640, width * (compact ? 0.65 : 0.54)) : width
+                    let edits = changed
+                    VStack(alignment: .leading, spacing: 0) {
+                        header(compact: compact)
+                        if !searchOpen && !showingChanges && area != .overview { chapterBar(edits) }
+                        workspace(width: width, rowWidth: rowWidth, gap: gap, columns: columns, edits: edits)
+                        footer(changedCount: edits.count)
                     }
-                    .font(.system(size: 13))
+                    .padding(.leading, compact ? 20 : 28)
+                    .padding(.trailing, compact ? 28 : 40)
+                    .overlay(alignment: .bottomTrailing) {
+                        if undoVisible, let action = history.lastAction {
+                            HStack(spacing: 14) {
+                                Text(action).lineLimit(1)
+                                Button("Undo ⌘Z") { history.undo(); undoVisible = false }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+        }
+        .font(.system(size: 13))
                     .padding(.leading, 14).padding(.trailing, 6).frame(height: 40)
                     .background(Color(white: 0.15), in: Capsule())
                     .overlay(Capsule().strokeBorder(SettingsLedgerStyle.line))

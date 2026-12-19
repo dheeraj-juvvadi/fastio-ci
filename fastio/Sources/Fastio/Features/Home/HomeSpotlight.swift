@@ -125,10 +125,12 @@ struct HomeSpotlightCard: View {
             if treatment == .animeBreakout, let cutout = facts.cutout {
                 // The subject rises out of the top edge only; sides and bottom
                 // stay clipped to the card.
-                CachedImage(url: cutout, contentMode: .fit, targetSize: Self.size, diskOnly: true) {
+                CachedImage(url: cutout, contentMode: .fill, targetSize: Self.size,
+                            focus: UnitPoint(x: 0.6, y: 0.35), diskOnly: true) {
                     Color.clear
                 } failure: { Color.clear }
-                    .frame(width: Self.size.width, height: Self.size.height + 44)
+                    .frame(width: Self.size.width, height: Self.size.height)
+                    .frame(height: Self.size.height + 44, alignment: .bottom)
                     .offset(y: hovering && !reduceMotion ? -4 : 0)
                     .mask(alignment: .bottom) {
                         RoundedRectangle(cornerRadius: Radius.card).frame(height: Self.size.height + 44)
@@ -137,7 +139,7 @@ struct HomeSpotlightCard: View {
             }
             copy(item)
         }
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(width: Self.size.width, height: Self.size.height, alignment: .bottomLeading)
         .overlay { shape.strokeBorder(Theme.ink.opacity(0.08), lineWidth: 1) }
         .scaleEffect(hovering && !reduceMotion ? 1.02 : 1)
         .animation(reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.24), value: hovering)

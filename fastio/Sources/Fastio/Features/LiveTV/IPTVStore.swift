@@ -151,15 +151,47 @@ final class IPTVChannelIndex: Sendable {
     }
 }
 
+/// Prepare the localized metadata on the same worker that produced the
+/// lineup or guide. Opening and resizing the page reuse the result.
+struct IPTVLineupSummary: Equatable, Sendable {
+    let count: Int
+    let skipped: Int
+    let fetchedAt: Date?
+    private let locale = Locale.current
+    private let zone = TimeZone.current
+    private let formatted: String
+
+    init(count: Int, skipped: Int, fetchedAt: Date? = nil) {
+        self.count = count
+        self.skipped = skipped
+        self.fetchedAt = fetchedAt
+        var line = count.formatted() + (count == 1 ? " channel" : " channels")
+        if skipped > 0 { line += " · \(skipped.formatted()) unsupported skipped" }
+        if let fetchedAt { line += " · guide " + liveTVTime(fetchedAt) }
+        formatted = line
+    }
+
+    var label: String {
+        guard locale == .current, zone == .current else {
+            return Self(count: count, skipped: skipped, fetchedAt: fetchedAt).formatted
+        }
+        return formatted
+    }
+}
+
 private extension IPTVProvider {
     /// Keep the raw lineup on the provider's executor. In particular an
     /// unchanged refresh must not release 30k duplicate URLs on the main actor.
-    func indexedLineup(_ source: IPTVSource, connection: IPTVConnection, replacing current: IPTVChannelIndex)
-        async throws -> (index: IPTVChannelIndex?, guideURL: URL?, skipped: Int) {
+    func indexedLineup(_ source: IPTVSource, connection: IPTVConnection, replacing current: IPTVChannelIndex,
+                       guideURL: URL?, fetchedAt: Date?)
+        async throws -> (index: IPTVChannelIndex?, guideURL: URL?, summary: IPTVLineupSummary) {
         let result = try await lineup(source, connection: connection)
         try Task.checkCancellation()
         let index = result.channels == current.channels ? nil : IPTVChannelIndex(channels: result.channels)
-        return (index, result.guideURL, result.skipped)
+        let sameGuide = index == nil && result.guideURL == guideURL
+        let summary = IPTVLineupSummary(count: result.channels.count, skipped: result.skipped,
+                                        fetchedAt: sameGuide ? fetchedAt : nil)
+        return (index, result.guideURL, summary)
     }
 }
 
@@ -188,11 +220,12 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     @Published private(set) var guide = IPTVGuide()
     @Published private(set) var loading = false
     @Published private(set) var guideLoading = false
-    @Published private(set) var skipped = 0
+    @Published private(set) var summary: IPTVLineupSummary?
+    var skipped: Int { summary?.skipped ?? 0 }
     @Published private(set) var error: String?
     @Published private(set) var guideError: String?
     /// When the current programme guide was last fetched and parsed.
-    @Published private(set) var guideFetchedAt: Date?
+    var guideFetchedAt: Date? { summary?.fetchedAt }
 
     private let file: URL
     private let client: IPTVProvider
@@ -346,8 +379,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         // releases it, including readers still held by the outgoing view.
         if !channels.isEmpty { channelIndex = .empty }
         if !guide.schedules.isEmpty { guide = .init() }
-        update(\.guideFetchedAt, to: nil)
-        update(\.skipped, to: 0)
+        update(\.summary, to: nil)
         update(\.error, to: nil)
         update(\.guideError, to: nil)
     }
@@ -373,14 +405,14 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
             return
         }
         do {
-            let result = try await client.indexedLineup(source, connection: saved, replacing: channelIndex)
+            let result = try await client.indexedLineup(source, connection: saved, replacing: channelIndex,
+                                                        guideURL: guideURL, fetchedAt: guideFetchedAt)
             guard valid(run) else { return }
             if let index = result.index { channelIndex = index }
             if (result.index != nil || result.guideURL != guideURL), !guide.schedules.isEmpty {
                 guide = .init()
-                update(\.guideFetchedAt, to: nil)
             }
-            update(\.skipped, to: result.skipped)
+            update(\.summary, to: result.summary)
             guideURL = result.guideURL
             guideReady = false
             loaded = source.id
@@ -402,16 +434,18 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         do {
             let bytes = try await client.fetch(url)
             guard valid(run) else { return }
-            let index = channelIndex, previous = guide
+            let index = channelIndex, previous = guide, skippedCount = skipped
             let work = Task.detached(priority: .utility) {
                 let parsed = try IPTVGuide.read(bytes, channels: index.channels)
-                return parsed.matches(previous) ? nil : Optional(parsed)
+                let replacement = parsed.matches(previous) ? nil : Optional(parsed)
+                let summary = IPTVLineupSummary(count: index.channels.count, skipped: skippedCount, fetchedAt: Date())
+                return (replacement, summary)
             }
-            let parsed = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            let (parsed, summary) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             if valid(run) {
                 if let parsed { guide = parsed }
                 guideReady = true
-                update(\.guideFetchedAt, to: Date())
+                update(\.summary, to: summary)
             }
         } catch {
             if valid(run) { update(\.guideError, to: "The programme guide could not be loaded. Channels are still available.") }
@@ -427,7 +461,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         document = sources
         channelIndex = index
         self.guide = guide
-        guideFetchedAt = fetchedAt
+        summary = loading ? nil : IPTVLineupSummary(count: index.channels.count, skipped: 0, fetchedAt: fetchedAt)
         loaded = sources.selected
         guideReady = true
     }

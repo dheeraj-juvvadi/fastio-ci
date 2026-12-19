@@ -121,10 +121,14 @@ final class EmbeddedMPV: @unchecked Sendable {
             setOption("vo", "libmpv")
             setOption("gpu-api", "opengl")
             setOption("hwdec", "auto-safe")
+            // A single radial pass avoids the extra full-width intermediate
+            // surface of separable Lanczos at Retina presentation sizes.
+            setOption("scale", "ewa_lanczossharp")
             setOption("osd-level", "1")
             // libass does not inherit CoreText's process-local font registration.
             // Give the OSC the same bundled face used by the native controls.
-            if let font = FontRegistrar.bundledResourceURL("JetBrainsSans-Regular", ext: "ttf") {
+            if let font = FontRegistrar.bundledResourceURL("JetBrainsSans-Regular", ext: "ttf"),
+               font.deletingLastPathComponent().lastPathComponent == "Fonts" {
                 setOption("osd-fonts-dir", font.deletingLastPathComponent().path)
             }
             setOption("input-ipc-server", ipcPath)

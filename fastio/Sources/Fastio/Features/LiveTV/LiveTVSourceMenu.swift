@@ -15,7 +15,13 @@ struct LiveTVSourceMenu: NSViewRepresentable {
     let entries: @MainActor () -> [Entry]
 
     func makeNSView(context: Context) -> MenuButton {
-        MenuButton(frame: .zero)
+        let button = MenuButton(frame: .zero)
+        button.title = title
+        return button
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: MenuButton, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
     }
 
     func updateNSView(_ button: MenuButton, context: Context) {
@@ -33,12 +39,13 @@ struct LiveTVSourceMenu: NSViewRepresentable {
         var title = "" {
             didSet {
                 // Retain the full name for VoiceOver, the menu and the tooltip.
+                let previousWidth = labelWidth
                 label = String(title.prefix(80))
                 let size = (label as NSString).size(withAttributes: [.font: Self.font])
                 labelWidth = min(176, ceil(size.width))
                 setAccessibilityLabel(title)
                 toolTip = size.width > labelWidth || label != title ? title : nil
-                invalidateIntrinsicContentSize()
+                if superview != nil, labelWidth != previousWidth { invalidateIntrinsicContentSize() }
                 needsDisplay = true
             }
         }
