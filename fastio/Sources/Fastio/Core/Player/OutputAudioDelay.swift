@@ -8,16 +8,31 @@ import CryptoKit
 @MainActor final class OutputAudioRoute: ObservableObject {
     static let shared = OutputAudioRoute()
     @Published private(set) var key: String?
+    private nonisolated static let deviceQueue = DispatchQueue(label: "com.fastio.audio-route", qos: .userInitiated)
     private init() {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        key = Self.currentKey()
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) { [weak self] _, _ in
-            Task { @MainActor in self?.key = Self.currentKey() }
+        // First contact with the audio service can block for an entire
+        // playback transition. Serialize registration, the initial read and
+        // subsequent device changes off the main actor.
+        Self.deviceQueue.async { [weak self] in
+            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
+                                                Self.deviceQueue) { [weak self] _, _ in
+                self?.readDevice()
+            }
+            self?.readDevice()
         }
     }
 
-    private static func currentKey() -> String? {
+    private nonisolated func readDevice() {
+        let next = Self.currentKey()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.key != next else { return }
+            self.key = next
+        }
+    }
+
+    private nonisolated static func currentKey() -> String? {
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var device = AudioDeviceID(0)

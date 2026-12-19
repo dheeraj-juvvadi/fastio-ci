@@ -18,16 +18,23 @@ struct EmbeddedPlayerHost: View {
 
     var body: some View {
         if let overlay = presenter.overlay {
-            EmbeddedOverlayRepresentable(view: overlay)
+            Self.mounted(overlay)
                 .ignoresSafeArea()
                 .transition(.opacity)
         }
     }
+
+    /// A replacement can clear and publish the next overlay in one turn.
+    /// SwiftUI may never observe nil, so each distinct native renderer needs
+    /// its own mount. Plain updates of the same renderer keep its input focus.
+    static func mounted<Overlay: NSView>(_ overlay: Overlay) -> some View {
+        EmbeddedOverlayRepresentable(view: overlay).id(ObjectIdentifier(overlay))
+    }
 }
 
-private struct EmbeddedOverlayRepresentable: NSViewRepresentable {
-    let view: EmbeddedPlayerOverlay
+private struct EmbeddedOverlayRepresentable<Overlay: NSView>: NSViewRepresentable {
+    let view: Overlay
 
-    func makeNSView(context: Context) -> EmbeddedPlayerOverlay { view }
-    func updateNSView(_ nsView: EmbeddedPlayerOverlay, context: Context) {}
+    func makeNSView(context: Context) -> Overlay { view }
+    func updateNSView(_ nsView: Overlay, context: Context) {}
 }

@@ -37,6 +37,7 @@ struct PlayerTrackpadSwipe {
 final class EmbeddedPlayerView: NSView {
     let mpv: EmbeddedMPV
     private let renderLayer: EmbeddedGLLayer
+    private var waitingForDrawable = true
 
     init(mpv: EmbeddedMPV) {
         self.mpv = mpv
@@ -63,19 +64,37 @@ final class EmbeddedPlayerView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        waitingForDrawable = true
         guard let window else { return }
         window.makeFirstResponder(self)
-        renderLayer.requestFrame()
+        updateDrawable()
     }
 
     override func layout() {
         super.layout()
-        renderLayer.contentsScale = window?.backingScaleFactor ?? 2
+        updateDrawable()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        renderLayer.contentsScale = window?.backingScaleFactor ?? 2
+        waitingForDrawable = true
+        updateDrawable()
+    }
+
+    /// A new episode can attach before SwiftUI has supplied the final
+    /// bounds. Do not spend its initial redraw on a zero-sized backing.
+    private func updateDrawable() {
+        guard let window else { return }
+        if renderLayer.contentsScale != window.backingScaleFactor {
+            renderLayer.contentsScale = window.backingScaleFactor
+            waitingForDrawable = true
+        }
+        guard bounds.width > 0, bounds.height > 0 else {
+            waitingForDrawable = true
+            return
+        }
+        guard waitingForDrawable else { return }
+        waitingForDrawable = false
         renderLayer.requestFrame()
     }
 
@@ -184,6 +203,34 @@ final class EmbeddedPlayerView: NSView {
     }
 }
 
+/// A display request can return without CA calling draw. Only that missed
+/// request may try once more. A newer request or an actual draw supersedes it.
+struct EmbeddedFrameRequests {
+    private var queued = false
+    private var revision: UInt64 = 0
+
+    mutating func enqueue() -> Bool {
+        guard !queued else { return false }
+        queued = true
+        revision &+= 1
+        return true
+    }
+
+    mutating func begin() -> UInt64 {
+        queued = false
+        return revision
+    }
+
+    mutating func drew() { revision &+= 1 }
+    func missed(_ attempt: UInt64) -> Bool { revision == attempt }
+
+    mutating func takeRetry(_ attempt: UInt64) -> Bool {
+        guard missed(attempt) else { return false }
+        revision &+= 1
+        return true
+    }
+}
+
 final class EmbeddedGLLayer: CAOpenGLLayer {
     private weak var mpv: EmbeddedMPV?
     /// Created up front so mpv's render context can be made before playback.
@@ -251,28 +298,33 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
     private let displayQueue = DispatchQueue(label: "com.fastio.embedded-gl", qos: .userInteractive,
                                              autoreleaseFrequency: .workItem)
     private let pendingLock = NSLock()
-    private var framePending = false
+    private var frames = EmbeddedFrameRequests()
 
     /// Draws as soon as mpv has a frame. `setNeedsDisplay` waits for AppKit,
     /// which does not redraw this backing layer on its own: mpv then logged
     /// "render() not being called" and the picture froze. Requests coalesce,
     /// so a slow draw never builds a queue.
     func requestFrame() {
-        pendingLock.lock()
-        if framePending { pendingLock.unlock(); return }
-        framePending = true
-        pendingLock.unlock()
+        guard pendingLock.withLock({ frames.enqueue() }) else { return }
         displayQueue.async { [weak self] in
             guard let self else { return }
-            self.pendingLock.lock()
-            self.framePending = false
-            self.pendingLock.unlock()
+            let attempt = self.pendingLock.withLock { self.frames.begin() }
             if let mpv = self.mpv, let ownContext = self.ownContext, mpv.needsPictureInPictureDraw {
                 mpv.drawPictureInPicture(cgl: ownContext)
                 if mpv.isPictureInPictureActive { return }
             }
             self.display()
             CATransaction.flush()
+            guard self.pendingLock.withLock({ self.frames.missed(attempt) }),
+                  !self.bounds.isEmpty else { return }
+            // A layer in transition may not have had a drawable yet. Give
+            // CA one more opportunity without waiting for mpv's frame timeout.
+            self.displayQueue.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+                guard let self, let mpv = self.mpv, mpv.canDraw, !mpv.needsPictureInPictureDraw,
+                      !self.bounds.isEmpty, self.pendingLock.withLock({ self.frames.takeRetry(attempt) }) else { return }
+                self.display()
+                CATransaction.flush()
+            }
         }
     }
 
@@ -302,6 +354,7 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
         let scale = contentsScale
         let width = Int(bounds.width * scale)
         let height = Int(bounds.height * scale)
+        if width > 0 && height > 0 { pendingLock.withLock { frames.drew() } }
         mpv?.draw(inCGLContext: ctx, width: width, height: height)
         // The default implementation flushes; without it a frame may never show.
         super.draw(inCGLContext: ctx, pixelFormat: pf, forLayerTime: t, displayTime: ts)

@@ -152,13 +152,33 @@ struct IPTVProvider: Sendable {
         return result
     }
 
+    private static let hex = Array("0123456789abcdef".utf8)
+
+    /// Preserve the existing favourite IDs without creating twelve formatted
+    /// strings and a temporary array of strings for every channel.
+    private static func channelID(_ value: String) -> String {
+        var text = [UInt8]()
+        text.reserveCapacity(24)
+        for byte in SHA256.hash(data: Data(value.utf8)).prefix(12) {
+            text.append(hex[Int(byte >> 4)])
+            text.append(hex[Int(byte & 15)])
+        }
+        return String(decoding: text, as: UTF8.self)
+    }
+
     static func parseM3U(_ data: Data, base: URL, guideOverride: URL?) throws -> IPTVLineup {
         guard let text = String(data: data, encoding: .utf8) else { throw IPTVError.response }
         var channels: [IPTVChannel] = [], guide = guideOverride, skipped = 0, seen = Set<String>()
         var header = false, name: String?, attrs: [String:String] = [:], extraGroup = "", needsOptions = false
-        for raw in text.split(whereSeparator: \.isNewline) {
+        let trim = CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\u{feff}"))
+        // Advance a single slice, avoiding a second collection containing
+        // every line of a large playlist until the entire parse completes.
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
             try Task.checkCancellation()
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: "\u{feff}")))
+            let end = text[cursor...].firstIndex(where: \.isNewline) ?? text.endIndex
+            let line = text[cursor..<end].trimmingCharacters(in: trim)
+            cursor = end == text.endIndex ? end : text.index(after: end)
             if line.isEmpty { continue }
             if !header {
                 guard line.hasPrefix("#EXTM3U") else { throw IPTVError.response }
@@ -197,11 +217,10 @@ struct IPTVProvider: Sendable {
                 let guideID = attrs["tvg-id"] ?? ""
                 var id = guideID
                 if id.isEmpty || seen.contains(id) {
-                    id = SHA256.hash(data: Data((group + "\n" + title + "\n" + url.path).utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+                    id = channelID(group + "\n" + title + "\n" + url.path)
                 }
                 guard seen.insert(id).inserted else { continue }
-                let opaqueID = SHA256.hash(data: Data(id.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-                channels.append(.init(id: opaqueID, name: title, group: group, guideID: guideID, url: url))
+                channels.append(.init(id: channelID(id), name: title, group: group, guideID: guideID, url: url))
             }
         }
         guard header else { throw IPTVError.response }
@@ -216,7 +235,7 @@ struct IPTVProvider: Sendable {
         if http.statusCode == 429 { throw IPTVError.busy }
         guard (200..<300).contains(http.statusCode) else { throw IPTVError.response }
         guard response.expectedContentLength <= limit else { throw IPTVError.tooLarge }
-        var result = Data()
+        var result = Data(capacity: Int(max(0, response.expectedContentLength)))
         for try await byte in bytes {
             guard result.count < limit else { throw IPTVError.tooLarge }
             result.append(byte)

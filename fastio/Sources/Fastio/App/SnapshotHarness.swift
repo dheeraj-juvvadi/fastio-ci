@@ -754,12 +754,12 @@ extension SnapshotHarness {
         case "search", "search-query": return .search
         case "movies": return .movies
         case "series": return .series
-        case "library", "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty", "cloud-pixeldrain": return .library
+        case "library", "cloud", "cloud-active", "cloud-doctor", "cloud-send", "cloud-tidy", "cloud-empty": return .library
         case "downloads": return .downloads
         case "stats", "stats-year", "stats-empty", "stats-taste", "stats-wrapped", "stats-taste-empty": return .stats
         case "party", "party-entry": return .party
         case "stream-list": return .home
-        case "account", "music-export": return .settings
+        case "account": return .settings
         case let route where Configuration.liveTVRoutes.contains(route): return .liveTV
         default: return nil
         }

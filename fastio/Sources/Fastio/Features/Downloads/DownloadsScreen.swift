@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 
 struct DownloadsScreen: View {
@@ -305,7 +304,15 @@ private struct DownloadRow: View {
     @State private var receivedBytes: Int64 = 0
     @State private var rate: Double = 0
     @State private var artworkAttempt = 0
-    @State private var progressClock = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+    @Environment(\.artworkIsVisible) private var tabVisible
+
+    // DownloadManager already publishes progress at quarter-second intervals.
+    // Subscribe through the parent row value instead of running a clock per
+    // file, including finished files and rows on hidden tabs.
+    private var progressSample: DownloadRowSample? {
+        guard tabVisible != false, !ArtworkVisibility.shared.suspended else { return nil }
+        return DownloadRowSample(item: item, activeID: manager.activeID, speed: manager.bytesPerSecond)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -357,13 +364,14 @@ private struct DownloadRow: View {
         .accessibilityLabel(item.title)
         .accessibilityAction(named: "Open") { activate() }
         .contextMenu { contextActions }
-        .onAppear { sampleProgress(animated: false) }
-        .onReceive(progressClock) { _ in
-            if item.state == .downloading { sampleProgress(animated: true) }
-        }
-        .onChange(of: item.state) { _, _ in sampleProgress(animated: false) }
-        .onChange(of: item.bytesReceived) { old, new in
-            if new < old { sampleProgress(animated: false) }
+        .onChange(of: progressSample, initial: true) { previous, current in
+            guard let current else { return }
+            let animate = current.advances(from: previous) && !reduceMotion
+            if displayedProgress != current.progress {
+                withAnimation(animate ? .linear(duration: 0.25) : nil) { displayedProgress = current.progress }
+            }
+            if receivedBytes != current.received { receivedBytes = current.received }
+            if rate != current.rate { rate = current.rate }
         }
         .fMotion(.easeOut(duration: 0.12), value: item.state)
         .fMotion(Motion.tap, value: confirmationID == item.id)
@@ -398,14 +406,15 @@ private struct DownloadRow: View {
     }
 
     private var identity: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let summary = metadata
+        return VStack(alignment: .leading, spacing: 5) {
             Text(item.title).jbs(15, .semibold).foregroundStyle(Theme.ink)
                 .lineLimit(1).truncationMode(.tail)
-            Text(metadata).jbs(13).foregroundStyle(Theme.ink2)
+            Text(summary).jbs(13).foregroundStyle(Theme.ink2)
                 .lineLimit(1).truncationMode(.tail)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help(item.title + "\n" + metadata)
+        .help(item.title + "\n" + summary)
     }
 
     @ViewBuilder
@@ -616,20 +625,30 @@ private extension DownloadRow {
         return parts.isEmpty ? "Size not yet available" : parts.joined(separator: " · ")
     }
 
-    func sampleProgress(animated: Bool) {
-        let nextProgress = min(1, max(0, item.progress))
-        if animated && !reduceMotion {
-            withAnimation(.linear(duration: 0.25)) { displayedProgress = nextProgress }
-        } else {
-            displayedProgress = nextProgress
-        }
-        receivedBytes = item.bytesReceived
-        rate = manager.activeID == item.id && manager.bytesPerSecond.isFinite ? max(0, manager.bytesPerSecond) : 0
-    }
-
     func activate() {
         if item.state == .completed { manager.play(item.id) }
         else { showDetails() }
+    }
+}
+
+struct DownloadRowSample: Equatable {
+    let id: UUID
+    let downloading: Bool
+    let progress: Double
+    let received: Int64
+    let rate: Double
+
+    init(item: DownloadItem, activeID: UUID?, speed: Double) {
+        id = item.id
+        downloading = item.state == .downloading && activeID == item.id
+        progress = min(1, max(0, item.progress))
+        received = max(0, item.bytesReceived)
+        rate = downloading && speed.isFinite ? max(0, speed) : 0
+    }
+
+    func advances(from previous: Self?) -> Bool {
+        guard let previous, previous.id == id, previous.downloading, downloading else { return false }
+        return received > previous.received && progress > previous.progress
     }
 }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-struct IPTVProgramme: Equatable, Sendable {
+struct IPTVProgramme: Hashable, Sendable {
     let title: String
     let start: Date
     let stop: Date
@@ -24,28 +24,43 @@ struct IPTVGuide: Sendable {
 
     final class Schedule: Sendable {
         let programmes: [IPTVProgramme]
-        private let latestStops: [Date]
+        private let latestStops: [Date]?
 
         init(_ programmes: [IPTVProgramme]) {
-            self.programmes = programmes.sorted { $0.start < $1.start }
-            var latest = self.programmes.first?.stop ?? .distantPast
-            latestStops = self.programmes.map {
+            // XMLTV generally supplies both starts and stops in order. Keep
+            // that array directly and use its stop column for binary search.
+            let needsSort = programmes.indices.dropFirst().contains {
+                programmes[$0].start < programmes[$0 - 1].start
+            }
+            let ordered = needsSort ? programmes.sorted { $0.start < $1.start } : programmes
+            self.programmes = ordered
+            guard ordered.indices.dropFirst().contains(where: { ordered[$0].stop < ordered[$0 - 1].stop }) else {
+                latestStops = nil
+                return
+            }
+            // A nested programme may finish before a preceding programme.
+            // Only these schedules need a separate prefix maximum.
+            var latest = ordered.first?.stop ?? .distantPast
+            latestStops = ordered.map {
                 latest = max(latest, $0.stop)
                 return latest
             }
         }
 
+        private func firstEnding(after date: Date) -> Int {
+            if let latestStops { return partitionPoint { latestStops[$0] > date } }
+            return partitionPoint { programmes[$0].stop > date }
+        }
+
         func current(at date: Date) -> IPTVProgramme? {
-            // The prefix maximum finds the earliest still-running programme,
-            // including overlaps in provider schedules.
-            let index = partitionPoint { latestStops[$0] > date }
+            let index = firstEnding(after: date)
             guard index < programmes.count, programmes[index].start <= date else { return nil }
             return programmes[index]
         }
 
         /// Programmes that overlap `start..<end`, in start order.
         func programmes(from start: Date, to end: Date) -> [IPTVProgramme] {
-            let first = partitionPoint { latestStops[$0] > start }
+            let first = firstEnding(after: start)
             let last = partitionPoint { programmes[$0].start >= end }
             guard first < last else { return [] }
             return programmes[first..<last].filter { $0.stop > start }
@@ -89,17 +104,31 @@ struct IPTVGuide: Sendable {
         parser.externalEntityResolvingPolicy = .never
         parser.delegate = delegate
         guard parser.parse(), delegate.hasTV else { try Task.checkCancellation(); throw IPTVError.response }
-        var matched: [String: Schedule] = [:]
+        // Simulcasts and variants often list exactly the same programmes under
+        // different guide IDs. Intern whole schedules only for this feed.
+        // Equality checks every title, start and stop before sharing storage.
+        var shared: [[IPTVProgramme]: Schedule] = [:]
         var schedules: [String: Schedule] = [:]
+        schedules.reserveCapacity(delegate.programmes.count)
         for (id, programmes) in delegate.programmes {
             try Task.checkCancellation()
-            schedules[id] = Schedule(programmes)
+            if let existing = shared[programmes] {
+                schedules[id] = existing
+            } else {
+                let schedule = Schedule(programmes)
+                schedules[id] = schedule
+                if shared.count >= 512 { shared.removeAll(keepingCapacity: true) }
+                shared[programmes] = schedule
+            }
         }
+        shared.removeAll()
+        delegate.programmes.removeAll()
+        var matched: [String: Schedule] = [:]
+        matched.reserveCapacity(min(channels.count, schedules.count))
         for channel in channels {
             try Task.checkCancellation()
             let key = XMLTVReader.normalized(channel.guideID)
-            let name = XMLTVReader.normalized(channel.name)
-            let schedule = schedules[key] ?? delegate.names[name].flatMap { schedules[$0] }
+            let schedule = schedules[key] ?? delegate.alias(for: channel.name).flatMap { schedules[$0] }
             if let schedule { matched[channel.id] = schedule }
         }
         return IPTVGuide(schedules: matched)
@@ -110,10 +139,11 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
     private let earliest: Date
     private let latest: Date
     private let dates = DateFormatter()
-    private let keys: Set<String>
-    private let channelNames: Set<String>
+    private enum Alias { case unmatched, channel(String) }
+    private var keys = Set<String>()
+    private var names: [String: Alias] = [:]
+    private var timestamps: [String: Date] = [:]
     var programmes: [String: [IPTVProgramme]] = [:]
-    var names: [String: String] = [:]
     var hasTV = false
     private var elementChannel: String?
     private var slot: (channel: String, start: Date, stop: Date)?
@@ -126,18 +156,34 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
     init(channels: [IPTVChannel], now: Date) {
         earliest = now.addingTimeInterval(-3 * 3600)
         latest = now.addingTimeInterval(48 * 3600)
-        keys = Set(channels.map { Self.normalized($0.guideID) }.filter { !$0.isEmpty })
-        channelNames = Set(channels.map { Self.normalized($0.name) })
+        super.init()
+        // Each normalized name and guide ID lives in one lookup. Matched
+        // display names update the existing entry rather than copying it.
+        for channel in channels {
+            let key = Self.normalized(channel.guideID)
+            if !key.isEmpty { keys.insert(key) }
+            names[Self.normalized(channel.name)] = .unmatched
+        }
         dates.locale = Locale(identifier: "en_US_POSIX")
         dates.timeZone = TimeZone(secondsFromGMT: 0)
         dates.dateFormat = "yyyyMMddHHmmss Z"
     }
 
+    func alias(for channelName: String) -> String? {
+        guard case .channel(let id)? = names[Self.normalized(channelName)] else { return nil }
+        return id
+    }
+
     private func date(_ input: String?) -> Date? {
         guard let input else { return nil }
+        if let value = timestamps[input] { return value }
         let parts = input.split(whereSeparator: \.isWhitespace)
         guard let stamp = parts.first, stamp.count == 14 else { return nil }
-        return dates.date(from: String(stamp) + " " + (parts.count > 1 ? String(parts[1]) : "+0000"))
+        let value = dates.date(from: String(stamp) + " " + (parts.count > 1 ? String(parts[1]) : "+0000"))
+        // Neighbouring channels reuse boundary times. Bound the per-feed
+        // cache and include the original zone in its key.
+        if let value, timestamps.count < 512, input.utf8.count <= 32 { timestamps[input] = value }
+        return value
     }
 
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?,
@@ -149,7 +195,7 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
         case "programme":
             slot = nil
             title = ""
-            if let channel = attrs["channel"].map(Self.normalized), keys.contains(channel) || trackedAliases.contains(channel),
+            if let channel = attrs["channel"].map(Self.normalized), keys.contains(channel),
                let start = date(attrs["start"]), let stop = date(attrs["stop"]),
                stop > earliest, start < latest, stop > start { slot = (channel, start, stop) }
         case "display-name" where elementChannel != nil, "title" where slot != nil && title.isEmpty:
@@ -158,7 +204,6 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
         }
     }
 
-    private var trackedAliases = Set<String>()
     func parser(_ parser: XMLParser, foundCharacters string: String) { if collecting != nil { text += string } }
     func parser(_ parser: XMLParser, foundCDATA data: Data) {
         if collecting != nil { text += String(decoding: data, as: UTF8.self) }
@@ -168,7 +213,10 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
         if name == collecting {
             if name == "display-name", let id = elementChannel {
                 let normalized = Self.normalized(text)
-                if channelNames.contains(normalized) { names[normalized] = id; trackedAliases.insert(id) }
+                if names[normalized] != nil {
+                    names[normalized] = .channel(id)
+                    keys.insert(id)
+                }
             } else if name == "title" { title = text.trimmingCharacters(in: .whitespacesAndNewlines) }
             collecting = nil; text = ""
         }

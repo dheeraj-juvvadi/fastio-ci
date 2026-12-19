@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import Combine
 import CoreFoundation
 import Observation
@@ -302,7 +303,7 @@ private struct VisibleLiveTV: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
                 Text(verbatim: String(localized: "Live TV")).font(FFont.page.weight(.bold)).fixedSize()
                 if stage >= .header, let source = store.selected {
                     Text(sourceLine(source))
@@ -684,12 +685,7 @@ private struct LiveTVGuideGrid: View {
     static let rulerHeight = LiveTVGuideViewport.rulerHeight
     private var width: CGFloat { size.width }
     private var viewport: CGFloat { size.rowsHeight }
-    @State private var topRow = 0
-    @State private var atTop = true
     @State private var shift = 0
-    @State private var selection: Int?
-    @State private var scroll = ScrollPosition(edge: .top)
-    @FocusState private var focused: Bool
 
     var body: some View {
         let now = clock.date
@@ -706,7 +702,12 @@ private struct LiveTVGuideGrid: View {
             }
             switch state {
             // Filtering changes the rows, not the scroll view or its focus.
-            case .rows, .pending: list(window, now: now, column: column, timeline: timeline, hasGuide: hasGuide)
+            case .rows, .pending:
+                LiveTVChannelList(rows: rows, guide: guide, favorites: favorites, playingID: playingID,
+                                  now: now, column: column, timeline: timeline, window: window,
+                                  hasGuide: hasGuide, probe: probe, rowLimit: rowLimit, resetKey: resetKey,
+                                  play: play, toggleFavorite: toggleFavorite)
+                    .frame(width: size.width, height: size.rowsHeight)
             case .loading: skeleton(column: column, timeline: timeline)
             case .empty(let message):
                 Text(message).font(FFont.body).foregroundStyle(Theme.ink2)
@@ -724,19 +725,6 @@ private struct LiveTVGuideGrid: View {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-        }
-        .focusable()
-        .focused($focused)
-        .focusEffectDisabled()
-        .onKeyPress(.downArrow) { move(by: 1) }
-        .onKeyPress(.upArrow) { move(by: -1) }
-        .onKeyPress(.pageDown) { move(by: max(1, Int(viewport / Self.rowHeight) - 1)) }
-        .onKeyPress(.pageUp) { move(by: -max(1, Int(viewport / Self.rowHeight) - 1)) }
-        .onKeyPress(.return) { playSelection() }
-        .onKeyPress(.space) { playSelection() }
-        .onChange(of: resetKey) { _, _ in
-            if selection != nil { selection = nil }
-            if !atTop { scroll.scrollTo(edge: .top) }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Programme guide")
@@ -757,29 +745,11 @@ private struct LiveTVGuideGrid: View {
                 rulerButton("chevron.right", label: "Later", disabled: shift >= LiveTVGuideWindow.shifts.upperBound) { shift += 1 }
             }
             .frame(width: column, alignment: .leading)
-            Canvas { context, size in
-                let font = Font.system(size: 11, design: .monospaced)
-                let clock = nowX.map { _ in
-                    context.resolve(Text(verbatim: liveTVTime(now)).font(font.weight(.semibold)))
-                }
-                var layout = LiveTVRulerLayout(width: size.width, nowX: nowX,
-                                               nowWidth: clock?.measure(in: size).width ?? 0)
-                for tick in window.ticks {
-                    let x = window.x(tick, width: timeline)
-                    var text = context.resolve(Text(verbatim: liveTVTime(tick)).font(font))
-                    guard layout.placeTick(at: x, labelWidth: text.measure(in: size).width) else { continue }
-                    text.shading = .color(Theme.ink3)
-                    context.draw(text, at: CGPoint(x: x, y: size.height / 2), anchor: .leading)
-                }
-                if var clock, let x = layout.now?.lowerBound {
-                    clock.shading = .color(Theme.lamp)
-                    context.draw(clock, at: CGPoint(x: x, y: size.height / 2), anchor: .leading)
-                }
-            }
-            .frame(width: timeline, height: Self.rulerHeight)
-            .clipped()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Guide from \(liveTVTime(window.start)) to \(liveTVTime(window.end))")
+            LiveTVTimeLabels(interval: window, now: now, nowX: nowX, accent: NSColor(Theme.lamp))
+                .frame(width: timeline, height: Self.rulerHeight)
+                .clipped()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Guide from \(liveTVTime(window.start)) to \(liveTVTime(window.end))")
         }
         .frame(height: Self.rulerHeight)
     }
@@ -791,42 +761,6 @@ private struct LiveTVGuideGrid: View {
         }
         .buttonStyle(.plain).foregroundStyle(disabled ? Theme.ink3.opacity(0.5) : Theme.ink2)
         .disabled(disabled).accessibilityLabel(label)
-    }
-
-    // MARK: Rows
-
-    private func list(_ window: LiveTVGuideWindow, now: Date, column: CGFloat, timeline: CGFloat, hasGuide: Bool) -> some View {
-        let built = LiveTVRowWindow(offset: CGFloat(topRow) * Self.rowHeight, viewport: viewport,
-                                    rowHeight: Self.rowHeight, total: min(rows.count, rowLimit))
-        let count = rows.count
-        return ScrollView(.vertical) {
-            VStack(spacing: 0) {
-                ForEach(built.range, id: \.self) { slot in
-                    let channel = rows[slot]
-                    LiveTVGuideRow(channel: channel, number: rows.position(at: slot) + 1,
-                                   schedule: guide.schedule(for: channel), window: window, now: now,
-                                   column: column, timeline: timeline, hasGuide: hasGuide,
-                                   isFavorite: favorites.contains(channel.id), isPlaying: channel.id == playingID,
-                                   isSelected: focused && selection == slot, probe: probe,
-                                   play: { play(channel) }, toggleFavorite: { toggleFavorite(channel) })
-                        .equatable()
-                        .frame(height: Self.rowHeight)
-                }
-            }
-            .offset(y: CGFloat(built.first) * Self.rowHeight)
-            .frame(height: CGFloat(count) * Self.rowHeight, alignment: .top)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-        .scrollPosition($scroll)
-        .onScrollGeometryChange(for: Int.self) { geometry in
-            let y = max(0, geometry.contentOffset.y + geometry.contentInsets.top)
-            // Keep the exact start distinct from a partially clipped first row.
-            return y == 0 ? -1 : Int((y / Self.rowHeight).rounded(.down))
-        } action: { _, row in
-            if topRow != max(0, row) { topRow = max(0, row) }
-            if atTop != (row < 0) { atTop = row < 0 }
-        }
-        .frame(width: width, height: viewport, alignment: .topLeading)
     }
 
     private func skeleton(column: CGFloat, timeline: CGFloat) -> some View {
@@ -846,171 +780,53 @@ private struct LiveTVGuideGrid: View {
         .accessibilityLabel("Loading channels")
     }
 
-    // MARK: Keyboard
-
-    private func move(by delta: Int) -> KeyPress.Result {
-        let count = min(rows.count, rowLimit)
-        guard count > 0 else { return .ignored }
-        let base = selection ?? (delta > 0 ? topRow - 1 : topRow + 1)
-        let slot = min(count - 1, max(0, base + delta))
-        selection = slot
-        let visible = max(1, Int(viewport / Self.rowHeight))
-        if slot < topRow {
-            scroll.scrollTo(y: CGFloat(slot) * Self.rowHeight)
-        } else if slot >= topRow + visible {
-            scroll.scrollTo(y: CGFloat(slot - visible + 1) * Self.rowHeight)
-        }
-        return .handled
-    }
-
-    private func playSelection() -> KeyPress.Result {
-        guard let selection, selection < rows.count else { return .ignored }
-        play(rows[selection])
-        return .handled
-    }
 }
 
-private struct LiveTVGuideRow: View, Equatable {
-    let channel: IPTVChannel
-    let number: Int
-    let schedule: IPTVGuide.Schedule?
-    let window: LiveTVGuideWindow
+// AppKit draws all six ticks in one surface. It has no intrinsic document
+// width, so neither very long localized times nor a clipped tick can drive
+// the enclosing grid's geometry.
+private struct LiveTVTimeLabels: NSViewRepresentable {
+    let interval: LiveTVGuideWindow
     let now: Date
-    let column: CGFloat
-    let timeline: CGFloat
-    let hasGuide: Bool
-    let isFavorite: Bool
-    let isPlaying: Bool
-    let isSelected: Bool
-    let probe: LiveTVRenderProbe?
-    let play: () -> Void
-    let toggleFavorite: () -> Void
-    @State private var hovering = false
+    let nowX: CGFloat?
+    let accent: NSColor
 
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.channel == rhs.channel && lhs.number == rhs.number && lhs.schedule === rhs.schedule
-            && lhs.window == rhs.window && lhs.now == rhs.now && lhs.column == rhs.column
-            && lhs.timeline == rhs.timeline && lhs.hasGuide == rhs.hasGuide && lhs.isFavorite == rhs.isFavorite
-            && lhs.isPlaying == rhs.isPlaying && lhs.isSelected == rhs.isSelected
+    func makeNSView(context: Context) -> TimeView { TimeView() }
+    func updateNSView(_ view: TimeView, context: Context) {
+        if let old = view.values, old.interval == interval, old.now == now, old.nowX == nowX,
+           old.accent == accent { return }
+        view.values = self
+        view.needsDisplay = true
     }
 
-    var body: some View {
-        // Only rows in the viewport exist, so only they follow the clock.
-        let _ = schedule.map { _ in probe?.refreshed() }
-        let cells = schedule.map { window.cells($0.programmes(from: window.start, to: window.end), width: timeline) } ?? []
-        let current = cells.first { $0.isCurrent(at: now) }?.programme
-        HStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Button(action: play) {
-                    HStack(spacing: 0) {
-                        Text(number, format: .number.grouping(.never)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.ink3)
-                            .lineLimit(1).frame(width: 40, alignment: .leading)
-                        Text(channel.name).font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(isPlaying ? Theme.ink : Theme.ink.opacity(0.9)).lineLimit(1)
-                        Spacer(minLength: 4)
-                    }
-                    .frame(maxHeight: .infinity).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Play " + channel.name)
-                .accessibilityValue(current.map { "On now, " + $0.title } ?? "")
-                Button(action: toggleFavorite) {
-                    Image(systemName: isFavorite ? "star.fill" : "star").font(.system(size: 12))
-                        .foregroundStyle(isFavorite ? Theme.ink2 : Theme.ink3)
-                        .frame(width: 28, height: 28).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .opacity(isFavorite || hovering || isSelected ? 1 : 0)
-                .padding(.trailing, 12)
-                .accessibilityLabel("Toggle favorite for " + channel.name)
-                .accessibilityValue(isFavorite ? "Favourite" : "")
+    final class TimeView: NSView {
+        var values: LiveTVTimeLabels?
+        override var isFlipped: Bool { true }
+        override func draw(_ dirtyRect: NSRect) {
+            guard let values, bounds.width > 0 else { return }
+            let text: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                .foregroundColor: NSColor(Theme.ink3)
+            ]
+            let accent: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: values.accent
+            ]
+            let clock = liveTVTime(values.now) as NSString
+            var layout = LiveTVRulerLayout(width: bounds.width, nowX: values.nowX,
+                                           nowWidth: clock.size(withAttributes: accent).width)
+            func paint(_ label: NSString, _ x: CGFloat, _ style: [NSAttributedString.Key: Any]) {
+                let h = label.size(withAttributes: style).height
+                label.draw(at: NSPoint(x: x, y: (bounds.midY - h / 2).rounded()), withAttributes: style)
             }
-            .frame(width: column, alignment: .leading)
-            .overlay {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.ink, lineWidth: 1.5).padding(.vertical, 4)
+            for tick in values.interval.ticks {
+                let x = values.interval.x(tick, width: bounds.width)
+                let label = liveTVTime(tick) as NSString
+                if layout.placeTick(at: x, labelWidth: label.size(withAttributes: text).width) {
+                    paint(label, x, text)
                 }
             }
-            Button(action: play) { programmes(cells) }
-                .buttonStyle(.plain)
-                .accessibilityHidden(true)
-        }
-        .frame(width: column + timeline, height: 44, alignment: .leading)
-        .background(isPlaying ? Theme.ink.opacity(0.035) : hovering ? Theme.ink.opacity(0.025) : .clear)
-        .overlay(alignment: .bottom) { Rectangle().fill(Theme.ink.opacity(0.05)).frame(height: 1) }
-        .onHover { hovering = $0 }
-    }
-
-    @ViewBuilder private func programmes(_ cells: [LiveTVGuideCell]) -> some View {
-        ZStack(alignment: .topLeading) {
-            if schedule == nil {
-                if hasGuide {
-                    RoundedRectangle(cornerRadius: 6).fill(Theme.surface.opacity(0.5))
-                        .overlay(alignment: .leading) {
-                            Text("No guide").font(.system(size: 12)).foregroundStyle(Theme.ink3).padding(.horizontal, 10)
-                        }
-                        .frame(width: max(0, timeline - 4), height: 36).offset(x: 2, y: 4)
-                } else if !channel.group.isEmpty {
-                    Text(channel.group).font(FFont.caption).foregroundStyle(Theme.ink3).lineLimit(1)
-                        .frame(height: 44)
-                }
-            } else {
-                LiveTVProgrammeStrip(cells: cells, now: now, nowX: window.x(now, width: timeline), isPlaying: isPlaying)
-                    .equatable()
-            }
-        }
-        .frame(width: timeline, height: 44, alignment: .topLeading)
-        .clipped()
-        .contentShape(Rectangle())
-    }
-}
-
-/// The whole timeline is one play button. Draw its noninteractive contents
-/// together so search and group changes need only one layout per visible row.
-/// The channel button still exposes the current programme to VoiceOver.
-private struct LiveTVProgrammeStrip: View, Equatable {
-    let cells: [LiveTVGuideCell]
-    let now: Date
-    let nowX: CGFloat
-    let isPlaying: Bool
-
-    var body: some View {
-        Canvas { context, _ in
-            for cell in cells where cell.frame.width > 0 {
-                draw(cell, in: &context)
-            }
-        }
-        .lineLimit(1)
-    }
-
-    private func draw(_ cell: LiveTVGuideCell, in context: inout GraphicsContext) {
-        let programme = cell.programme
-        let live = cell.isCurrent(at: now)
-        let frame = cell.frame
-        let shape = Path(roundedRect: frame, cornerRadius: 6, style: .continuous)
-        context.fill(shape, with: .color(live ? Theme.raised : Theme.surface))
-        if frame.width > 1 {
-            let border = Path(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 5.5, style: .continuous)
-            context.stroke(border, with: .color(Theme.ink.opacity(live && isPlaying ? 0.14 : 0.06)), lineWidth: 1)
-        }
-        if live && isPlaying {
-            var progress = context
-            progress.clip(to: shape)
-            let underline = CGRect(x: frame.minX, y: frame.maxY - 2, width: cell.progressWidth(nowX: nowX), height: 2)
-            progress.fill(Path(underline), with: .color(Theme.lamp))
-        }
-        guard frame.width >= 28 else { return }
-        let lineSize = CGSize(width: frame.width, height: 22)
-        var title = context.resolve(Text(verbatim: programme.title).font(.system(size: 13)))
-        title.shading = .color(live ? Theme.ink : programme.stop <= now ? Theme.ink3 : Theme.ink2)
-        let time = frame.width >= 140
-            ? context.resolve(Text(verbatim: liveTVTime(programme.start)).font(.system(size: 11, design: .monospaced)))
-            : nil
-        let titleFrame = cell.titleFrame(size: title.measure(in: lineSize), timeWidth: time?.measure(in: lineSize).width)
-        context.draw(title, in: titleFrame)
-        if var time {
-            time.shading = .color(Theme.ink3)
-            context.draw(time, at: CGPoint(x: titleFrame.maxX + 8, y: frame.midY), anchor: .leading)
+            if let x = layout.now?.lowerBound { paint(clock, x, accent) }
         }
     }
 }

@@ -5,6 +5,29 @@ import OpenGL
 import OpenGL.GL3
 import QuartzCore
 
+/// Each renderer is single-use. The event thread and owner agree on the
+/// instant at which commands and delayed events no longer belong to it.
+final class EmbeddedPlaybackLifetime: @unchecked Sendable {
+    private enum Phase { case idle, running, retired }
+    private let lock = NSLock()
+    private var phase: Phase = .idle
+
+    var isRunning: Bool { lock.withLock { phase == .running } }
+    var isIdle: Bool { lock.withLock { phase == .idle } }
+
+    func start() {
+        lock.withLock { if phase == .idle { phase = .running } }
+    }
+
+    func retire() -> Bool {
+        lock.withLock {
+            guard phase == .running else { return false }
+            phase = .retired
+            return true
+        }
+    }
+}
+
 /// In-process libmpv. All libmpv calls are serialized on `queue`; the event
 /// pump is its own thread and only hands parsed values to the main actor.
 final class EmbeddedMPV: @unchecked Sendable {
@@ -15,9 +38,9 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.fastio.embedded-mpv", autoreleaseFrequency: .workItem)
     private var handle: OpaquePointer?
-    private var running = false
+    private let lifetime = EmbeddedPlaybackLifetime()
     private var eventThread: Thread?
-    private var eventDone = DispatchSemaphore(value: 0)
+    private let eventDone = DispatchSemaphore(value: 0)
     private let renderGate = RenderContextGate<CGLContextObj>()
     /// System PiP frames. nil whenever PiP is off: the draw path then pays
     /// one locked nil check and nothing else.
@@ -50,7 +73,14 @@ final class EmbeddedMPV: @unchecked Sendable {
         }
     }
 
-    deinit { stop() }
+    deinit {
+        // A normal stop retains the owner until the final queue item ends.
+        // The last reference can be released on that queue itself.
+        if lifetime.retire() {
+            releaseSocket()
+            finishStop()
+        }
+    }
 
     static func isAvailable() -> Bool {
         guard let handle = mpv_create() else { return false }
@@ -61,7 +91,7 @@ final class EmbeddedMPV: @unchecked Sendable {
     func start(ipcPath: String, authenticated: Bool = false) -> Bool {
         var ok = false
         queue.sync {
-            guard handle == nil, let created = mpv_create() else { return }
+            guard lifetime.isIdle, handle == nil, let created = mpv_create() else { return }
             handle = created
             setOption("terminal", "no")
             setOption("config", "no")
@@ -120,13 +150,14 @@ final class EmbeddedMPV: @unchecked Sendable {
             observe("user-data/fastio-fullscreen", MPV_FORMAT_STRING)
             observe("user-data/fastio-sub-style", MPV_FORMAT_STRING)
             observe("user-data/fastio-menu", MPV_FORMAT_STRING)
-            running = true
+            lifetime.start()
             ok = true
         }
         guard ok else { return false }
-        eventThread = Thread { [weak self] in
-            self?.pump()
-            self?.eventDone.signal()
+        eventThread = Thread { [weak self, eventDone] in
+            guard let self else { eventDone.signal(); return }
+            defer { self.eventDone.signal() }
+            self.pump()
         }
         eventThread?.name = "com.fastio.embedded-mpv.events"
         eventThread?.start()
@@ -288,14 +319,14 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     func command(_ arguments: [String]) {
         queue.async { [weak self] in
-            guard let self, let handle = self.handle else { return }
+            guard let self, self.lifetime.isRunning, let handle = self.handle else { return }
             EmbeddedMPV.runCommand(handle, arguments)
         }
     }
 
     func setProperty(_ name: String, _ value: String) {
         queue.async { [weak self] in
-            guard let self, let handle = self.handle else { return }
+            guard let self, self.lifetime.isRunning, let handle = self.handle else { return }
             _ = mpv_set_property_string(handle, name, value)
         }
     }
@@ -320,7 +351,7 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     func requestChromePresentation() {
         queue.async { [weak self] in
-            guard let self, let handle = self.handle else { return }
+            guard let self, self.lifetime.isRunning, let handle = self.handle else { return }
             var visible: Int32 = 0
             var opacity: Double = 0
             if mpv_get_property(handle, "user-data/fastio-osc-visible", MPV_FORMAT_FLAG, &visible) == 0 {
@@ -333,27 +364,34 @@ final class EmbeddedMPV: @unchecked Sendable {
     }
 
     func stop() {
-        queue.sync {
-            guard running else { return }
-            running = false
-            if let handle { mpv_wakeup(handle) }
-            _ = eventDone.wait(timeout: .now() + 1)
-            commandDirect(["stop"])
-            // Blocks until any in-flight draw returns, then frees with the
-            // layer's CGL context current. No draw can follow.
-            renderGate.stop()
-            if let handle {
-                mpv_terminate_destroy(handle)
-                self.handle = nil
-            }
-            // mpv's IPC thread has exited: our socket has no listener now.
-            socketLock.lock()
-            let path = ipcPath, owned = ownedSocket
-            ipcPath = nil
-            ownedSocket = nil
-            socketLock.unlock()
-            if let path, let owned { owned.removeIfCurrent(at: path) }
-        }
+        guard lifetime.retire() else { return }
+        // Relinquish the path before another episode can bind it. The pump
+        // must never capture a replacement player's socket on its last turn.
+        releaseSocket()
+        // Draining the last draw and releasing its CGL context can take
+        // hundreds of milliseconds. Keep this player and its layer alive
+        // without blocking AppKit or the next session.
+        queue.async { [self] in finishStop() }
+    }
+
+    private func releaseSocket() {
+        socketLock.lock()
+        let path = ipcPath, owned = ownedSocket
+        ipcPath = nil
+        ownedSocket = nil
+        socketLock.unlock()
+        if let path, let owned { owned.removeIfCurrent(at: path) }
+    }
+
+    private func finishStop() {
+        guard let handle else { return }
+        mpv_wakeup(handle)
+        commandDirect(["stop"])
+        // Wait off-main for any property read before freeing its handle.
+        eventDone.wait()
+        renderGate.stop()
+        mpv_terminate_destroy(handle)
+        self.handle = nil
     }
 
     /// Records the socket mpv's IPC thread bound right after initialize. Runs
@@ -442,13 +480,16 @@ final class EmbeddedMPV: @unchecked Sendable {
         guard let handle else { return }
         let startedAt = ProcessInfo.processInfo.systemUptime
         var socketSettled = false
-        while running {
+        while lifetime.isRunning {
             if !socketSettled { socketSettled = captureOwnedSocket(startedAt: startedAt) }
             guard let event = mpv_wait_event(handle, 0.1) else { continue }
             let id = event.pointee.event_id
             if id == MPV_EVENT_NONE { continue }
             if id == MPV_EVENT_SHUTDOWN {
-                DispatchQueue.main.async { [weak self] in self?.onShutdown?() }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.lifetime.isRunning else { return }
+                    self.onShutdown?()
+                }
                 return
             }
             // This Thread outlives all frames. Drain bridged temporaries
@@ -490,7 +531,10 @@ final class EmbeddedMPV: @unchecked Sendable {
             break
         }
         if name == "fullscreen", let flag = value as? Bool {
-            DispatchQueue.main.async { [weak self] in self?.onFullscreenChanged?(flag) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lifetime.isRunning else { return }
+                self.onFullscreenChanged?(flag)
+            }
         }
         emit(name, value)
     }
@@ -522,7 +566,10 @@ final class EmbeddedMPV: @unchecked Sendable {
     }
 
     private func emit(_ name: String, _ value: Any?) {
-        DispatchQueue.main.async { [weak self] in self?.onEvent?(Event(name: name, value: value)) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lifetime.isRunning else { return }
+            self.onEvent?(Event(name: name, value: value))
+        }
     }
 
     // MARK: Input

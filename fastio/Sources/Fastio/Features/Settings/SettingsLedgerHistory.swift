@@ -31,7 +31,14 @@ final class SettingsLedgerHistory {
     @ObservationIgnored private var profileChanges: AnyCancellable?
 
     init(activeProfile: Published<UUID?>.Publisher? = nil) {
-        profileChanges = activeProfile?.removeDuplicates().dropFirst().sink { [weak self] _ in
+        if let activeProfile { observeProfile(activeProfile) }
+    }
+
+    // Subscribe once for the mounted ledger. SwiftUI also initializes
+    // temporary State values when the containing shell updates.
+    func observeProfile(_ activeProfile: Published<UUID?>.Publisher) {
+        guard profileChanges == nil else { return }
+        profileChanges = activeProfile.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.clear()
         }
     }
@@ -123,7 +130,10 @@ struct SettingsLedgerField: Identifiable {
     let title: String
     let isChanged: () -> Bool
     let current: () -> String
-    let defaultValue: String
+    // Only reset help needs a formatted default. Counting changed fields on
+    // first presentation should not format every number and language label.
+    private let defaultLabel: () -> String
+    var defaultValue: String { defaultLabel() }
     let reset: () -> SettingsLedgerEdit?
     var control: ((SettingsLedgerHistory) -> AnyView)?
     var proposal: ((String) -> SettingsLedgerProposal?)?
@@ -135,7 +145,7 @@ struct SettingsLedgerField: Identifiable {
         self.title = title
         self.isChanged = { binding.wrappedValue != defaultValue }
         self.current = { format(binding.wrappedValue) }
-        self.defaultValue = format(defaultValue)
+        self.defaultLabel = { format(defaultValue) }
         self.reset = { SettingsLedgerEdit.apply(defaultValue, to: binding) }
     }
 

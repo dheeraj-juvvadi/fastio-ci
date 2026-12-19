@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Observation
 import SwiftUI
 
@@ -52,6 +53,7 @@ final class ArtworkVisibility {
     @ObservationIgnored private var subscriptions = Set<AnyCancellable>()
     @ObservationIgnored private let anchors = NSHashTable<NSView>.weakObjects()
     @ObservationIgnored private var occlusionTask: Task<Void, Never>?
+    @ObservationIgnored private var releaseTask: Task<Void, Never>?
     @ObservationIgnored private var occluded = false
     @ObservationIgnored private var playing = false
     @ObservationIgnored private var changingProfile = false
@@ -129,12 +131,19 @@ final class ArtworkVisibility {
         let next = occluded || playing || changingProfile
         guard next != suspended else { return }
         suspended = next
-        Task { [weak self] in
+        releaseTask?.cancel()
+        releaseTask = Task { [weak self] in
             guard self?.suspended == next else { return }
             await ImagePipeline.shared.setBrowseSuspended(next)
-            if next && self?.suspended == true {
-                await ResponseCache.shared.evictMemory()
-            }
+            guard next, !Task.isCancelled, self?.suspended == true else { return }
+            await ResponseCache.shared.evictMemory()
+            // Give AppKit one opportunity to commit the released surfaces.
+            // A quick return to the window cancels this single trim.
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard self?.suspended == true, !Task.isCancelled else { return }
+            await Task.detached(priority: .utility) {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }.value
         }
     }
 }
