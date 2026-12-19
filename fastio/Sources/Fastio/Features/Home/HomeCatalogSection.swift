@@ -190,7 +190,7 @@ struct HomeHorizontalRow<Content: View>: View {
     @FocusState private var localFocus: String?
     @State private var hovering = false
     @State private var scrollIndex = 0
-    @State private var cursor = HomeRowCursor()
+    @State private var cursor: HomeRowCursor
     private struct Start: Hashable { let row: String }
     @State private var edges = BrowseRowViewport(offset: 0, width: 1280, contentWidth: 0)
     @Environment(\.horizontalBrowseMemory) private var horizontalMemory
@@ -203,7 +203,9 @@ struct HomeHorizontalRow<Content: View>: View {
     init(id: String, itemIDs: [String], sectionPadding: CGFloat = 24, spacing: CGFloat = 18,
          rowFocus: FocusState<String?>.Binding? = nil,
          releasesPosters: Bool = false, trailingPadding: CGFloat? = nil,
+         cursor: HomeRowCursor? = nil,
          @ViewBuilder content: @escaping (FocusState<String?>.Binding) -> Content) {
+        _cursor = State(initialValue: cursor ?? HomeRowCursor())
         self.id = id
         self.itemIDs = itemIDs
         self.releasesPosters = releasesPosters
@@ -456,7 +458,12 @@ struct HomeCatalogSectionView: View {
                 placeholderRow
             }
         }
-        .task(id: request) { await loader.load(section, shelf: request) }
+        .task(id: request) {
+            await loader.load(section, shelf: request)
+            guard !Task.isCancelled, request.visible, section.catalog.type == "movie",
+                  let owner = request.profile, let movies = loader.items else { return }
+            ForYouHost.shared.rememberShelfArtwork(movies, profile: owner)
+        }
         .environment(\.artContext, false)
     }
 

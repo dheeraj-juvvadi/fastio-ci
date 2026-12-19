@@ -397,13 +397,18 @@ private struct LiveTVListings: View {
         let index = store.channelIndex
         let marks = store.favoriteIDs
         let playing = playback.channel
-        LiveTVHero(playback: playback, schedule: playing.flatMap { store.guide.schedule(for: $0) },
-                   number: playing.flatMap { index.position(of: $0.id) }.map { $0 + 1 },
-                   isFavorite: playing.map { marks.contains($0.id) } ?? false,
-                   guideLoading: store.guideLoading, clock: clock, width: width,
-                   toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } },
-                   tune: { channel in PlayerBridge.shared.stop(); playback.tune(channel) })
-        LiveTVChannelSearch(index: index, favoriteCount: index.favoriteCount(marks),
+        let picture = LiveTVPictureLayout(width: width)
+        if let playing {
+            LiveTVHero(playback: playback, schedule: store.guide.schedule(for: playing),
+                       number: index.position(of: playing.id).map { $0 + 1 },
+                       isFavorite: marks.contains(playing.id),
+                       guideLoading: store.guideLoading, clock: clock, pictureLayout: picture,
+                       toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } },
+                       tune: { channel in PlayerBridge.shared.stop(); playback.tune(channel) })
+        } else {
+            LiveTVIdlePicture(layout: picture)
+        }
+        LiveTVChannelSearch(index: index, favoriteCount: stage >= .strip ? index.favoriteCount(marks) : 0,
                             showsGroups: stage >= .strip, filters: filters)
         if stage >= .grid {
             LiveTVFilteredGuide(index: index, guide: store.guide, favorites: marks, playingID: playing?.id,
@@ -564,6 +569,37 @@ private struct LiveTVSourceControls: View {
 
 // MARK: - Picture and fact panel
 
+private struct LiveTVPictureLayout {
+    let wide: Bool
+    let width: CGFloat
+    let height: CGFloat
+
+    init(width pane: CGFloat) {
+        wide = pane == 0 || pane >= 860
+        width = wide ? min(600, max(320, (pane - 28) * 0.42)) : min(max(pane, 1), 560)
+        height = (width * 9 / 16).rounded()
+    }
+}
+
+/// The listings already observe channel changes. An untuned picture needs
+/// neither another player subscription nor the playing channel's controls.
+private struct LiveTVIdlePicture: View {
+    let layout: LiveTVPictureLayout
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+            .fill(Theme.surface)
+            .overlay {
+                Text(verbatim: NSLocalizedString("Select a channel to watch.", comment: "Live TV idle player"))
+                    .font(FFont.body).foregroundStyle(Theme.ink2)
+            }
+            .frame(width: layout.width, height: layout.height)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // Stack spacing and the empty fact panel's one-point anchor.
+            .padding(.bottom, layout.wide ? 0 : 17)
+    }
+}
+
 private struct LiveTVHero: View {
     @ObservedObject var playback: LiveChannelPlayer
     let schedule: IPTVGuide.Schedule?
@@ -571,35 +607,27 @@ private struct LiveTVHero: View {
     let isFavorite: Bool
     let guideLoading: Bool
     let clock: LiveTVGuideClock
-    let width: CGFloat
+    let pictureLayout: LiveTVPictureLayout
     let toggleFavorite: (IPTVChannel) -> Void
     let tune: (IPTVChannel) -> Void
 
     var body: some View {
-        let wide = width == 0 || width >= 860
-        let pictureWidth = wide ? min(600, max(320, (width - 28) * 0.42)) : min(max(width, 1), 560)
-        let pictureHeight = (pictureWidth * 9 / 16).rounded()
-        if playback.channel == nil {
-            // Preserve the 16 pt stack spacing and the empty fact panel's
-            // one-point anchor on narrow panes.
+        let wide = pictureLayout.wide
+        let pictureWidth = pictureLayout.width
+        let pictureHeight = pictureLayout.height
+        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28))
+                          : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+        layout {
             picture.frame(width: pictureWidth, height: pictureHeight)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, wide ? 0 : 17)
-        } else {
-            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28))
-                              : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
-            layout {
-                picture.frame(width: pictureWidth, height: pictureHeight)
-                facts(wide: wide).padding(.top, wide ? 8 : 0)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    // In a short window the programme and its actions can
-                    // be taller than the video. Reserve their actual height
-                    // so Next never paints into the channel filters.
-                    .frame(minHeight: wide ? pictureHeight : nil, alignment: .topLeading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            facts(wide: wide).padding(.top, wide ? 8 : 0)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                // In a short window the programme and its actions can
+                // be taller than the video. Reserve their actual height
+                // so Next never paints into the channel filters.
+                .frame(minHeight: wide ? pictureHeight : nil, alignment: .topLeading)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private var picture: some View {
@@ -625,9 +653,6 @@ private struct LiveTVHero: View {
                         .foregroundStyle(Theme.ink2)
                 }
             }
-        } else {
-            shape.fill(Theme.surface)
-                .overlay { Text(verbatim: NSLocalizedString("Select a channel to watch.", comment: "Live TV idle player")).font(FFont.body).foregroundStyle(Theme.ink2) }
         }
     }
 
@@ -743,7 +768,7 @@ private struct LiveTVChannelSearch: View {
 // MARK: - Guide grid
 
 private enum LiveTVGridState: Equatable {
-    case rows, loading, pending, empty(String)
+    case rows, loading, filtering, unavailable, empty(String)
 }
 
 /// Query edits and asynchronous filter completions invalidate this subtree.
@@ -765,14 +790,18 @@ private struct LiveTVFilteredGuide: View {
     var body: some View {
         let request = LiveTVFilters.Request(lineup: index.id, group: filters.group, query: filters.query,
                                             favorites: filters.favorites ? favorites : nil)
-        let filtered = request.needsFiltering
-            ? filters.result.flatMap { $0.request == request ? $0.channels : nil } : nil
+        // Group membership is already indexed. Moving between plain groups
+        // should neither start a scan nor restart the task that owns it.
+        let scan = request.needsFiltering ? request : nil
+        let filtered = scan.flatMap { key in
+            filters.result.flatMap { $0.request == key ? $0.channels : nil }
+        }
         let rows = request.needsFiltering
             ? filtered ?? IPTVChannelRows(index: index, positions: []) : index.channels(in: request.group)
         let state: LiveTVGridState = if loading && index.channels.isEmpty { .loading }
             else if !rows.isEmpty { .rows }
-            else if request.needsFiltering && filtered == nil { .pending }
-            else if hasError { .pending }
+            else if hasError { .unavailable }
+            else if request.needsFiltering && filtered == nil { .filtering }
             else if !request.needsFiltering && request.group.isEmpty { .empty("No supported live channels in this source.") }
             else { .empty("No matching channels.") }
         // The containing pane owns both dimensions. Measuring the scroll
@@ -786,7 +815,9 @@ private struct LiveTVFilteredGuide: View {
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
         }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-            .task(id: request) { await filters.filter(request, in: index) }
+            .task(id: scan) {
+                if let scan { await filters.filter(scan, in: index) }
+            }
     }
 }
 
@@ -827,13 +858,15 @@ private struct LiveTVGuideGrid: View {
             }
             switch state {
             // Retain the scroll host and its focus during filtering and source changes.
-            case .rows, .pending, .loading:
+            case .rows, .filtering, .unavailable, .loading:
                 LiveTVChannelList(rows: rows, guide: guide, favorites: favorites, playingID: playingID,
                                   now: now, column: column, timeline: timeline, window: window,
                                   hasGuide: hasGuide, probe: probe, rowLimit: rowLimit, resetKey: resetKey,
+                                  isFiltering: state == .filtering,
                                   play: play, toggleFavorite: toggleFavorite)
                     .frame(width: size.width, height: size.rowsHeight)
-                    .accessibilityHidden(state == .loading)
+                    .accessibilityHidden(state != .rows)
+                    .allowsHitTesting(state == .rows)
                     .overlay(alignment: .topLeading) {
                         if state == .loading {
                             LiveTVLoadingRows(column: column)
@@ -860,7 +893,7 @@ private struct LiveTVGuideGrid: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Programme guide")
+        .accessibilityLabel(Text(verbatim: NSLocalizedString("Programme guide", comment: "Live TV guide")))
     }
 }
 

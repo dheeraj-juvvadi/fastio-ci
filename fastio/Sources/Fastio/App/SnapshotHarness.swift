@@ -690,6 +690,12 @@ extension SnapshotHarness {
             "settings-connection", "settings-subtitles"].contains(name), !Coverage.containsSettingsBody(frame) {
             throw Failure(message: "Settings body is missing between the header and footer.")
         }
+        if spotlight?.usesFullCatalog == true {
+            let empty = Coverage.missingShelfArt(in: hosting, bitmap: frame)
+            if !empty.isEmpty {
+                throw Failure(message: "Missing shelf artwork: " + empty.joined(separator: ", "))
+            }
+        }
         try await Task.sleep(nanoseconds: 1_500_000_000)
         return missing
     }

@@ -13,6 +13,33 @@ struct HomeWideShelfTests {
                              backdrop: base + "/still", template: "film-title-art", logo: logo ? base + "/logo" : nil)
     }
 
+    @Test func opaquePlaceholdersAndFlatShadingFailTheArtworkCheck() {
+        let width = 128, height = 84, stride = width * 4 + 16
+        let box = CGRect(x: 32, y: 10, width: 80, height: 50)
+        for alphaFirst in [false, true] {
+            var pixels = [UInt8](repeating: 17, count: stride * height)
+            func visible(_ region: CGRect) -> Bool {
+                pixels.withUnsafeBufferPointer {
+                    SnapshotHarness.Coverage.hasArtworkTexture(bytes: $0.baseAddress!, width: width,
+                        height: height, bytesPerRow: stride, alphaFirst: alphaFirst, box: region)
+                }
+            }
+            for y in 0..<height {
+                for x in 0..<width {
+                    let i = y * stride + x * 4
+                    pixels[i + (alphaFirst ? 0 : 3)] = 255
+                    pixels[i + 1] = UInt8(x / 5)
+                }
+            }
+            #expect(!visible(box))
+            for y in 12..<54 {
+                for x in 53..<80 { pixels[y * stride + x * 4 + (alphaFirst ? 3 : 0)] = 51 }
+            }
+            #expect(visible(box))
+            #expect(!visible(box.offsetBy(dx: 50, dy: 0)))
+        }
+    }
+
     @Test func severalFullCardsAndANextCardAtRealMacWindowSizes() {
         for (window, count) in [(1024, 3), (1440, 4), (1920, 6)] {
             let width = CGFloat(window) - 76

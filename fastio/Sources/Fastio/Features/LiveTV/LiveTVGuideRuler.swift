@@ -13,6 +13,13 @@ struct LiveTVGuideRuler: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Ruler { Ruler(frame: .zero) }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Ruler, context: Context) -> CGSize? {
+        // The guide owns the width. Neither the buttons nor the time labels
+        // participate in fitting the ruler to the surrounding window.
+        let width = proposal.width ?? 0
+        return CGSize(width: width.isFinite ? max(0, width) : 0, height: LiveTVGuideViewport.rulerHeight + 1)
+    }
+
     func updateNSView(_ view: Ruler, context: Context) {
         view.update(self, enabled: context.environment.isEnabled,
                     rtl: context.environment.layoutDirection == .rightToLeft)
@@ -40,8 +47,8 @@ struct LiveTVGuideRuler: NSViewRepresentable {
             }
         }
 
-        private let earlier = Control(step: -1, label: String(localized: "Earlier"))
-        private let later = Control(step: 1, label: String(localized: "Later"))
+        private let earlier = Control(step: -1, label: NSLocalizedString("Earlier", comment: "Live TV guide navigation"))
+        private let later = Control(step: 1, label: NSLocalizedString("Later", comment: "Live TV guide navigation"))
         private var back: Control?
         private var interval: LiveTVGuideWindow?
         private var ticks: [Label] = []
@@ -97,7 +104,7 @@ struct LiveTVGuideRuler: NSViewRepresentable {
             if controlsChanged {
                 self.rtl = rtl
                 if shift != 0, back == nil {
-                    let button = Control(step: 0, label: String(localized: "Back to now"))
+                    let button = Control(step: 0, label: NSLocalizedString("Back to now", comment: "Live TV guide navigation"))
                     addSubview(button, positioned: .below, relativeTo: later)
                     back = button
                 } else if shift == 0, let back {
@@ -167,7 +174,7 @@ struct LiveTVGuideRuler: NSViewRepresentable {
 
         init(step: Int, label: String) {
             self.step = step
-            let text = step == 0 ? String(localized: "Now") as NSString : nil
+            let text = step == 0 ? NSLocalizedString("Now", comment: "Live TV guide navigation") as NSString : nil
             self.label = text
             labelSize = text?.size(withAttributes: [.font: Control.font])
             super.init(frame: .zero)

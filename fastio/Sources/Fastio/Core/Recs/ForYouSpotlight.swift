@@ -44,9 +44,48 @@ struct ForYouSpotlight: Sendable {
     let library: [LibraryItem]
     let recent: [WatchHistoryEntry]
     let page: RecsPage?
+    var shelfArt = [ShelfFilm]()
 
     static let titleLimit = 48
     static let lookupLimit = 24
+
+    /// An unsaved film can already have artwork on this Mac. Retain only
+    /// public artwork keys for the next normal recommendation pass. Never
+    /// rank a film or count a viewing signal just because a row appeared.
+    struct ShelfFilm: Sendable {
+        let id: String
+        let poster: String?
+        let backdrop: String?
+        let logo: String?
+
+        init?(_ item: MediaItem) {
+            guard item.type == .movie, item.id.utf8.count <= 64 else { return nil }
+            let media = RecsMedia(id: item.id, kind: .movie)
+            guard media.directID != nil || media.imdb != nil else { return nil }
+            id = media.imdb ?? media.id
+            poster = ForYouSpotlight.publicArt(item.poster, role: "poster", imdb: media.imdb)
+            backdrop = ForYouSpotlight.publicArt(item.background, role: "background", imdb: media.imdb)
+            logo = ForYouSpotlight.publicArt(item.logo, role: "logo", imdb: media.imdb)
+            guard backdrop != nil || logo != nil else { return nil }
+        }
+    }
+
+    struct ShelfArtwork: Sendable {
+        private let owner: UUID?
+        private var films = [ShelfFilm]()
+
+        init(owner: UUID? = nil) { self.owner = owner }
+
+        mutating func record(_ items: [MediaItem], profile: UUID) {
+            guard profile == owner else { return }
+            let current = items.prefix(18).compactMap(ShelfFilm.init)
+            guard !current.isEmpty else { return }
+            var seen = Set<String>()
+            films = Array((current + films).filter { seen.insert($0.id).inserted }.prefix(36))
+        }
+
+        func snapshot(for profile: UUID) -> [ShelfFilm] { owner == profile ? films : [] }
+    }
 
     func metadata(resolved: [String: Int], cache: ForYouSpotlightCache, now: Date = .now,
                   lookup: @Sendable (String) async -> Data?) async -> [RecsSpotlightMetadata] {
@@ -95,13 +134,20 @@ struct ForYouSpotlight: Sendable {
             add(row.mediaItem)
         }
 
+        let existingCount = order.count
+        var shelves = [TitleID: ShelfFilm]()
+        for film in shelfArt {
+            guard let id = identities.title(film.id, type: .movie), shelves[id] == nil else { continue }
+            include(id)
+            if seen.contains(id) { shelves[id] = film }
+        }
         var output = [RecsSpotlightMetadata]()
         var remainingBytes = 1_024 * 1_024
         for (index, id) in order.enumerated() {
             guard !Task.isCancelled else { return [] }
             let item = items[id]
             var details: ForYouSpotlightCache.Details?
-            if index < Self.lookupLimit, remainingBytes > 0, let key = cache.key(for: id),
+            if index < existingCount, index < Self.lookupLimit, remainingBytes > 0, let key = cache.key(for: id),
                let data = await lookup(key) {
                 guard !Task.isCancelled else { return [] }
                 remainingBytes -= data.count
@@ -110,11 +156,15 @@ struct ForYouSpotlight: Sendable {
                    value.id == id.tmdb { details = value }
             }
             let imdb = item.flatMap { RecsMedia(id: $0.id, kind: id.kind).imdb }
+            let film = shelves[id]
             let poster = Self.publicArt(item?.poster, role: "poster", imdb: imdb)
                 ?? Self.publicArt(TMDBImage.poster(details?.poster_path))
+                ?? film?.poster
             let backdrop = Self.publicArt(item?.background, role: "background", imdb: imdb)
                 ?? Self.publicArt(TMDBImage.backdrop(details?.backdrop_path))
+                ?? film?.backdrop
             let logo = Self.publicArt(cache.logo(in: details)) ?? Self.publicArt(item?.logo, role: "logo", imdb: imdb)
+                ?? film?.logo
             let episodes = id.kind == .tv ? Self.episodes(item?.videos ?? [], for: id, imdb: imdb,
                 identities: identities, details: details, now: now) : []
             guard poster != nil || backdrop != nil || logo != nil || !episodes.isEmpty else { continue }

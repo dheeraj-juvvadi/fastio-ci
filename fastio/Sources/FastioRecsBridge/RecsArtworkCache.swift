@@ -86,10 +86,19 @@ public struct RecsArtworkCache: RecommendationArtwork {
 
         var sizes: [String] {
             switch self {
-            case .poster: ["w342", "w500", "w780", "w185", "original"]
+            case .poster: ["w342", "w500", "w780", "w185", "original", "w1280", "w154", "w92"]
             case .backdrop: ["w780", "w1280", "original", "w500", "w300"]
             case .logo: ["w300", "w780", "w500", "w342", "original"]
             case .cutout: []
+            }
+        }
+
+        var metahub: String? {
+            switch self {
+            case .poster: "poster"
+            case .backdrop: "background"
+            case .logo: "logo"
+            case .cutout: nil
             }
         }
     }
@@ -114,8 +123,24 @@ public struct RecsArtworkCache: RecommendationArtwork {
         return String(file)
     }
 
+    /// Home requests a display-sized image. A catalogue can advertise a
+    /// different size of the same file. Match only the exact public format.
+    private static func metahubFile(_ key: String) -> (role: String, imdb: String)? {
+        let base = "https://images.metahub.space/"
+        guard key.utf8.count <= 160, key.hasPrefix(base) else { return nil }
+        let parts = key.dropFirst(base.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 4, ["poster", "background", "logo"].contains(String(parts[0])),
+              ["small", "medium", "large"].contains(String(parts[1])), parts[3] == "img",
+              parts[2].hasPrefix("tt"), (3...64).contains(parts[2].utf8.count),
+              parts[2].dropFirst(2).utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return (String(parts[0]), String(parts[2]))
+    }
+
     private static func sameArtwork(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
+        if let left = metahubFile(a), let right = metahubFile(b) {
+            return left.role == right.role && left.imdb == right.imdb
+        }
         guard let file = tmdbFile(a) else { return false }
         return file == tmdbFile(b)
     }
@@ -135,6 +160,11 @@ public struct RecsArtworkCache: RecommendationArtwork {
             var candidates = [value]
             if let file = Self.tmdbFile(value) {
                 candidates += role.sizes.map { "https://image.tmdb.org/t/p/\($0)/\(file)" }
+            } else if let file = Self.metahubFile(value) {
+                guard file.role == role.metahub else { continue }
+                candidates += ["medium", "large", "small"].map {
+                    "https://images.metahub.space/\(file.role)/\($0)/\(file.imdb)/img"
+                }
             }
             for candidate in candidates where seen.insert(candidate).inserted {
                 guard Self.validKey(candidate, allowFile: role == .cutout),
@@ -193,8 +223,8 @@ public struct RecsArtworkCache: RecommendationArtwork {
             return value
         }
         func feature(_ card: RecsPage.Card) -> RecsPage.Card? {
-            guard let poster = present(card.poster, .image) else { return nil }
-            let backdrop = present(card.backdrop, .image)
+            guard let poster = resolve([card.poster], as: .poster) else { return nil }
+            let backdrop = resolve([card.backdrop], as: .backdrop, excluding: [poster])
             let excluded = [poster, backdrop].compactMap { $0 }
             let logo = resolve([card.logo], as: .logo, excluding: excluded)
             let cutout = card.template == "anime-of-the-week"

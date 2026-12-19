@@ -46,6 +46,8 @@ actor ImagePipeline {
 
     private var memory = DecodedArtworkCache()
     private var decodedEpoch: UInt64 = 0
+    /// A decoded-memory purge never invalidates a visible, uncached read.
+    private var diskEpoch: UInt64 = 0
     private var suspended = false
     private var expiry: Task<Void, Never>?
     private var pressure: (any DispatchSourceMemoryPressure)?
@@ -64,6 +66,8 @@ actor ImagePipeline {
 
     private let byteLoads = ArtworkRequests<Bytes>()
     private let decodedLoads = ArtworkRequests<CGImageBox>()
+    // Never join a network-capable request, or retain a decoded disk result.
+    private let diskLoads = ArtworkRequests<CGImageBox>(parallelism: 3)
     private var generation = 0
     private var didTrimDisk = false
 
@@ -108,10 +112,16 @@ actor ImagePipeline {
         if includingHTTPMemory { httpCache?.removeAllCachedResponses() }
     }
 
-    func setBrowseSuspended(_ value: Bool) {
-        guard value != suspended else { return }
+    func setBrowseSuspended(_ value: Bool) async {
+        guard !Task.isCancelled, value != suspended else { return }
         suspended = value
-        if value { purgeDecoded(includingHTTPMemory: true) }
+        if value {
+            purgeDecoded(includingHTTPMemory: true)
+            diskEpoch &+= 1
+        }
+        // A returning shelf can ask for artwork before the resume reaches
+        // this actor. Expand capacity without cancelling that same read.
+        await diskLoads.advance(to: diskEpoch, suspended: value)
     }
 
     func profileChanged() async {
@@ -125,11 +135,13 @@ actor ImagePipeline {
     private func reset(clearDisk: Bool) async {
         let previous = generation
         generation &+= 1
+        diskEpoch &+= 1
         purgeDecoded(includingHTTPMemory: true)
         if clearDisk && usesPublicDisk && !offlineOnly {
             try? FileManager.default.removeItem(at: directory)
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
+        await diskLoads.advance(to: diskEpoch, suspended: suspended)
         await decodedLoads.cancel(generation: previous)
         await byteLoads.cancel(generation: previous)
     }
@@ -139,7 +151,7 @@ actor ImagePipeline {
         let pixel = Self.pixelSize(for: targetSize, scale: scale)
         let sizedURL = usesPublicDisk ? ImageURLSizer.rewrite(url: url, pixelWidth: pixel) : url
         if offlineOnly {
-            return diskArtwork(for: sizedURL, targetSize: targetSize, scale: scale)
+            return await diskArtwork(for: sizedURL, targetSize: targetSize, scale: scale)
         }
         if usesPublicDisk { ensureTrimScheduled() }
         let key = Self.cacheKey(url: sizedURL, pixel: pixel)
@@ -169,9 +181,23 @@ actor ImagePipeline {
 
     /// Recommendations and playback read only encoded files. In particular,
     /// a concurrent ordinary request never lends these callers a network job.
-    func diskArtwork(for url: URL, targetSize: CGSize, scale: CGFloat) -> CGImageBox? {
+    func diskArtwork(for url: URL, targetSize: CGSize, scale: CGFloat) async -> CGImageBox? {
         guard usesPublicDisk, !Task.isCancelled else { return nil }
         let pixel = Self.pixelSize(for: targetSize, scale: scale)
+        let version = generation
+        let epoch = diskEpoch
+        let folder = directory
+        let key = Self.cacheKey(url: url, pixel: pixel)
+        let result = await diskLoads.run(key: key, generation: version, epoch: epoch,
+                                         suspended: suspended, large: pixel > Self.fallbackMaxPixel) {
+            Self.readArtwork(for: url, pixel: pixel, directory: folder)
+        }
+        guard !Task.isCancelled, version == generation, epoch == diskEpoch else { return nil }
+        return result
+    }
+
+    private static func readArtwork(for url: URL, pixel: CGFloat, directory: URL) -> CGImageBox? {
+        guard !Task.isCancelled else { return nil }
         let file = directory.appendingPathComponent(Self.hash(url.absoluteString))
         if let data = Self.localBytes(at: file), !Task.isCancelled,
            let exact = Self.decodeArtwork(data: data, maxPixel: pixel) {
@@ -357,9 +383,17 @@ actor ImagePipeline {
         "\(url.absoluteString)|\(Int(pixel))"
     }
 
+    private static let hex = Array("0123456789abcdef".utf8)
+
     private static func hash(_ string: String) -> String {
         let digest = SHA256.hash(data: Data(string.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(hex[Int(byte >> 4)])
+            bytes.append(hex[Int(byte & 15)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private static func trimDisk(at directory: URL) {
@@ -390,16 +424,43 @@ actor ImagePipeline {
 
 // Each waiter can leave immediately while other views keep sharing the same
 // operation. A cancelled generation's late completion cannot evict its successor.
-private actor ArtworkRequests<Value: Sendable> {
+actor ArtworkRequests<Value: Sendable> {
     private struct Key: Hashable { let value: String; let generation: Int }
     private struct Job {
         let id: UUID
-        let task: Task<Void, Never>
+        var task: Task<Void, Never>?
         var waiters: [UUID: CheckedContinuation<Value?, Never>]
     }
+    private struct Pending {
+        let key: Key
+        let id: UUID
+        let priority: TaskPriority
+        let large: Bool
+        let operation: @Sendable () async -> Value?
+    }
     private var jobs: [Key: Job] = [:]
+    private let parallelism: Int?
+    private var epoch: UInt64 = 0
+    private var suspended = false
+    private var limit = 0
+    private var running = 0
+    private var largeRunning = false
+    private var pending: [Pending] = []
 
-    func run(key value: String, generation: Int, operation: @escaping @Sendable () async -> Value?) async -> Value? {
+    /// Ordinary byte and decode requests use the original immediate path.
+    /// Only a bounded collection queues work, without a Task per queued key.
+    init(parallelism: Int? = nil) {
+        self.parallelism = parallelism.map { max(1, $0) }
+        limit = self.parallelism ?? 0
+    }
+
+    func run(key value: String, generation: Int, epoch: UInt64 = 0, suspended: Bool = false,
+             large: Bool = false, operation: @escaping @Sendable () async -> Value?) async -> Value? {
+        if parallelism != nil {
+            // Actor hops may arrive out of order on a hide, show or profile change.
+            advance(to: epoch, suspended: suspended)
+            guard epoch == self.epoch else { return nil }
+        }
         let key = Key(value: value, generation: generation)
         let waiter = UUID()
         let result: Value? = await withTaskCancellationHandler {
@@ -410,10 +471,20 @@ private actor ArtworkRequests<Value: Sendable> {
                     return
                 }
                 let id = UUID()
+                if parallelism != nil {
+                    jobs[key] = Job(id: id, task: nil, waiters: [waiter: continuation])
+                    let priority = Task.currentPriority
+                    let work = Pending(key: key, id: id, priority: priority, large: large, operation: operation)
+                    // Preserve arrival order for equal priorities. An expensive
+                    // backdrop must leave room for the visible logos and posters.
+                    let slot = pending.firstIndex { $0.priority.rawValue < priority.rawValue } ?? pending.endIndex
+                    pending.insert(work, at: slot)
+                    startAvailable()
+                    return
+                }
                 let task = Task {
                     let result = await operation()
-                    guard jobs[key]?.id == id, let job = jobs.removeValue(forKey: key) else { return }
-                    for waiting in job.waiters.values { waiting.resume(returning: result) }
+                    finish(key, id: id, result: result)
                 }
                 jobs[key] = Job(id: id, task: task, waiters: [waiter: continuation])
             }
@@ -423,16 +494,69 @@ private actor ArtworkRequests<Value: Sendable> {
         return Task.isCancelled ? nil : result
     }
 
+    private func startAvailable() {
+        while running < limit, let slot = pending.firstIndex(where: { !$0.large || !largeRunning }) {
+            let work = pending.remove(at: slot)
+            running += 1
+            if work.large { largeRunning = true }
+            let priority = suspended ? TaskPriority.utility : work.priority
+            jobs[work.key]?.task = Task.detached(priority: priority) { [weak self] in
+                let value = Task.isCancelled ? nil : await work.operation()
+                await self?.completed(work, result: value)
+            }
+        }
+    }
+
+    private func completed(_ work: Pending, result: Value?) {
+        // ImageIO can finish a synchronous decode after cancellation. Its
+        // slot remains occupied until then, including across epoch changes.
+        running -= 1
+        if work.large { largeRunning = false }
+        finish(work.key, id: work.id, result: result)
+        startAvailable()
+    }
+
+    private func finish(_ key: Key, id: UUID, result: Value?) {
+        guard jobs[key]?.id == id, let job = jobs.removeValue(forKey: key) else { return }
+        for waiting in job.waiters.values { waiting.resume(returning: result) }
+    }
+
     private func leave(_ key: Key, waiter: UUID) {
         guard let continuation = jobs[key]?.waiters.removeValue(forKey: waiter) else { return }
         continuation.resume(returning: nil)
-        if jobs[key]?.waiters.isEmpty == true { jobs.removeValue(forKey: key)?.task.cancel() }
+        guard jobs[key]?.waiters.isEmpty == true, let job = jobs.removeValue(forKey: key) else { return }
+        if let task = job.task { task.cancel() }
+        else { pending.removeAll { $0.id == job.id } }
+    }
+
+    func advance(to next: UInt64, suspended: Bool) {
+        guard let parallelism, next >= epoch else { return }
+        if next == epoch {
+            // A hide always advances the epoch. A late pre-resume request
+            // cannot reduce capacity again after this generation resumed.
+            if self.suspended && !suspended {
+                self.suspended = false
+                limit = parallelism
+                startAvailable()
+            }
+            return
+        }
+        epoch = next
+        self.suspended = suspended
+        limit = suspended ? 1 : parallelism
+        pending.removeAll()
+        for job in jobs.values {
+            job.task?.cancel()
+            for waiting in job.waiters.values { waiting.resume(returning: nil) }
+        }
+        jobs.removeAll()
     }
 
     func cancel(generation: Int) {
+        if parallelism != nil { pending.removeAll { $0.key.generation == generation } }
         for key in Array(jobs.keys) where key.generation == generation {
             guard let job = jobs.removeValue(forKey: key) else { continue }
-            job.task.cancel()
+            job.task?.cancel()
             for waiting in job.waiters.values { waiting.resume(returning: nil) }
         }
     }

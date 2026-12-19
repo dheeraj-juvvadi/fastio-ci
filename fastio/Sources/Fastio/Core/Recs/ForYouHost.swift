@@ -31,6 +31,7 @@ final class ForYouHost {
     @ObservationIgnored private var subscriptions = Set<AnyCancellable>()
     @ObservationIgnored private var profile: String?
     @ObservationIgnored private var resolvedIDs: [String: Int] = [:]
+    @ObservationIgnored private var shelfArtwork = ForYouSpotlight.ShelfArtwork()
     @ObservationIgnored private var session = ""
     @ObservationIgnored private var playerActive = false
     @ObservationIgnored private var livePlayers = Set<ObjectIdentifier>()
@@ -89,6 +90,7 @@ final class ForYouHost {
         guard next != profile else { return }
         profile = next
         resolvedIDs = [:]
+        shelfArtwork = ForYouSpotlight.ShelfArtwork(owner: id)
         session = UUID().uuidString
         lastSelection = nil
         if page != nil { page = nil }
@@ -129,6 +131,11 @@ final class ForYouHost {
 
     private func publish(_ new: RecsPage?) {
         if new != page { page = new }
+    }
+
+    func rememberShelfArtwork(_ items: [MediaItem], profile owner: UUID) {
+        guard enabled, !playing, profile == owner.uuidString.lowercased() else { return }
+        shelfArtwork.record(items, profile: owner)
     }
 
     func livePlayback(_ player: AnyObject, active: Bool) {
@@ -198,7 +205,7 @@ final class ForYouHost {
                 library: LibraryStore.fileURL == ProfileLibraryStorage.file("library", profileID: owner)
                     ? LibraryStore.shared.items : [],
                 recent: WatchHistory.shared.fileURL == history ? WatchHistory.shared.entries : [],
-                page: page)
+                page: page, shelfArt: shelfArtwork.snapshot(for: owner))
             let artwork = ForYouSpotlightCache(settings: EnrichmentStore.shared.settings)
             let prepare = Task.detached(priority: .background) { [resolvedIDs = self.resolvedIDs] in
                 await snapshot.metadata(resolved: resolvedIDs, cache: artwork) { key in
