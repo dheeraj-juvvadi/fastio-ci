@@ -216,6 +216,9 @@ private struct ContinueWatchingCard: View {
             Button("Start over") { onPlay?(entry, true) }
             Button("Go to details") { onOpen?(mediaItem) }
         }
+        .onDisappear { if hovering { hovering = false } }
+        .modifier(HomeCardLifetime(axis: .horizontal, focused: focused || askingResume))
+        .environment(\.customPosterSurface, .continueWatching)
     }
 
     private var unaired: Bool {

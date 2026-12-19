@@ -16,6 +16,7 @@ struct StatsScreen: View {
     @State private var path = NavigationPath()
     @State private var sourceRequest: StatsSourceRequest?
     @State private var scrollMemory = BrowseScrollMemory()
+    @State private var report: (request: ViewingReportRequest, stats: ViewingStats)?
     @State private var skylineGrown = false
     @Environment(\.mountsBrowseContent) private var mountsBrowseContent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -37,7 +38,11 @@ struct StatsScreen: View {
             }
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
-        .onChange(of: period) { _, _ in selected = nil }
+        .onChange(of: period) { _, _ in if selected != nil { selected = nil } }
+        .onChange(of: ledger.profileID) { _, _ in
+            if report != nil { report = nil }
+            scrollMemory.reset()
+        }
         .sheet(item: $sourceRequest) { request in
             AnyView(StreamListView(item: settings.home.seriesMetadata[request.entry.itemID] ?? request.entry.mediaItem,
                                    video: request.entry.isEpisode ? Video(id: request.entry.id,
@@ -46,13 +51,28 @@ struct StatsScreen: View {
         }
     }
 
+    private var reportRequest: ViewingReportRequest? {
+        guard ledger.document != nil else { return nil }
+        return ViewingReportRequest(profile: ledger.profileID, revision: ledger.revision,
+                                    period: period, day: calendar.startOfDay(for: Date()))
+    }
+
     private var statsScroll: some View {
-        // Measure only the mounted scroll area. Resizing can relayout the
-        // same projections without writing geometry back to the tab owner.
-        let stats = ledger.document.map { ViewingStats.make(period: period, document: $0) }
-        let unfinished = UnfinishedTitle.list(history.continueWatching)
+        let request = reportRequest
+        let stats = report?.request == request ? report?.stats : nil
+        let unfinished = request == nil || stats != nil ? UnfinishedTitle.list(history.continueWatching) : []
         return GeometryReader { geometry in
             recapScroll(stats, unfinished: unfinished, viewport: StatsViewport(width: geometry.size.width))
+        }
+        .task(id: request) {
+            guard let request else {
+                if report != nil { report = nil }
+                return
+            }
+            guard report?.request != request, let document = ledger.document, request == reportRequest,
+                  let result = await request.project(document, calendar: calendar),
+                  !Task.isCancelled, request == reportRequest else { return }
+            report = (request, result)
         }
     }
 
@@ -64,12 +84,12 @@ struct StatsScreen: View {
                     Text("Your viewing record could not be read. The file was left untouched and nothing is being counted.")
                         .jbs(15).foregroundStyle(Theme.ink2).frame(maxWidth: 520, alignment: .leading)
                 } else if let stats {
-                    if stats.seconds > 0 { recap(stats, in: viewport) } else { empty(stats) }
+                    if stats.seconds > 0 { AnyView(recap(stats, in: viewport)) } else { AnyView(empty(stats)) }
                 }
-                if !unfinished.isEmpty { unfinishedSection(unfinished) }
+                if !unfinished.isEmpty { AnyView(unfinishedSection(unfinished)) }
                 if let stats, stats.seconds > 0 {
-                    titlesSection(stats)
-                    if !stats.isSparse { hoursSection(stats) }
+                    AnyView(titlesSection(stats))
+                    if !stats.isSparse { AnyView(hoursSection(stats)) }
                 }
             }
             .padding(.leading, HeroMetrics.leading)

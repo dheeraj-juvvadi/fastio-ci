@@ -385,8 +385,8 @@ final class DownloadManager: ObservableObject {
         NSWorkspace.shared.open(rootURL)
     }
 
-    var storageBytes: Int64 {
-        items.reduce(0) { $0 + fileSize($1) }
+    var storageRequest: DownloadStorageRequest {
+        DownloadStorageRequest(folder: rootURL, files: items.map(DownloadStorageRequest.File.init))
     }
 
     // MARK: Queue
@@ -828,8 +828,7 @@ final class DownloadManager: ObservableObject {
 
     /// Bytes on disk for an item: partial file first, then the finished one.
     private func fileSize(_ item: DownloadItem) -> Int64 {
-        let part = size(of: partURL(item))
-        return item.state == .completed ? size(of: fileURL(item)) : max(part, ParallelFileTransfer.retainedBytes(partURL(item)))
+        DownloadStorageRequest.File(item).bytes(in: rootURL)
     }
 
     private func size(of url: URL) -> Int64 {

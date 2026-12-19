@@ -157,6 +157,7 @@ struct SettingsLedgerPreview: View {
     @ObservedObject private var auth = AuthStore.shared
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var darkScene = false
+    @State private var measuredStorage: (request: DownloadStorageRequest, bytes: Int64)?
     @ObservedObject private var library = LibraryStore.shared
 
     var body: some View {
@@ -174,15 +175,29 @@ struct SettingsLedgerPreview: View {
                     fact("Active profile", settings.activeProfile?.name ?? "None")
                     fact("Addons", "\(addons.addons.count(where: { $0.enabled })) enabled")
                 case .system:
+                    let request = downloads.storageRequest
                     heading("On this Mac")
                     fact("Downloads", "\(downloads.items.count) items")
-                    fact("Download storage", DownloadFormat.bytes(downloads.storageBytes))
+                    fact("Download storage", storageLabel(request))
+                        .task(id: request) {
+                            guard let bytes = await request.measure(), !Task.isCancelled,
+                                  downloads.storageRequest == request else { return }
+                            if measuredStorage?.request != request || measuredStorage?.bytes != bytes {
+                                measuredStorage = (request, bytes)
+                            }
+                        }
                     fact("VOD cache budget", playback.settings.vodCacheEnabled ? "\(playback.settings.vodCacheSizeMB) MB" : "Off")
                     fact("Profiles", "\(settings.profiles.count)")
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func storageLabel(_ request: DownloadStorageRequest) -> String {
+        if request.files.isEmpty { return DownloadFormat.bytes(0) }
+        guard let measuredStorage, measuredStorage.request == request else { return "Measuring…" }
+        return DownloadFormat.bytes(measuredStorage.bytes)
     }
 
     private var playbackPreview: some View {

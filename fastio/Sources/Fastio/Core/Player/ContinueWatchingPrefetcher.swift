@@ -12,24 +12,43 @@ import Foundation
 final class ContinueWatchingPrefetcher {
     static let shared = ContinueWatchingPrefetcher()
 
+    /// Poster and title updates can republish history several times while
+    /// the user stays on Home. Only a changed playback target needs bytes.
+    struct Target: Equatable {
+        let key: String
+        let seconds: Double
+
+        static func leading(_ entries: [WatchHistoryEntry]) -> [Self] {
+            entries.prefix(2).compactMap { entry in
+                guard entry.durationSeconds > 0, entry.positionSeconds.isFinite else { return nil }
+                return Self(key: WatchHistory.key(itemID: entry.itemID, season: entry.season, episode: entry.episode),
+                            seconds: entry.positionSeconds)
+            }
+        }
+    }
+
+    private var requested: (PlaybackSourceAttempt.Scope, [Target])?
     private var task: Task<Void, Never>?
 
     private init() {}
 
     func prefetch(_ entries: [WatchHistoryEntry]) {
-        task?.cancel()
-        let rows = Array(entries.prefix(2))
-        guard !rows.isEmpty else { return }
-        let account = DebridResolveKey.account(Settings.shared.debrid.torboxAPIKey)
+        let rows = Target.leading(entries)
+        guard !rows.isEmpty else {
+            task?.cancel()
+            task = nil
+            requested = nil
+            return
+        }
         let scope = PlaybackSourceAttempt.Scope.current
+        guard requested?.0 != scope || requested?.1 != rows else { return }
+        requested = (scope, rows)
+        task?.cancel()
+        let account = scope.resolverAccount
         task = Task {
             for entry in rows {
-                guard !Task.isCancelled, entry.durationSeconds > 0 else { continue }
-                let key = WatchHistory.key(
-                    itemID: entry.itemID,
-                    season: entry.season,
-                    episode: entry.episode
-                )
+                guard !Task.isCancelled, PlaybackSourceAttempt.Scope.current == scope else { return }
+                let key = entry.key
                 guard let link = await DebridLinkCache.shared.entry(forPlaybackKey: key, account: account),
                       Date().timeIntervalSince(link.mintedAt) < DebridLinkCache.linkLifetime
                 else { continue }
@@ -42,7 +61,7 @@ final class ContinueWatchingPrefetcher {
                    await daemon.prefetch(
                        key: cacheKey,
                        url: link.url,
-                       at: entry.positionSeconds,
+                       at: entry.seconds,
                        bytes: 2 * 1024 * 1024
                    ) {
                     continue
@@ -51,7 +70,7 @@ final class ContinueWatchingPrefetcher {
                       !RejectedPlaybackSources.shared.excludes(Stream(url: link.url), scope: scope) else { return }
                 await NvpControl.shared.prefetchURL(
                     link.url,
-                    seconds: entry.positionSeconds
+                    seconds: entry.seconds
                 )
             }
         }

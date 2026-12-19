@@ -170,7 +170,10 @@ public enum WatchHistoryChange: Sendable {
 public final class WatchHistory: ObservableObject {
     public static let shared = WatchHistory()
 
-    @Published public private(set) var entries: [WatchHistoryEntry] = []
+    @Published public private(set) var entries: [WatchHistoryEntry] = [] {
+        didSet { resumeSnapshot = nil }
+    }
+    private var resumeSnapshot: ContinueWatchingProjection?
 
     /// The single file this profile's rows are written to. `Settings` points
     /// this at `history/<uuid>.json` on activation; the legacy global path is
@@ -461,6 +464,18 @@ public final class WatchHistory: ObservableObject {
     /// then a synthesized "Next Up" card for series whose latest episode is done.
     public var continueWatching: [WatchHistoryEntry] {
         homeContinueWatching(preferences: Settings.shared.home)
+    }
+
+    /// A single current snapshot serves Home, Library and the app menu.
+    /// History changes (including a profile replacement) discard it, and
+    /// a future episode release can invalidate it without a history write.
+    func homeContinueWatching(preferences: HomePreferences, now: Date = Date()) -> [WatchHistoryEntry] {
+        if let resumeSnapshot, resumeSnapshot.applies(to: preferences, at: now) {
+            return resumeSnapshot.rows
+        }
+        let next = projectContinueWatching(preferences: preferences, now: now)
+        resumeSnapshot = next
+        return next.rows
     }
 
     // MARK: Series continuity

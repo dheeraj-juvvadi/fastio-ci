@@ -897,30 +897,7 @@ private struct LiveTVGuideGrid: View {
                                  accent: NSColor(Theme.lamp), shift: $shift)
                     .frame(width: width, height: Self.rulerHeight + 1)
             }
-            switch state {
-            // Retain the scroll host and its focus during filtering and source changes.
-            case .rows, .filtering, .unavailable, .loading:
-                LiveTVChannelList(rows: rows, guide: guide, favorites: favorites, playingID: playingID,
-                                  now: now, column: column, timeline: timeline, window: window,
-                                  hasGuide: hasGuide, probe: probe, rowLimit: rowLimit, resetKey: resetKey,
-                                  isFiltering: state == .filtering,
-                                  play: play, toggleFavorite: toggleFavorite)
-                    .frame(width: size.width, height: size.rowsHeight)
-                    .accessibilityHidden(state != .rows)
-                    .allowsHitTesting(state == .rows)
-                    .overlay(alignment: .topLeading) {
-                        if state == .loading {
-                            LiveTVLoadingRows(column: column)
-                                .frame(width: width, height: min(viewport, 6 * Self.rowHeight))
-                                .allowsHitTesting(false)
-                                .transition(.identity)
-                        }
-                    }
-            case .empty(let message):
-                Text(message).font(FFont.body).foregroundStyle(Theme.ink2)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 16)
-                Spacer(minLength: 0)
-            }
+            document(now: now, window: window, column: column, timeline: timeline, hasGuide: hasGuide)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .overlay(alignment: .topLeading) {
@@ -935,6 +912,36 @@ private struct LiveTVGuideGrid: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(verbatim: NSLocalizedString("Programme guide", comment: "Live TV guide")))
+    }
+
+    /// The first layout measures the ruler and reserves the final viewport.
+    /// Create the native scroll view only once it has a document to draw.
+    /// Loading, filtering and tuning keep that same scroll view and its focus.
+    private func document(now: Date, window: LiveTVGuideWindow, column: CGFloat,
+                          timeline: CGFloat, hasGuide: Bool) -> AnyView {
+        if case .empty(let message) = state {
+            return AnyView(Text(message).font(FFont.body).foregroundStyle(Theme.ink2)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 16))
+        }
+        guard rowLimit > 0 else {
+            return AnyView(Color.clear.frame(width: width, height: viewport)
+                .allowsHitTesting(false).accessibilityHidden(true))
+        }
+        return AnyView(LiveTVChannelList(rows: rows, guide: guide, favorites: favorites, playingID: playingID,
+                          now: now, column: column, timeline: timeline, window: window,
+                          hasGuide: hasGuide, probe: probe, rowLimit: rowLimit, resetKey: resetKey,
+                          isFiltering: state == .filtering, play: play, toggleFavorite: toggleFavorite)
+            .frame(width: width, height: viewport)
+            .accessibilityHidden(state != .rows)
+            .allowsHitTesting(state == .rows)
+            .overlay(alignment: .topLeading) {
+                if state == .loading {
+                    LiveTVLoadingRows(column: column)
+                        .frame(width: width, height: min(viewport, 6 * Self.rowHeight))
+                        .allowsHitTesting(false)
+                        .transition(.identity)
+                }
+            })
     }
 }
 

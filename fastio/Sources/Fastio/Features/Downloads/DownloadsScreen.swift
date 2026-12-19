@@ -18,6 +18,7 @@ struct DownloadsScreen: View {
     @State private var scrollMemory = BrowseScrollMemory()
 
     var body: some View {
+        let request = mountsBrowseContent ? manager.storageRequest : nil
         Group {
             if embeddedPage {
                 content(width: settingsWidth)
@@ -55,9 +56,12 @@ struct DownloadsScreen: View {
         .foregroundStyle(Theme.ink)
         .font(FFont.body)
         .artContext(false)
-        .task(id: structure) {
-            storageBytes = manager.storageBytes
-            sampledBytes = receivedTotal
+        .task(id: request) {
+            guard let request, let measured = await request.measure(),
+                  !Task.isCancelled, request == manager.storageRequest else { return }
+            if storageBytes != measured { storageBytes = measured }
+            let received = receivedTotal
+            if sampledBytes != received { sampledBytes = received }
         }
         .sheet(item: $details) { item in
             AnyView(DetailSheetPage { NavigationStack { DetailScreen(item: item) } }
@@ -75,6 +79,8 @@ struct DownloadsScreen: View {
         }
         .onChange(of: manager.profileID) { _, _ in
             scrollMemory.reset()
+            if storageBytes != 0 { storageBytes = 0 }
+            if sampledBytes != 0 { sampledBytes = 0 }
             details = nil
             confirmationID = nil
         }
@@ -660,6 +666,10 @@ struct DownloadRowSample: Equatable {
 /// Where downloads stand on the disk they live on: Fastio's share, what else is
 /// there, and what is free. Every figure is read from the volume.
 private struct DiskMeter: View {
+    private struct Sample: Equatable {
+        let folder: URL
+        let bucket: Int64
+    }
     let folder: URL
     let used: Int64
     let path: String
@@ -695,10 +705,11 @@ private struct DiskMeter: View {
             Label(path, systemImage: "folder").jbs(12).foregroundStyle(Theme.ink2)
                 .lineLimit(1).truncationMode(.middle).help(path)
         }
-        .task(id: used / 50_000_000) {
-            let values = try? folder.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
-            total = Int64(values?.volumeTotalCapacity ?? 0)
-            free = values?.volumeAvailableCapacityForImportantUsage ?? 0
+        .task(id: Sample(folder: folder, bucket: used / 50_000_000)) {
+            let capacity = await DownloadStorageRequest.capacity(of: folder)
+            guard !Task.isCancelled else { return }
+            if total != capacity.total { total = capacity.total }
+            if free != capacity.free { free = capacity.free }
         }
     }
 }

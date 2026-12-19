@@ -203,6 +203,25 @@ struct ViewingStats: Equatable, Sendable {
     }
 }
 
+/// A complete month or year may include many thousands of viewing slices.
+/// Keep the input snapshot off the SwiftUI view graph and compute it once.
+struct ViewingReportRequest: Equatable, Sendable {
+    let profile: UUID?
+    let revision: UInt64
+    let period: StatsPeriod
+    let day: Date
+
+    func project(_ document: ViewingDocument, calendar: Calendar) async -> ViewingStats? {
+        guard !Task.isCancelled else { return nil }
+        let calculation = Task.detached(priority: .userInitiated) { () -> ViewingStats? in
+            guard !Task.isCancelled else { return nil }
+            return ViewingStats.make(period: period, document: document, now: day, calendar: calendar)
+        }
+        let result = await withTaskCancellationHandler { await calculation.value } onCancel: { calculation.cancel() }
+        return Task.isCancelled ? nil : result
+    }
+}
+
 /// What is unfinished now, from the history. No time is claimed as watched.
 struct UnfinishedTitle: Identifiable, Equatable {
     let entry: WatchHistoryEntry

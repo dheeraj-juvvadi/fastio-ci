@@ -50,11 +50,18 @@ struct HomeScreen: View {
     @State private var heroSelection = HomeHeroSelection()
     @State private var forYouMemory = HomeForYouMemory()
     @Environment(\.screenIsActive) private var screenIsActive
+    @Environment(\.mountsBrowseContent) private var mounted
+    @Environment(\.artworkIsVisible) private var tabVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Derived once per addon change instead of on every `body` pass (A6).
     @State private var sections: [HomeCatalogSection] = []
 
     private var padding: CGFloat { homeSectionHorizontalPadding(width) }
+    private var mayPrepare: Bool { mounted && (tabVisible ?? screenIsActive) && path.isEmpty }
+    private var resumeRequest: [WatchHistoryEntry]? {
+        guard mayPrepare, settings.home.showContinueWatching, !SnapshotHarness.isActive else { return nil }
+        return history.continueWatching
+    }
     /// `nil` entries means the hero is still loading; an empty result hides it
     /// so Keep watching moves up under the window chrome.
     private var heroVisible: Bool {
@@ -160,21 +167,18 @@ struct HomeScreen: View {
         }
         .task {
             if sections.isEmpty { sections = HomeCatalogSection.sections(from: settings) }
-            guard !SnapshotHarness.isActive else { return }
-            ContinueWatchingPrefetcher.shared.prefetch(history.continueWatching)
-            ContinueWatchingMetadata.shared.enrich(history.continueWatching)
         }
-        .task(id: heroKey) {
-            if settings.home.showHero {
+        .task(id: mayPrepare ? heroKey : nil) {
+            if mayPrepare, settings.home.showHero {
                 await heroLoader.load(sections: heroSections, fallback: sections, key: heroKey)
             }
         }
         .onChange(of: settings.addons) { _, _ in
             sections = HomeCatalogSection.sections(from: settings)
         }
-        .onChange(of: history.continueWatching) { _, rows in
-            guard !SnapshotHarness.isActive else { return }
-            ContinueWatchingPrefetcher.shared.prefetch(rows)
+        .onChange(of: resumeRequest, initial: true) { _, rows in
+            ContinueWatchingPrefetcher.shared.prefetch(rows ?? [])
+            guard let rows else { return }
             ContinueWatchingMetadata.shared.enrich(rows)
         }
         .onPreferenceChange(ScreenWidthKey.self) { width = $0 }

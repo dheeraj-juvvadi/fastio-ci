@@ -85,7 +85,10 @@ struct ViewingMeter {
 final class ViewingLedger: ObservableObject {
     static let shared = ViewingLedger()
 
-    @Published private(set) var document: ViewingDocument?
+    @Published private(set) var document: ViewingDocument? {
+        didSet { revision &+= 1 }
+    }
+    private(set) var revision: UInt64 = 0
     @Published private(set) var loadFailed = false
 
     private(set) var profileID: UUID?

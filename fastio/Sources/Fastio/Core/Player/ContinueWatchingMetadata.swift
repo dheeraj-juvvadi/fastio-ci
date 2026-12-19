@@ -12,26 +12,48 @@ final class ContinueWatchingMetadata {
     static let shared = ContinueWatchingMetadata()
 
     typealias MetaLoader = @MainActor (_ mediaType: String, _ itemID: String) async -> MediaItem?
+    struct Owner: Equatable {
+        let profile: UUID?
+        let account: String?
 
+        @MainActor static var current: Self {
+            Self(profile: Settings.shared.activeProfileID, account: AuthStore.shared.state.userId)
+        }
+    }
+
+    private let owner: @MainActor () -> Owner
+    private let currentHistory: @MainActor () -> WatchHistory
+    private var lastOwner: Owner?
     private var attempted: [String: Date] = [:]
     private let attemptWindow: TimeInterval = 10 * 60
 
-    private init() {}
+    init(owner: @escaping @MainActor () -> Owner = { .current },
+         history: @escaping @MainActor () -> WatchHistory = { .shared }) {
+        self.owner = owner
+        self.currentHistory = history
+    }
 
-    func enrich(_ entries: [WatchHistoryEntry], loader: MetaLoader? = nil) {
+    @discardableResult
+    func enrich(_ entries: [WatchHistoryEntry], loader: MetaLoader? = nil) -> Task<Void, Never>? {
+        let scope = owner()
+        if scope != lastOwner {
+            attempted.removeAll()
+            lastOwner = scope
+        }
         pruneAttempted()
         let pending = entries.filter { entry in
             Self.needsMetadata(entry) && attempted[entry.id] == nil
         }
-        guard !pending.isEmpty else { return }
+        guard !pending.isEmpty else { return nil }
         for entry in pending { attempted[entry.id] = Date() }
-        Task {
+        return Task {
             let load = loader ?? Self.loadAddonMeta
             for entry in pending {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, owner() == scope, lastOwner == scope else { return }
                 guard let meta = await load(entry.mediaType, entry.itemID) else { continue }
+                guard !Task.isCancelled, owner() == scope, lastOwner == scope else { return }
                 let patched = Self.patched(entry, with: meta)
-                WatchHistory.shared.applyMetadata(
+                currentHistory().applyMetadata(
                     itemID: patched.itemID, season: patched.season, episode: patched.episode,
                     title: patched.title, poster: patched.poster,
                     background: patched.background, still: patched.still)
@@ -78,11 +100,13 @@ final class ContinueWatchingMetadata {
     }
 
     static func loadAddonMeta(mediaType: String, itemID: String) async -> MediaItem? {
+        let scope = Owner.current
         let entryType = MediaType(rawValue: mediaType) ?? .movie
         let type = entryType == .series || entryType == .tv ? "series" : "movie"
         let candidates = DetailAddonCapability.candidates(
             settings: Settings.shared, resource: "meta", type: type, id: itemID)
         for addon in candidates {
+            guard !Task.isCancelled, Owner.current == scope else { return nil }
             guard let client = addon.makeClient() else { continue }
             if let response = try? await client.meta(type: type, id: itemID),
                let meta = response.meta {
