@@ -38,7 +38,7 @@ final class WindowSurfacePresentationTests: XCTestCase {
         let root = try XCTUnwrap(host.layer)
         let sink = SampleBufferFrameSink(width: 640, height: 360)
 
-        // copyDisplayedPixelBuffer() requires a paused renderer. The sink's
+        // displayedPixelBuffer() requires a paused renderer. The sink's
         // DisplayImmediately samples replace each other even at zero rate.
         let clock = CMClockGetHostTimeClock()
         var created: CMTimebase?
@@ -123,7 +123,7 @@ final class WindowSurfacePresentationTests: XCTestCase {
             if renderer.status == .failed { throw Failure("\(label) failed in AVFoundation.") }
             if submitted {
                 let mismatch: String? = autoreleasepool {
-                    guard let pixel = renderer.copyDisplayedPixelBuffer() else { return "no displayed image" }
+                    guard let pixel = renderer.displayedPixelBuffer() else { return "no displayed image" }
                     return difference(pixel, width: width, height: height, phase: phase)
                 }
                 guard let mismatch else { return }
