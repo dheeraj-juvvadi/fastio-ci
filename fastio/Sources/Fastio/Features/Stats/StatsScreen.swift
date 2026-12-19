@@ -14,7 +14,6 @@ struct StatsScreen: View {
     @State private var period: StatsPeriod
     @State private var selected: String?
     @State private var path = NavigationPath()
-    @State private var width: CGFloat = 1100
     @State private var sourceRequest: StatsSourceRequest?
     @State private var scrollMemory = BrowseScrollMemory()
     @State private var skylineGrown = false
@@ -26,8 +25,6 @@ struct StatsScreen: View {
         _period = State(initialValue: period)
         _selected = State(initialValue: selected)
     }
-
-    private var trailing: CGFloat { width + 76 < 1280 ? 32 : 48 }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -48,21 +45,24 @@ struct StatsScreen: View {
     }
 
     private var statsScroll: some View {
-        // Both projections traverse history. Share one result per mounted
-        // render without keeping either history projection on the tab owner.
+        // Measure only the mounted scroll area. Resizing can relayout the
+        // same projections without writing geometry back to the tab owner.
         let stats = ledger.document.map { ViewingStats.make(period: period, document: $0) }
         let unfinished = UnfinishedTitle.list(history.continueWatching)
-        return ScrollView {
+        return GeometryReader { geometry in
+            recapScroll(stats, unfinished: unfinished, viewport: StatsViewport(width: geometry.size.width))
+        }
+    }
+
+    private func recapScroll(_ stats: ViewingStats?, unfinished: [UnfinishedTitle], viewport: StatsViewport) -> some View {
+        ScrollView {
             VStack(alignment: .leading, spacing: 36) {
+                header(in: viewport)
                 if ledger.loadFailed {
-                    header(nil)
                     Text("Your viewing record could not be read. The file was left untouched and nothing is being counted.")
                         .jbs(15).foregroundStyle(Theme.ink2).frame(maxWidth: 520, alignment: .leading)
                 } else if let stats {
-                    header(stats)
-                    if stats.seconds > 0 { recap(stats) } else { empty(stats) }
-                } else {
-                    header(nil)
+                    if stats.seconds > 0 { recap(stats, in: viewport) } else { empty(stats) }
                 }
                 if !unfinished.isEmpty { unfinishedSection(unfinished) }
                 if let stats, stats.seconds > 0 {
@@ -71,22 +71,21 @@ struct StatsScreen: View {
                 }
             }
             .padding(.leading, HeroMetrics.leading)
-            .padding(.trailing, trailing)
+            .padding(.trailing, viewport.trailingInset)
             .padding(.top, 56)
             .padding(.bottom, 64)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .restoreBrowseScroll(scrollMemory)
         .scrollClipDisabled()
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
     // MARK: Header
 
-    private func header(_ stats: ViewingStats?) -> some View {
+    private func header(in viewport: StatsViewport) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            periodHeader
-            if width < 960 { tasteLinks }
+            periodHeader(in: viewport)
+            if !viewport.inlineTasteLinks { tasteLinks }
         }
     }
 
@@ -97,7 +96,7 @@ struct StatsScreen: View {
         }
     }
 
-    private var periodHeader: some View {
+    private func periodHeader(in viewport: StatsViewport) -> some View {
         HStack(alignment: .center, spacing: 16) {
             Text(period.title(calendar))
                 .jbs(34, .bold).tracking(-0.9)
@@ -111,7 +110,7 @@ struct StatsScreen: View {
                     .disabled(period.interval(calendar).end > Date())
             }
             Spacer(minLength: 16)
-            if width >= 960 { tasteLinks }
+            if viewport.inlineTasteLinks { tasteLinks }
             TextTabs(items: [(false, "Month"), (true, "Year")], selection: Binding(
                 get: { if case .year = period { true } else { false } },
                 set: { yearly in
@@ -132,12 +131,12 @@ struct StatsScreen: View {
 
     // MARK: Recap
 
-    private func recap(_ stats: ViewingStats) -> some View {
+    private func recap(_ stats: ViewingStats, in viewport: StatsViewport) -> some View {
         VStack(alignment: .leading, spacing: 24) {
             HStack(alignment: .lastTextBaseline, spacing: 40) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(ViewingStats.duration(stats.seconds))
-                        .jbs(width < 1000 ? 72 : 96, .bold).tracking(-3)
+                        .jbs(viewport.totalSize, .bold).tracking(-3)
                         .monospacedDigit()
                         .foregroundStyle(Theme.ink)
                         .contentTransition(.numericText())
@@ -270,6 +269,18 @@ struct StatsScreen: View {
         if let known = settings.home.seriesMetadata[title.id] { path.append(known); return }
         path.append(MediaItem(id: title.id, type: MediaType(rawValue: title.mediaType) ?? .movie,
                               name: title.name, poster: title.poster))
+    }
+}
+
+struct StatsViewport: Equatable {
+    let inlineTasteLinks: Bool
+    let totalSize: CGFloat
+    let trailingInset: CGFloat
+
+    init(width: CGFloat) {
+        inlineTasteLinks = width >= 960
+        totalSize = width < 1000 ? 72 : 96
+        trailingInset = width + 76 < 1280 ? 32 : 48
     }
 }
 

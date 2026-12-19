@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 import os
 
 struct IPTVSourceList: Codable, Equatable {
@@ -25,7 +26,7 @@ enum IPTVRetirement {
         }
     }
 
-    /// Waits for every retirement queued so far. Tests only.
+    /// Waits for every retirement queued so far.
     static func drain() async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in queue.async { done.resume() } }
     }
@@ -238,12 +239,14 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     private var pendingLineup = false
     private var guideURL: URL?
     private var guideReady = false
+    private var packing: Task<Void, Never>?
+    private var archive: LiveTVArchive?
     var selected: IPTVSource? { document.sources.first { $0.id == document.selected } }
     var favoriteIDs: Set<String> { document.selected.flatMap { document.favorites[$0] } ?? [] }
     /// Selecting a source clears the old index before SwiftUI starts its
     /// load task. An empty result is only meaningful after the task succeeds.
     var awaitingLineup: Bool {
-        channels.isEmpty && (loading || (loaded == nil && selected != nil && error == nil))
+        channels.isEmpty && (loading || archive != nil || (loaded == nil && selected != nil && error == nil))
     }
 
     init(profile: UUID, file: URL? = nil, client: IPTVProvider = .init(),
@@ -369,7 +372,68 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         invalidateLoads(pending: false)
     }
 
+    /// A quick return keeps the original index and scroll filters. Once a
+    /// large guide has been inactive for a while, keep its exact contents in
+    /// memory in a compressed form. Stream addresses never go to a file.
+    @discardableResult
+    func retireLargeLineup(after delay: Duration = .seconds(12),
+                           releaseRows: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
+        guard packing == nil, archive == nil, let source = loaded, source == document.selected,
+              !loading, !guideLoading, error == nil, guideError == nil,
+              guideURL == nil || guideReady, channels.count >= 5_000 else { return nil }
+        let run = generation
+        packing = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.packing = nil } }
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, self.valid(run), self.loaded == source, !self.loading, !self.guideLoading else { return }
+            let identity = self.channelIndex.id
+            let job = Task.detached(priority: .utility) { [index = self.channelIndex, guide = self.guide] in
+                try LiveTVArchive.pack(index: index, guide: guide)
+            }
+            let result = await withTaskCancellationHandler { try? await job.value } onCancel: { job.cancel() }
+            guard let result, self.valid(run), self.loaded == source, self.channelIndex.id == identity,
+                  !self.loading, !self.guideLoading else { return }
+            self.archive = result
+            releaseRows()
+            self.channelIndex = .empty
+            if !self.guide.schedules.isEmpty { self.guide = .init() }
+            await IPTVRetirement.drain()
+            guard self.valid(run), self.archive != nil else { return }
+            await Task.detached(priority: .utility) {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }.value
+        }
+        return packing
+    }
+
+    private func cancelPacking() {
+        packing?.cancel()
+        packing = nil
+    }
+
+    private func restore(_ value: LiveTVArchive, source: UUID) async -> Bool {
+        let run = UUID()
+        generation = run
+        update(\.loading, to: true)
+        defer { if run == generation { update(\.loading, to: false) } }
+        let job = Task.detached(priority: .userInitiated) { try value.unpack() }
+        let result = await withTaskCancellationHandler { try? await job.value } onCancel: { job.cancel() }
+        // A cancelled return should leave the saved data for a later visit.
+        guard valid(run), document.selected == source, loaded == source else { return false }
+        archive = nil
+        if let result {
+            channelIndex = result.index
+            if !result.guide.schedules.isEmpty { guide = result.guide }
+        } else {
+            // The provider remains authoritative if a local decode fails.
+            loaded = nil
+            guideReady = false
+        }
+        return true
+    }
+
     private func invalidateLoads(pending: Bool) {
+        cancelPacking()
         generation = UUID()
         pendingLineup = pending
         update(\.loading, to: pending)
@@ -380,6 +444,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         // Publish the new source and its loading state in the same turn.
         // Starting its task should not redraw the empty guide a second time.
         invalidateLoads(pending: document.selected != nil)
+        archive = nil
         loaded = nil
         guideURL = nil
         guideReady = false
@@ -394,6 +459,10 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
 
     func load(force: Bool = false) async {
         guard !Task.isCancelled, (force || !loading || pendingLineup), currentProfile() == profile, let source = selected else { return }
+        cancelPacking()
+        if let archive, loaded == source.id {
+            guard await restore(archive, source: source.id) else { return }
+        }
         pendingLineup = false
         if !force && loaded == source.id {
             if !guideReady && guideError == nil { await loadGuide() }
@@ -435,7 +504,8 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     }
 
     func loadGuide() async {
-        guard !Task.isCancelled, !loading, !guideLoading, currentProfile() == profile, let url = guideURL else { return }
+        guard !Task.isCancelled, archive == nil, !loading, !guideLoading, currentProfile() == profile, let url = guideURL else { return }
+        cancelPacking()
         let run = generation
         update(\.guideLoading, to: true)
         update(\.guideError, to: nil)
@@ -445,7 +515,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
             guard valid(run) else { return }
             let index = channelIndex, previous = guide, skippedCount = skipped
             let work = Task.detached(priority: .utility) {
-                let parsed = try IPTVGuide.read(bytes, channels: index.channels)
+                let parsed = try autoreleasepool { try IPTVGuide.read(bytes, channels: index.channels) }
                 let replacement = parsed.matches(previous) ? nil : Optional(parsed)
                 let summary = IPTVLineupSummary(count: index.channels.count, skipped: skippedCount, fetchedAt: Date())
                 return (replacement, summary)
@@ -466,6 +536,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     func installPreview(sources: IPTVSourceList, index: IPTVChannelIndex, guide: IPTVGuide, fetchedAt: Date?,
                         loading: Bool = false) {
         cancelLoads()
+        archive = nil
         self.loading = loading
         document = sources
         channelIndex = index

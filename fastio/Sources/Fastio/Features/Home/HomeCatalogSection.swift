@@ -84,6 +84,39 @@ struct HomeRowItemsKey: PreferenceKey {
     }
 }
 
+extension MediaItem {
+    /// A provider can return a film and a series with the same numeric ID.
+    var homeShelfID: String { "\(type.rawValue):\(id)" }
+}
+
+/// Scroll targets report actual cards, including the variable-width Top 10.
+/// Keep the visible IDs out of Observation so panning never rebuilds a shelf.
+@MainActor
+final class HomeRowCursor {
+    private(set) var visible: Set<String> = []
+
+    func received(_ ids: [String]) {
+        visible = Set(ids)
+    }
+
+    func page(in items: [String], from fallback: Int, direction: Int) -> Int? {
+        guard !items.isEmpty else { return nil }
+        let indices = items.indices.filter { visible.contains(items[$0]) }
+        let origin = indices.first ?? min(max(0, fallback), items.count - 1)
+        let step = indices.isEmpty ? 3 : max(1, indices.count - 1)
+        return min(max(origin + (direction < 0 ? -step : step), 0), items.count - 1)
+    }
+
+    func neighbor(in items: [String], from index: Int, direction: Int) -> Int? {
+        guard items.indices.contains(index) else { return nil }
+        if !visible.isEmpty, !visible.contains(items[index]) {
+            let target = direction > 0 ? items.firstIndex(where: visible.contains) : items.lastIndex(where: visible.contains)
+            if let target { return target }
+        }
+        return BrowseRowItems.target(from: index, by: direction, count: items.count)
+    }
+}
+
 struct HomeCardFocus: ViewModifier {
     var rowFocus: FocusState<String?>.Binding?
     var localFocus: FocusState<Bool>.Binding
@@ -157,6 +190,8 @@ struct HomeHorizontalRow<Content: View>: View {
     @FocusState private var localFocus: String?
     @State private var hovering = false
     @State private var scrollIndex = 0
+    @State private var cursor = HomeRowCursor()
+    private struct Start: Hashable { let row: String }
     @State private var edges = BrowseRowViewport(offset: 0, width: 1280, contentWidth: 0)
     @Environment(\.horizontalBrowseMemory) private var horizontalMemory
     @Environment(\.artworkIsVisible) private var tabVisible
@@ -192,6 +227,9 @@ struct HomeHorizontalRow<Content: View>: View {
                     cards
                 }
             }
+            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.6) { ids in
+                if visible { cursor.received(ids) }
+            }
             .restoreHorizontalBrowseScroll(horizontalMemory, pageIndex: $scrollIndex, pageCount: itemIDs.count)
             .padding(.vertical, -8)
             .onScrollGeometryChange(for: BrowseRowViewport?.self) { geometry in
@@ -217,14 +255,14 @@ struct HomeHorizontalRow<Content: View>: View {
             .overlay(alignment: .leading) {
                 if hovering && edges.leading && !itemIDs.isEmpty {
                     Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Previous titles") {
-                        page(-3, proxy: proxy)
+                        page(-1, proxy: proxy)
                     }.padding(.leading, 4)
                 }
             }
             .overlay(alignment: .trailing) {
                 if hovering && edges.trailing && itemIDs.count > 1 {
                     Droplet(icon: "chevron.right", size: 32, accessibilityTitle: "Next titles") {
-                        page(3, proxy: proxy)
+                        page(1, proxy: proxy)
                     }.padding(.trailing, 8)
                 }
             }
@@ -248,14 +286,16 @@ struct HomeHorizontalRow<Content: View>: View {
 
     private var cards: some View {
         LazyHStack(alignment: .top, spacing: spacing) { content(focus) }
+            .scrollTargetLayout()
             .padding(.leading, sectionPadding)
             .padding(.trailing, trailingPadding ?? edges.trailingPadding)
             .padding(.vertical, 20)
+            .id(Start(row: id))
     }
 
     private func page(_ step: Int, proxy: ScrollViewProxy) {
-        guard tabVisible ?? screenActive, !itemIDs.isEmpty else { return }
-        let next = min(max(scrollIndex + step, 0), itemIDs.count - 1)
+        guard tabVisible ?? screenActive,
+              let next = cursor.page(in: itemIDs, from: scrollIndex, direction: step) else { return }
         if scrollIndex != next { scrollIndex = next }
         scroll(to: itemIDs[next], proxy: proxy)
     }
@@ -263,7 +303,7 @@ struct HomeHorizontalRow<Content: View>: View {
     private func move(_ direction: Int, proxy: ScrollViewProxy) -> KeyPress.Result {
         guard screenActive, let current = focus.wrappedValue,
               let index = itemIDs.firstIndex(of: current) else { return .ignored }
-        guard let next = BrowseRowItems.target(from: index, by: direction, count: itemIDs.count) else { return .handled }
+        guard let next = cursor.neighbor(in: itemIDs, from: index, direction: direction) else { return .handled }
         // Scroll even when the destination is still outside the lazy stack.
         // The ensuing focus change must not start a second animation.
         if scrollIndex != next { scrollIndex = next }
@@ -273,8 +313,10 @@ struct HomeHorizontalRow<Content: View>: View {
     }
 
     private func scroll(to id: String, proxy: ScrollViewProxy) {
-        if reduceMotion { proxy.scrollTo(id, anchor: .leading) }
-        else { withAnimation(Motion.sheet) { proxy.scrollTo(id, anchor: .leading) } }
+        withAnimation(reduceMotion ? nil : Motion.sheet) {
+            if itemIDs.first == id { proxy.scrollTo(Start(row: self.id), anchor: .leading) }
+            else { proxy.scrollTo(id, anchor: .leading) }
+        }
     }
 }
 
@@ -315,18 +357,18 @@ struct HomeCatalogRowSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            HomeHorizontalRow(id: identity, itemIDs: items.map { "\(identity)/\($0.id)" },
+            HomeHorizontalRow(id: identity, itemIDs: items.map { "\(identity)/\($0.homeShelfID)" },
                               sectionPadding: sectionPadding, rowFocus: rowFocus, releasesPosters: true) { focus in
-                    ForEach(items.enumerated(), id: \.element.id) { index, item in
+                    ForEach(items.enumerated(), id: \.element.homeShelfID) { index, item in
                         HomePosterCard(
                             item: item,
                             width: 168,
                             onOpenDetails: onOpenDetails,
-                            onPlay: onPlay, rowFocus: focus, focusID: "\(identity)/\(item.id)",
+                            onPlay: onPlay, rowFocus: focus, focusID: "\(identity)/\(item.homeShelfID)",
                             recommendation: recommendations.indices.contains(index) ? recommendations[index] : nil,
                             recommendationRow: identity, recommendationSlot: index
                         )
-                        .id("\(identity)/\(item.id)")
+                        .id("\(identity)/\(item.homeShelfID)")
                     }
             }
         }
@@ -360,6 +402,7 @@ struct HomeCatalogSectionView: View {
 
     @StateObject private var loader = HomeCatalogLoader()
     @State private var retryID = 0
+    @Environment(\.mountsBrowseContent) private var mounted
     @ObservedObject private var settings = Settings.shared
     @Environment(\.artworkIsVisible) private var tabVisible
     @Environment(\.screenIsActive) private var screenActive
@@ -371,7 +414,7 @@ struct HomeCatalogSectionView: View {
 
     var body: some View {
         let visible = tabVisible ?? screenActive
-        let request = HomeCatalogShelfRequest(visible: visible, section: section,
+        let request = HomeCatalogShelfRequest(visible: visible && mounted, section: section,
             profile: settings.activeProfileID, isTop10: isTop10,
             hideUnreleased: settings.home.hideUnreleased, retryID: retryID)
         Group {
@@ -380,7 +423,8 @@ struct HomeCatalogSectionView: View {
                 let now = Date()
                 let items = BrowseRowItems.preview(loaded, limit: isTop10 ? 10 : 18) { home.permits($0, now: now) }
                 if items.isEmpty {
-                    emptyRow
+                    if loader.isFilling { placeholderRow }
+                    else { emptyRow(filtered: !loaded.isEmpty) }
                 } else if isTop10 {
                     HomeTop10RowSection(
                         title: displayTitle,
@@ -474,12 +518,12 @@ struct HomeCatalogSectionView: View {
         }
     }
 
-    private var emptyRow: some View {
+    private func emptyRow(filtered: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(displayTitle)
                 .jbs(20, .bold)
                 .foregroundStyle(Theme.textPrimary)
-            Text("This catalog returned no titles.")
+            Text(filtered ? "No released titles on this shelf yet." : "This catalog returned no titles.")
                 .jbs(13, .regular)
                 .foregroundStyle(Theme.textTertiary)
         }

@@ -80,4 +80,64 @@ struct HomeWideShelfTests {
         #expect(Set(items.map(\.name)).count == items.count)
         #expect(Set(items.compactMap(\.poster)).count == items.count)
     }
+
+    @Test func pageAndKeyboardActionsUseTheActuallyVisibleCardsAfterPanning() {
+        let ids = (0..<18).map { "shelf/\($0)" }
+        let cursor = HomeRowCursor()
+        #expect(cursor.page(in: [], from: 0, direction: 1) == nil)
+        cursor.received([ids[7], ids[6], ids[8], ids[9]])
+        #expect(cursor.page(in: ids, from: 0, direction: 1) == 9)
+        #expect(cursor.page(in: ids, from: 15, direction: -1) == 3)
+        #expect(cursor.neighbor(in: ids, from: 0, direction: 1) == 6)
+        #expect(cursor.neighbor(in: ids, from: 16, direction: -1) == 9)
+        #expect(cursor.neighbor(in: ids, from: 7, direction: 1) == 8)
+        #expect(cursor.neighbor(in: ids, from: 6, direction: -1) == 5)
+        cursor.received([ids[0], ids[1]])
+        #expect(cursor.page(in: ids, from: 16, direction: -1) == 0)
+        #expect(cursor.neighbor(in: ids, from: 0, direction: -1) == nil)
+    }
+
+    @Test func sharedNumericIDsHaveSeparateFocusAndScrollTargets() {
+        let movie = MediaItem(id: "tmdb:7", type: .movie, name: "Film")
+        let show = MediaItem(id: "tmdb:7", type: .series, name: "Series")
+        #expect(movie.homeShelfID != show.homeShelfID)
+        #expect(movie.homeShelfID == MediaItem(id: movie.id, type: .movie, name: "Renamed").homeShelfID)
+    }
+
+    @Test func nonKeyWindowsRetainVisibleShelvesButHiddenTabsDoNotRender() {
+        #expect(HomeForYouMemory.showsContent(mounted: true, tabVisible: true, active: false, focused: false))
+        #expect(!HomeForYouMemory.showsContent(mounted: true, tabVisible: false, active: false, focused: true))
+        #expect(!HomeForYouMemory.showsContent(mounted: false, tabVisible: true, active: false, focused: true))
+        #expect(HomeForYouMemory.showsContent(mounted: true, tabVisible: nil, active: true, focused: false))
+    }
+
+    @Test func aFutureReleaseRespectsTheProfilesHomeFilter() {
+        let future = RecsPage.Card(id: TitleID(.movie, 23), name: "Upcoming", poster: "poster",
+                                   backdrop: "backdrop", template: "coming-soon", logo: "logo")
+        let list = [film(10), future, film(24)]
+        let filtered = HomeSpotlightPick.eligible(list, known: [:], history: [], identities: .init(),
+                                                 now: now, hideUnreleased: true)
+        let all = HomeSpotlightPick.eligible(list, known: [:], history: [], identities: .init(), now: now)
+        #expect(filtered.map(\.card.id) == [film(10).id, film(24).id])
+        #expect(all.map(\.card.id) == list.map(\.id))
+    }
+
+    @Test func localVideoMetadataCannotRedirectAnEpisodeToAnotherSeriesOrEpisode() {
+        let target = HomeSpotlightFacts.Episode(season: 2, episode: 5)
+        func card(_ episodeID: String?) -> RecsPage.Card {
+            .init(id: TitleID(.tv, 48), name: "Series", poster: nil, backdrop: nil,
+                  template: "new-episode", season: 2, episode: 5, episodeID: episodeID, episodeRelease: now)
+        }
+        var item = card(nil).mediaItem
+        item.videos = [Video(id: "tmdb:99:2:5"), Video(id: "tmdb:48:1:4", season: 2, episode: 5)]
+        #expect(card(nil).sourceVideo(for: target, in: item).id == "tmdb:48:2:5")
+        item.videos?.append(Video(id: "provider-video", season: 2, episode: 5))
+        #expect(card(nil).sourceVideo(for: target, in: item).id == "provider-video")
+        item.videos?.append(Video(id: "tmdb:48:2:5", title: "Episode 5"))
+        let exact = card("tmdb:48:2:5").sourceVideo(for: target, in: item)
+        #expect(exact.id == "tmdb:48:2:5")
+        #expect(exact.title == "Episode 5")
+        item.id = "tmdb:99"
+        #expect(card(nil).sourceVideo(for: target, in: item).id == "tmdb:48:2:5")
+    }
 }

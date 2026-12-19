@@ -111,13 +111,15 @@ struct HomeSpotlightPick {
 
     @MainActor static func visible(_ cards: [RecsPage.Card]) -> [Self] {
         guard !cards.isEmpty else { return [] }
-        return eligible(cards, known: Settings.shared.home.seriesMetadata, history: WatchHistory.shared.entries,
-                        identities: ForYouHost.shared.identities, now: .now)
+        let home = Settings.shared.home
+        return eligible(cards, known: home.seriesMetadata, history: WatchHistory.shared.entries,
+                        identities: ForYouHost.shared.identities, now: .now, hideUnreleased: home.hideUnreleased)
     }
 
     static func eligible(_ cards: [RecsPage.Card], known: [String: MediaItem], history: [WatchHistoryEntry],
-                         identities: ForYouSpotlightIdentity, now: Date) -> [Self] {
+                         identities: ForYouSpotlightIdentity, now: Date, hideUnreleased: Bool = false) -> [Self] {
         cards.compactMap { card in
+            guard !hideUnreleased || card.template != "coming-soon" else { return nil }
             let series = identities.series(for: card, in: known).map { [$0] } ?? []
             let facts = HomeSpotlightFacts.from(card: card, known: series, history: history,
                                                 now: now, identities: identities)
@@ -168,6 +170,7 @@ struct HomeSpotlightCard: View {
 
     @State private var interaction = ForYouCardInteraction()
     @State private var hovering = false
+    @Environment(\.screenIsActive) private var active
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -200,9 +203,15 @@ struct HomeSpotlightCard: View {
         .animation(reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.24), value: hovering)
         .contentShape(shape)
         .onTapGesture { select(item, action: open) }
-        .onHover { hovering = $0; interaction.hover($0, item: item) }
+        .onHover { inside in
+            if hovering != inside { hovering = inside }
+            if active { interaction.hover(inside, item: item) }
+        }
         .onScrollVisibilityChange(threshold: 0.5) { visible in
-            interaction.visibility(visible, item: item, card: card, row: "spotlight", slot: slot)
+            interaction.visibility(visible, active: active, item: item, card: card, row: "spotlight", slot: slot)
+        }
+        .onChange(of: active) { _, active in
+            interaction.activity(active, item: item, card: card, row: "spotlight", slot: slot)
         }
         .onDisappear { interaction.close(item) }
         .focusable()
@@ -289,22 +298,12 @@ struct HomeSpotlightCard: View {
 
     @ViewBuilder
     private func titleArt(_ item: MediaItem, alignment: Alignment, padded: Bool = true) -> some View {
-        Group {
-            if let logo = facts.logo {
-                CachedImage(url: logo, contentMode: .fit, targetSize: layout.logoSize, diskOnly: true) {
-                    Color.clear
-                } failure: {
-                    Text(item.name).jbs(24, .bold).foregroundStyle(Theme.ink).lineLimit(2)
-                }
-                .frame(maxWidth: layout.logoSize.width, maxHeight: layout.logoSize.height, alignment: alignment)
-            } else {
-                Text(item.name).jbs(21, .bold).foregroundStyle(Theme.ink).lineLimit(2)
-                    .minimumScaleFactor(0.72)
-                    .frame(maxWidth: min(260, size.width * 0.66), alignment: alignment == .bottomTrailing ? .trailing : .leading)
-            }
-        }
-        .padding(padded ? layout.inset : 0)
-        .frame(maxWidth: .infinity, maxHeight: padded ? .infinity : nil, alignment: alignment)
+        // The same title renderer as the hero trims transparent borders,
+        // handles dark marks and respects the profile's title preference.
+        TitleLogo(title: item.name, logo: facts.logo?.absoluteString, box: layout.logoSize,
+                  titleSize: 21, alignment: alignment, diskOnly: true)
+            .padding(padded ? layout.inset : 0)
+            .frame(maxWidth: .infinity, maxHeight: padded ? .infinity : nil, alignment: alignment)
     }
 
     private func accessibilityLabel(_ item: MediaItem) -> String {

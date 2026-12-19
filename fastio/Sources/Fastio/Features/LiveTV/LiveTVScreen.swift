@@ -323,6 +323,8 @@ private struct VisibleLiveTV: View {
             playback.stop(retiringPlayer: true)
             guideTask?.cancel()
             store.cancelLoads()
+            let rows = filters
+            store.retireLargeLineup { [weak rows] in rows?.invalidate() }
         }
     }
 

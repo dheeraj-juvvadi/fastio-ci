@@ -43,10 +43,22 @@ struct SettingsScreen: View {
     private var textQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     @Environment(\.mountsBrowseContent) private var mountsBrowseContent
+    @Environment(\.artworkIsVisible) private var tabVisible
+
+    /// The integrations editor already retires on tab exit. Its surroundings
+    /// can follow it after the transition. A covered window or a file picker
+    /// must keep active fields, navigation, and sheets in place.
+    static func needsWorkspace(mounted: Bool, selected: Bool?, area: SettingsArea, chapter: SettingsChapter?,
+                               searchOpen: Bool, showingChanges: Bool) -> Bool {
+        if mounted || searchOpen || showingChanges { return true }
+        if area == .overview { return false }
+        return chapter != .route(.integrations) || selected != false
+    }
 
     var body: some View {
         Group {
-            if mountsBrowseContent || area != .overview || searchOpen || showingChanges {
+            if Self.needsWorkspace(mounted: mountsBrowseContent, selected: tabVisible, area: area, chapter: chapter,
+                                   searchOpen: searchOpen, showingChanges: showingChanges) {
                 GeometryReader { geometry in
                     let compact = geometry.size.width < 1100
                     let width = geometry.size.width - (compact ? 48 : 68)
@@ -69,15 +81,17 @@ struct SettingsScreen: View {
                                 Button("Undo ⌘Z") { history.undo(); undoVisible = false }
                                     .buttonStyle(.bordered)
                             }
+                            .font(.system(size: 13))
+                            .padding(.leading, 14).padding(.trailing, 6).frame(height: 40)
+                            .background(Color(white: 0.15), in: Capsule())
+                            .overlay(Capsule().strokeBorder(SettingsLedgerStyle.line))
+                            .padding(.trailing, compact ? 28 : 40).padding(.bottom, 46)
+                            .accessibilityElement(children: .contain)
                         }
-        }
-        .font(.system(size: 13))
-                    .padding(.leading, 14).padding(.trailing, 6).frame(height: 40)
-                    .background(Color(white: 0.15), in: Capsule())
-                    .overlay(Capsule().strokeBorder(SettingsLedgerStyle.line))
-                    .padding(.trailing, compact ? 28 : 40).padding(.bottom, 46)
-                    .accessibilityElement(children: .contain)
+                    }
                 }
+            } else {
+                Color.clear.allowsHitTesting(false).accessibilityHidden(true)
             }
         }
         .font(.system(size: 13))

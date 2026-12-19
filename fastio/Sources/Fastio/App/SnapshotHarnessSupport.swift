@@ -98,6 +98,37 @@ extension SnapshotHarness {
 
         static func percent(_ fraction: Double) -> String { String(format: "%.1f%%", fraction * 100) }
 
+        /// An entirely opaque Settings canvas can still be empty if the
+        /// workspace collapses into its header. Ignore the rail and chrome.
+        static func containsSettingsBody(_ bitmap: NSBitmapImageRep) -> Bool {
+            guard let data = bitmap.bitmapData, bitmap.samplesPerPixel == 4, bitmap.bitsPerSample == 8,
+                  !bitmap.isPlanar else { return false }
+            return containsSettingsBody(bytes: UnsafePointer(data), width: bitmap.pixelsWide,
+                height: bitmap.pixelsHigh, bytesPerRow: bitmap.bytesPerRow,
+                alphaOffset: bitmap.bitmapFormat.contains(.alphaFirst) ? 0 : 3)
+        }
+
+        static func containsSettingsBody(bytes: UnsafePointer<UInt8>, width: Int, height: Int,
+                                         bytesPerRow: Int, alphaOffset: Int) -> Bool {
+            guard width > 0, height > 0, bytesPerRow >= width * 4, alphaOffset == 0 || alphaOffset == 3 else {
+                return false
+            }
+            var contrastRows = 0
+            let first = alphaOffset == 0 ? 1 : 0
+            for y in Swift.stride(from: height / 5, to: height * 4 / 5, by: 4) {
+                let row = bytes + y * bytesPerRow
+                for x in Swift.stride(from: width / 8, to: width * 7 / 8, by: 4) {
+                    let p = row + x * 4
+                    if p[alphaOffset] > 220 && max(p[first], p[first + 1], p[first + 2]) > 95 {
+                        contrastRows += 1
+                        if contrastRows >= 6 { return true }
+                        break
+                    }
+                }
+            }
+            return false
+        }
+
         static func transparentFraction(_ bitmap: NSBitmapImageRep) -> Double {
             guard let data = bitmap.bitmapData, bitmap.samplesPerPixel == 4, bitmap.bitsPerSample == 8,
                   !bitmap.isPlanar else { return 1 }

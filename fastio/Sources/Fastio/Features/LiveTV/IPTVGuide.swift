@@ -229,7 +229,12 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
                     hasAliases = true
                     keys.insert(id)
                 }
-            } else if name == "title" { title = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            } else if name == "title" {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                // Short XMLParser strings fit in Swift's inline UTF-8 storage.
+                // Avoid retaining a separate NSString per short programme.
+                title = trimmed.utf8.count <= 15 ? String(decoding: trimmed.utf8, as: UTF8.self) : trimmed
+            }
             collecting = nil; text = ""
         }
         if name == "channel" { elementChannel = nil }

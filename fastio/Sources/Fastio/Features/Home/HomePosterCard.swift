@@ -119,11 +119,15 @@ struct HomePosterCard: View {
         }
         .onScrollVisibilityChange(threshold: 0.5) { visible in
             if let recommendation {
-                recsInteraction.visibility(visible && screenIsActive, item: item, card: recommendation,
+                recsInteraction.visibility(visible, active: screenIsActive, item: item, card: recommendation,
                                            row: recommendationRow, slot: recommendationSlot)
             }
         }
-        .onChange(of: screenIsActive) { _, active in if !active { recsInteraction.close(item) } }
+        .onChange(of: screenIsActive) { _, active in
+            if let recommendation {
+                recsInteraction.activity(active, item: item, card: recommendation, row: recommendationRow, slot: recommendationSlot)
+            } else if !active { recsInteraction.close(item) }
+        }
         .onDisappear { recsInteraction.close(item) }
         .environment(\.artContext, true)
     }

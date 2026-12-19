@@ -330,10 +330,14 @@ actor ImagePipeline {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: Int(maxPixel)
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        // Keep the eagerly decoded thumbnail, but do not let ImageIO retain
+        // an extra decoded source for each size used across multiple rows.
+        CGImageSourceRemoveCacheAtIndex(source, 0)
         let count = CGImageSourceGetCount(source)
         guard (2...500).contains(count), data.count <= 16 * 1024 * 1024,
               let type = CGImageSourceGetType(source) as String?,

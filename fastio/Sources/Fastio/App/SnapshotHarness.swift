@@ -686,6 +686,10 @@ extension SnapshotHarness {
             try Coverage.layerReport(hosting).write(to: directory.appendingPathComponent("\(name).layers.txt"),
                                                     atomically: true, encoding: .utf8)
         }
+        if ["settings-overview", "settings-home", "settings-home-gallery", "settings-integrations",
+            "settings-connection", "settings-subtitles"].contains(name), !Coverage.containsSettingsBody(frame) {
+            throw Failure(message: "Settings body is missing between the header and footer.")
+        }
         try await Task.sleep(nanoseconds: 1_500_000_000)
         return missing
     }

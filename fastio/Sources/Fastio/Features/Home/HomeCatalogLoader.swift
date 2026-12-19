@@ -33,6 +33,9 @@ struct HomeCatalogShelfRequest: Equatable {
 final class HomeCatalogLoader: ObservableObject {
     @Published private(set) var items: [MediaItem]?
     @Published private(set) var failure: HomeCatalogFailure?
+    /// The first page is already available, but its permitted preview may
+    /// still be empty while a later page is in flight.
+    @Published private(set) var isFilling = false
 
     private struct Identity: Equatable {
         let source: HomeCatalogRequestIdentity
@@ -41,15 +44,35 @@ final class HomeCatalogLoader: ObservableObject {
     }
 
     private struct Cursor {
+        let catalogID: String
         var skip: Int
         var pagesLeft = 3
+
+        /// Page one uses the configured ID verbatim. For later pages the
+        /// client appends skip itself, so move any starting offset out of the ID.
+        init?(catalogID: String, rawCount: Int) {
+            let (path, query) = AddonClient.splitExtra(catalogID)
+            let offsets = query.filter { $0.0.lowercased() == "skip" }
+            guard let value = offsets.first?.1 else {
+                self.catalogID = catalogID
+                skip = rawCount
+                return
+            }
+            guard offsets.count == 1, value.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let base = Int(value), base <= Int.max - rawCount else { return nil }
+            let rest = query.filter { $0.0.lowercased() != "skip" }.map {
+                AddonClient.percentEncodeQueryComponent($0.0) + "=" + AddonClient.percentEncodeQueryComponent($0.1)
+            }
+            self.catalogID = rest.isEmpty ? path : path + "?" + rest.joined(separator: "&")
+            skip = base + rawCount
+        }
     }
 
     typealias ClientFactory = (InstalledAddon) -> HomeCatalogClient?
     private let clientFactory: ClientFactory
     private var loadedID: Identity?
     private var shelf: HomeCatalogShelfRequest?
-    private var firstPage: (count: Int, rawCount: Int)?
+    private var firstPage: (count: Int, cursor: Cursor)?
     private var cursor: Cursor?
     private var pending: Task<Void, Never>?
     private var generation = UUID()
@@ -66,17 +89,19 @@ final class HomeCatalogLoader: ObservableObject {
         await start(section, request: shelf, retry: true)
     }
 
+    private func cancelPending() {
+        pending?.cancel()
+        pending = nil
+        generation = UUID()
+        if isFilling { isFilling = false }
+    }
+
     private func start(_ section: HomeCatalogSection, request: HomeCatalogShelfRequest?, retry: Bool) async {
         guard !Task.isCancelled else { return }
         let source = section.requestIdentity
         if let request {
             guard request.source == source else { return }
-            guard request.visible else {
-                pending?.cancel()
-                pending = nil
-                generation = UUID()
-                return
-            }
+            guard request.visible else { cancelPending(); return }
         }
         let identity = Identity(source: source, profile: request?.profile, retryID: request?.retryID)
         let replace = retry || identity != loadedID
@@ -84,9 +109,7 @@ final class HomeCatalogLoader: ObservableObject {
             if let pending, !pending.isCancelled { return }
             if failure != nil || (items != nil && cursor == nil) { return }
         }
-        pending?.cancel()
-        pending = nil
-        generation = UUID()
+        cancelPending()
         let run = generation
         loadedID = identity
         if replace {
@@ -98,7 +121,7 @@ final class HomeCatalogLoader: ObservableObject {
             // The ranked slot or release filter changed. Only the extras
             // were trimmed for the former settings. Reuse page one intact.
             if items.count > firstPage.count { self.items = Array(items.prefix(firstPage.count)) }
-            cursor = Cursor(skip: firstPage.rawCount)
+            cursor = firstPage.cursor
         }
         shelf = request
         guard failure == nil, items == nil || cursor != nil else { return }
@@ -110,7 +133,10 @@ final class HomeCatalogLoader: ObservableObject {
         }
         pending = work
         await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
-        if generation == run { pending = nil }
+        if generation == run {
+            pending = nil
+            if isFilling { isFilling = false }
+        }
     }
 
     private func fetch(_ section: HomeCatalogSection, request: HomeCatalogShelfRequest?, run: UUID) async {
@@ -131,9 +157,10 @@ final class HomeCatalogLoader: ObservableObject {
                 // Shuffle needs the complete first page, including titles
                 // beyond the visible shelf. Never ask an addon for a limit.
                 let initial = page.filter(unique)
-                if request != nil, section.supportsSkip, !page.isEmpty {
-                    firstPage = (initial.count, page.count)
-                    cursor = Cursor(skip: page.count)
+                if request != nil, section.supportsSkip, !page.isEmpty,
+                   let next = Cursor(catalogID: id, rawCount: page.count) {
+                    firstPage = (initial.count, next)
+                    cursor = next
                 }
                 items = initial
             } else if let items {
@@ -147,9 +174,10 @@ final class HomeCatalogLoader: ObservableObject {
                 needed -= 1
                 if needed == 0 { break }
             }
+            if needed > 0, next.pagesLeft > 0, !Task.isCancelled { isFilling = true }
             while needed > 0, next.pagesLeft > 0 {
                 guard generation == run, !Task.isCancelled else { return }
-                let page = try await client.catalog(type: type, id: id, skip: next.skip, limit: nil).metas
+                let page = try await client.catalog(type: type, id: next.catalogID, skip: next.skip, limit: nil).metas
                 guard generation == run, !Task.isCancelled else { return }
                 let before = seen.count
                 var fresh: [MediaItem] = []
@@ -161,10 +189,11 @@ final class HomeCatalogLoader: ObservableObject {
                 // Empty or repeated pages mean the addon cannot advance.
                 // A page of new but unreleased titles can still be followed.
                 guard seen.count > before else { break }
+                if !fresh.isEmpty { items?.append(contentsOf: fresh) }
+                guard next.skip <= Int.max - page.count else { break }
                 next.skip += page.count
                 next.pagesLeft -= 1
                 cursor = next
-                if !fresh.isEmpty { items?.append(contentsOf: fresh) }
             }
             cursor = nil
         } catch {

@@ -18,7 +18,9 @@ enum SnapshotSpotlightFixture: String, Sendable {
         let args = ProcessInfo.processInfo.arguments
         guard args.contains("--fastio-snapshots"), let index = args.firstIndex(of: "--fastio-snapshot-only"),
               args.indices.contains(index + 1) else { return false }
-        return args[index + 1].split(separator: ",").contains { Self(rawValue: String($0))?.usesFullCatalog == true }
+        return args[index + 1].split(separator: ",").contains {
+            Self(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines))?.usesFullCatalog == true
+        }
     }()
 
     /// A separate, deterministic provider response for populated shelf screenshots.

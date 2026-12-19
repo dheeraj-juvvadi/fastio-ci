@@ -17,13 +17,13 @@ struct HomeTop10RowSection: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             HomeHorizontalRow(id: identity,
-                              itemIDs: items.prefix(10).map { "\(identity)/\($0.id)" },
+                              itemIDs: items.prefix(10).map { "\(identity)/\($0.homeShelfID)" },
                               sectionPadding: sectionPadding, spacing: 22, rowFocus: rowFocus,
                               releasesPosters: true) { focus in
-                    ForEach(items.prefix(10).enumerated(), id: \.element.id) { offset, item in
+                    ForEach(items.prefix(10).enumerated(), id: \.element.homeShelfID) { offset, item in
                         Top10Item(rank: offset + 1, item: item, onOpenDetails: onOpenDetails,
-                                  onPlay: onPlay, rowFocus: focus, focusID: "\(identity)/\(item.id)")
-                            .id("\(identity)/\(item.id)")
+                                  onPlay: onPlay, rowFocus: focus, focusID: "\(identity)/\(item.homeShelfID)")
+                            .id("\(identity)/\(item.homeShelfID)")
                     }
             }
         }

@@ -118,11 +118,41 @@ extension View {
 
 // MARK: - Shell
 
+/// Only changes to the selected avatar or profile affect the app chrome.
+/// Keep the action in the environment stable when the player, keyboard focus
+/// or rail changes. The lifetime of the subject is local to this window.
+@MainActor
+private final class ShellProfile: ObservableObject {
+    private struct Selection: Equatable {
+        let id: UUID?
+        let profile: Profile?
+    }
+
+    @Published private var selected: Selection
+    var activeProfileID: UUID? { selected.id }
+    var activeProfile: Profile? { selected.profile }
+    let requests: PassthroughSubject<AppTab, Never>
+    let action: SelectAppTabAction
+
+    init() {
+        let settings = Settings.shared
+        selected = Selection(id: settings.activeProfileID, profile: settings.activeProfile)
+        let channel = PassthroughSubject<AppTab, Never>()
+        requests = channel
+        action = SelectAppTabAction { channel.send($0) }
+        settings.$activeProfileID.combineLatest(settings.$profiles)
+            .map { id, profiles in Selection(id: id, profile: profiles.first { $0.id == id }) }
+            .removeDuplicates()
+            .dropFirst()
+            .assign(to: &$selected)
+    }
+}
+
 /// Root shell. The rail is content-safe: pages are laid out beside it while
 /// their artwork runs underneath, and it never opens over the page. See `Rail`.
 struct AppShell: View {
     var snapshotRecommendations: RecsPage? = nil
-    @ObservedObject private var settings = Settings.shared
+    @StateObject private var settings = ShellProfile()
     @ObservedObject private var appearance = AppearanceStore.shared
     @ObservedObject private var player = PlayerBridge.shared
     @ObservedObject private var embeddedPlayer = EmbeddedPlayerPresenter.shared
@@ -227,7 +257,7 @@ struct AppShell: View {
                     }
                 }
                 .environment(\.railWidth, railWidth)
-                .environment(\.selectAppTab, SelectAppTabAction { select($0) })
+                .environment(\.selectAppTab, settings.action)
             if railIsVisible && !usesTopBar {
                 rail.background { WindowLayoutMarker(name: "rail") }.zIndex(20)
             }
@@ -258,6 +288,7 @@ struct AppShell: View {
         .onAppear { AppNavigator.shared.tab = tab }
         .onDisappear { AppNavigator.shared.tab = nil }
         .onChange(of: tab) { _, value in AppNavigator.shared.tab = value }
+        .onReceive(settings.requests) { select($0) }
         .onReceive(AppNavigator.shared.$requestedTab) { requested in
             guard let requested else { return }
             AppNavigator.shared.requestedTab = nil
@@ -324,10 +355,10 @@ struct AppShell: View {
             playbackRecovery = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            windowIsKey = true
+            if !windowIsKey { windowIsKey = true }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            windowIsKey = false
+            if windowIsKey { windowIsKey = false }
         }
     }
 

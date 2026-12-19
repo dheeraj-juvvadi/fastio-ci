@@ -19,16 +19,33 @@ extension RecsPage.Card {
     /// identifier alone is not a valid playback ID.
     func sourceVideo(for target: HomeSpotlightFacts.Episode, in item: MediaItem,
                      identities: ForYouSpotlightIdentity = .init()) -> Video {
-        if let video = item.videos?.first(where: {
-            $0.season == target.season && $0.episode == target.episode && !$0.id.isEmpty
-        }) { return video }
         let suffix = ":\(target.season):\(target.episode)"
         let playable = episodeID.flatMap { candidate -> String? in
             guard candidate.utf8.count <= 160, candidate.hasSuffix(suffix),
                   identities.title(String(candidate.dropLast(suffix.count)), type: .series) == id else { return nil }
             return candidate
         }
-        return Video(id: playable ?? (item.id + suffix), season: target.season, episode: target.episode)
+        let matches = (item.type == .tv || item.type == .series) && identities.title(item.id, type: .series) == id
+        if matches, let videos = item.videos {
+            var local: Video?
+            for video in videos where video.season == target.season && video.episode == target.episode &&
+                !video.id.isEmpty {
+                if video.id == playable { return video }
+                // Preserve opaque provider IDs, but reject a known conflict
+                // even if the separate season and episode fields look right.
+                let parts = Video.parseID(video.id)
+                if let s = parts.season, let e = parts.episode {
+                    guard s == target.season, e == target.episode else { continue }
+                    let base = video.id.split(separator: ":", omittingEmptySubsequences: false)
+                        .dropLast(2).joined(separator: ":")
+                    if let other = identities.title(base, type: .series), other != id { continue }
+                }
+                if local == nil { local = video }
+            }
+            if playable == nil, let local { return local }
+        }
+        return Video(id: playable ?? ((matches ? item.id : mediaItem.id) + suffix),
+                     season: target.season, episode: target.episode)
     }
 }
 
@@ -37,6 +54,11 @@ extension RecsPage.Card {
 /// the page, artwork, interactions or a SwiftUI scroll proxy.
 @MainActor
 final class HomeForYouMemory {
+    static func showsContent(mounted: Bool, tabVisible: Bool?, active: Bool, focused: Bool) -> Bool {
+        // A visible window can lose key status without being covered.
+        (tabVisible ?? active) && (mounted || (active && focused))
+    }
+
     private struct Rail {
         let titles: [TitleID]
         let position: BrowseHorizontalScrollMemory
@@ -87,7 +109,8 @@ struct HomeForYouSlot<Fallback: View>: View {
     @Environment(\.artworkIsVisible) private var tabVisible
 
     var body: some View {
-        if screenActive && (mounted || focus.wrappedValue?.hasPrefix("for-you/") == true) {
+        if HomeForYouMemory.showsContent(mounted: mounted, tabVisible: tabVisible, active: screenActive,
+                                         focused: focus.wrappedValue?.hasPrefix("for-you/") == true) {
             let page = snapshotPage ?? ForYouHost.shared.page
             let picks = HomeSpotlightPick.visible(page?.spotlights ?? [])
             let positions = memory.positions(for: page, visibleSpotlights: picks.map(\.card.id))
@@ -217,6 +240,7 @@ private struct ForYouFeature: View {
     let open: (MediaItem) -> Void
     let play: (MediaItem) -> Void
     @State private var interaction = ForYouCardInteraction()
+    @Environment(\.screenIsActive) private var active
 
     var body: some View {
         let item = card.mediaItem
@@ -224,9 +248,12 @@ private struct ForYouFeature: View {
                         height: height, onOpenDetails: { select($0, action: open) },
                         onPlay: { select($0, action: play) }, recommendation: true)
             .onScrollVisibilityChange(threshold: 0.5) { visible in
-                interaction.visibility(visible, item: item, card: card, row: row, slot: 0)
+                interaction.visibility(visible, active: active, item: item, card: card, row: row, slot: 0)
             }
-            .onHover { interaction.hover($0, item: item) }
+            .onChange(of: active) { _, active in
+                interaction.activity(active, item: item, card: card, row: row, slot: 0)
+            }
+            .onHover { if active { interaction.hover($0, item: item) } }
             .focusable()
             .onKeyPress(.return) { select(item, action: open); return .handled }
             .onKeyPress(.space) { select(item, action: play); return .handled }
@@ -257,15 +284,22 @@ struct ForYouFeedbackMenu: View {
 /// outside Observation so a pointer move or visibility transition cannot redraw Home.
 @MainActor
 final class ForYouCardInteraction {
+    private var inViewport = false
     private var visibleSince: ContinuousClock.Instant?
     private var startedAt: Date?
     private var context: ForYouHost.Context?
     private var exposure: ForYouExposure?
     private var hoverSince: ContinuousClock.Instant?
 
-    func visibility(_ visible: Bool, item: MediaItem, card: RecsPage.Card, row: String, slot: Int) {
+    func visibility(_ visible: Bool, active: Bool = true, item: MediaItem, card: RecsPage.Card, row: String, slot: Int) {
+        inViewport = visible
+        activity(active, item: item, card: card, row: row, slot: slot)
+    }
+
+    func activity(_ active: Bool, item: MediaItem, card: RecsPage.Card, row: String, slot: Int) {
+        if !active { hover(false, item: item) }
         guard let media = RecsMedia(item: item) else { return }
-        if visible {
+        if active && inViewport {
             guard visibleSince == nil, let context = ForYouHost.shared.context(for: media) else { return }
             self.context = context
             visibleSince = .now
@@ -288,6 +322,7 @@ final class ForYouCardInteraction {
     }
 
     func close(_ item: MediaItem) {
+        inViewport = false
         hover(false, item: item)
         if let media = RecsMedia(item: item) { endImpression(media) }
     }

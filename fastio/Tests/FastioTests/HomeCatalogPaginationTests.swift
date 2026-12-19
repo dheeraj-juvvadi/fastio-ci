@@ -36,11 +36,11 @@ import XCTest
 
     private let owner = UUID()
 
-    private func source(skip: Bool = true, host: String = "fixture") -> HomeCatalogSection {
+    private func source(skip: Bool = true, host: String = "fixture", id: String = "popular") -> HomeCatalogSection {
         let addon = InstalledAddon(name: "Fixture", manifestURL: "https://\(host).invalid/manifest.json")
         var extras = [CatalogExtra(name: "genre", isRequired: true, options: ["Comedy"])]
         if skip { extras.append(CatalogExtra(name: "skip")) }
-        let catalog = AddonCatalog(type: "movie", id: "popular", extra: extras)
+        let catalog = AddonCatalog(type: "movie", id: id, extra: extras)
         return HomeCatalogSection(id: "home", title: "Films", addon: addon, catalog: catalog)
     }
 
@@ -193,6 +193,92 @@ import XCTest
         XCTAssertEqual(loader.failure, .offline)
         await loader.retry(section)
         XCTAssertEqual(loader.items, [movie(2)])
+        XCTAssertNil(loader.failure)
+    }
+
+    func testConfiguredSkipAdvancesFromItsBaseWithoutDuplicatingOrLosingExtras() async {
+        let section = source(id: "popular?skip=20&tag=A%26B%20C")
+        let client = Client([.values([1, 1, 2, 2].map(movie)), .values([2, 3, 3].map(movie)),
+                             .values((4...25).map(movie))])
+        let loader = HomeCatalogLoader { _ in client }
+        await loader.load(section, shelf: request(section))
+        let paths = await client.requests
+        let skips = await client.skips
+        XCTAssertEqual(paths, ["movie/popular?skip=20&tag=A%26B%20C&genre=Comedy",
+                               "movie/popular?tag=A%26B%20C&genre=Comedy",
+                               "movie/popular?tag=A%26B%20C&genre=Comedy"])
+        XCTAssertEqual(skips, [nil, 24, 27])
+        XCTAssertEqual(loader.items, (1...18).map(movie))
+    }
+
+    func testUnsafeOrAmbiguousBaseSkipsRetainTheFirstPageOnly() async {
+        for query in ["skip=", "skip=-1", "skip=1.5", "skip=bad", "skip=1&skip=2", "skip=1&SKIP=2",
+                      "skip=\(Int.max)", "skip=\(Int.max)0"] {
+            let section = source(id: "popular?" + query)
+            let client = Client([.values([movie(1)])])
+            let loader = HomeCatalogLoader { _ in client }
+            await loader.load(section, shelf: request(section))
+            let skips = await client.skips
+            XCTAssertEqual(skips, [nil], query)
+            XCTAssertEqual(loader.items, [movie(1)], query)
+            XCTAssertFalse(loader.isFilling, query)
+            XCTAssertNil(loader.failure, query)
+        }
+    }
+
+    func testLastRepresentableSkipKeepsTheReplyAndStops() async {
+        let section = source(id: "popular?skip=\(Int.max - 1)")
+        let client = Client([.values([movie(1)]), .values([movie(2)])])
+        let loader = HomeCatalogLoader { _ in client }
+        await loader.load(section, shelf: request(section))
+        let skips = await client.skips
+        XCTAssertEqual(skips, [nil, Int.max])
+        XCTAssertEqual(loader.items, [movie(1), movie(2)])
+        XCTAssertFalse(loader.isFilling)
+        XCTAssertNil(loader.failure)
+    }
+
+    func testAllFilteredFirstPageIsPendingUntilPermittedTitlesArrive() async throws {
+        let section = source()
+        let ready = expectation(description: "Awaiting the first permitted title")
+        let first = MediaItem(id: "future", type: .movie, name: "Later", year: 9999)
+        let next = MediaItem(id: "upcoming", type: .movie, name: "Upcoming", year: 9999)
+        let client = Client([.values([first]), .delayed([next], ready), .values((1...25).map(movie))])
+        let loader = HomeCatalogLoader { _ in client }
+        var changes: [Bool] = []
+        let subscription = loader.$isFilling.dropFirst().sink { changes.append($0) }
+        defer { subscription.cancel() }
+        let load = Task { await loader.load(section, shelf: request(section, hide: true)) }
+        await fulfillment(of: [ready], timeout: 3)
+        let home = HomePreferences(hideUnreleased: true)
+        XCTAssertEqual(loader.items, [first])
+        XCTAssertTrue(loader.items?.filter { home.permits($0) }.isEmpty == true)
+        XCTAssertTrue(loader.isFilling)
+        await client.release()
+        await load.value
+        let final = try XCTUnwrap(loader.items)
+        XCTAssertEqual(final.filter { home.permits($0) }, (1...18).map(movie))
+        XCTAssertEqual(changes, [true, false])
+    }
+
+    func testSuspendingAndResumingAnEmptyPreviewRetainsTheConfiguredOffset() async {
+        let section = source(id: "popular?skip=20")
+        let ready = expectation(description: "Holding filtered continuation")
+        let future = MediaItem(id: "future", type: .movie, name: "Later", year: 9999)
+        let client = Client([.values([future]), .delayed([movie(99)], ready), .offline])
+        let loader = HomeCatalogLoader { _ in client }
+        let load = Task { await loader.load(section, shelf: request(section, hide: true)) }
+        await fulfillment(of: [ready], timeout: 3)
+        XCTAssertTrue(loader.isFilling)
+        await loader.load(section, shelf: request(section, visible: false, hide: true))
+        XCTAssertFalse(loader.isFilling)
+        await loader.load(section, shelf: request(section, hide: true))
+        await client.release()
+        await load.value
+        let skips = await client.skips
+        XCTAssertEqual(skips, [nil, 21, 21])
+        XCTAssertEqual(loader.items, [future])
+        XCTAssertFalse(loader.isFilling)
         XCTAssertNil(loader.failure)
     }
 }
