@@ -26,13 +26,14 @@ struct LibraryCloudLocator: Codable, Hashable, Sendable {
     let file: String
 }
 
-struct LibraryCloudFile: Identifiable, Sendable {
+struct LibraryCloudFile: Identifiable, Equatable, Sendable {
     let providerID: String?
     let name: String
     let size: Int64?
     let mime: String?
     var path: String? = nil
     var directURL: URL? = nil
+    var infected = false
     var isSample: Bool { DebridFilePicker.isSample(path ?? name) }
     var id: String { providerID.map { "id:" + $0 } ?? "name:" + name }
     var isVideo: Bool {
@@ -41,7 +42,7 @@ struct LibraryCloudFile: Identifiable, Sendable {
     }
 }
 
-struct LibraryCloudItem: Identifiable, Sendable {
+struct LibraryCloudItem: Identifiable, Equatable, Sendable {
     let kind: LibraryCloudKind
     let providerID: String
     let name: String
@@ -49,9 +50,11 @@ struct LibraryCloudItem: Identifiable, Sendable {
     let ready: Bool
     let files: [LibraryCloudFile]
     var hash: String? = nil
-    var id: String { kind.provider.rawValue + ":" + kind.rawValue + ":" + providerID }
+    var activity = CloudActivity()
+    // Queued downloads have an independent id space and control endpoint.
+    var id: String { (activity.inQueue ? "queued:" : "") + kind.provider.rawValue + ":" + kind.rawValue + ":" + providerID }
     var downloadable: [LibraryCloudFile] {
-        ready ? files.filter { $0.isVideo && $0.providerID != nil && !$0.isSample } : []
+        ready ? files.filter { $0.isVideo && $0.providerID != nil && !$0.isSample && !$0.infected && $0.size != 0 } : []
     }
     func locator(for file: LibraryCloudFile) -> LibraryCloudLocator? {
         file.providerID.map { LibraryCloudLocator(kind: kind, item: providerID, file: $0) }
@@ -63,7 +66,7 @@ struct LibraryCloudItem: Identifiable, Sendable {
     }
     var captions: [DebridFile] {
         files.compactMap { file in
-            guard let value = file.providerID, let id = Int(value) else { return nil }
+            guard !file.infected, let value = file.providerID, let id = Int(value), id >= 0 else { return nil }
             return DebridFile(id: id, name: file.path ?? file.name, sizeBytes: file.size, shortName: file.name)
         }
     }
@@ -76,7 +79,7 @@ extension DebridSettings {
 }
 
 // Provider identifiers can be numeric or opaque strings. Retain their wire identity.
-private struct CloudWireID: Decodable {
+struct CloudWireID: Decodable {
     let value: String
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -85,10 +88,11 @@ private struct CloudWireID: Decodable {
     }
 }
 
-private struct CloudWireFile: Decodable {
+struct CloudWireFile: Decodable {
     let id: CloudWireID?
     let name, short_name, path, absolute_path, mimetype, mime_type, link: String?
     let size: Int64?
+    let infected: Bool?
     func mapped(parentName: String? = nil) -> LibraryCloudFile? {
         let candidates = [short_name, name, absolute_path, path].compactMap { raw -> String? in
             raw?.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init)
@@ -96,8 +100,10 @@ private struct CloudWireFile: Decodable {
         // Some TorBox responses repeat the folder title in short_name and name,
         // while absolute_path holds the only real video filename.
         guard let name = candidates.first(where: { $0 != parentName && !($0 as NSString).pathExtension.isEmpty }) ?? candidates.first else { return nil }
-        return LibraryCloudFile(providerID: id?.value.nonemptyCloudID, name: name, size: size, mime: mime_type ?? mimetype,
-                                path: path ?? absolute_path ?? self.name, directURL: link.flatMap(CloudLibraryClient.mediaURL))
+        return LibraryCloudFile(providerID: id?.value.nonemptyCloudID, name: name,
+                                size: size.flatMap { $0 >= 0 ? $0 : nil }, mime: mime_type ?? mimetype,
+                                path: path ?? absolute_path ?? self.name, directURL: link.flatMap(CloudLibraryClient.mediaURL),
+                                infected: infected == true)
     }
 }
 
@@ -105,27 +111,42 @@ private extension String {
     var nonemptyCloudID: String? { isEmpty ? nil : self }
 }
 
-private struct TorBoxCloudWireItem: Decodable {
+struct TorBoxCloudWireItem: Decodable {
     let id: CloudWireID?
     let name, hash, status, download_state, state: String?
     let download_finished, download_present: Bool?
     let progress: Double?
     let files: [CloudWireFile]?
+    let active, cached, airlocked: Bool?
+    let size, download_speed, total_downloaded, eta, seeds: Int64?
+    let created_at, cached_at, expires_at: String?
+    let tags: [String]?
     func mapped(kind: LibraryCloudKind) -> LibraryCloudItem? {
         guard let id = id?.value.nonemptyCloudID ?? hash?.nonemptyCloudID else { return nil }
-        let status = status ?? download_state ?? state ?? ""
-        let normalized = status.lowercased()
-        let ready = download_finished == true || download_present == true ||
-            ["cached", "completed", "complete", "downloaded", "seeding", "uploading", "ready", "finished"].contains(normalized)
+        let status = download_state ?? status ?? state ?? ""
+        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallback = ["cached", "completed", "complete", "downloaded", "seeding", "uploading", "ready", "finished"].contains(normalized)
             || (normalized.isEmpty && (progress == 1 || progress == 100))
+        // A previously finished but evicted download is not playable. Older
+        // responses omit the presence flags, so retain the status fallback.
+        let ready = airlocked != true && download_present != false && download_finished != false
+            && (download_finished == true || download_present == true || cached == true || fallback)
+        let activity = CloudActivity(
+            active: active, present: download_present, finished: download_finished, airlocked: airlocked == true,
+            bytes: CloudActivity.nonnegative(size), fraction: CloudActivity.progress(progress),
+            speed: CloudActivity.nonnegative(download_speed), received: CloudActivity.nonnegative(total_downloaded),
+            eta: CloudActivity.eta(eta), seeds: CloudActivity.nonnegative(seeds),
+            created: CloudActivity.date(created_at), cached: CloudActivity.date(cached_at),
+            expires: CloudActivity.date(expires_at), tags: tags,
+            hasProviderID: self.id?.value.nonemptyCloudID != nil)
         var seen = Set<String>()
         let files = (files ?? []).compactMap { $0.mapped(parentName: name) }.filter { seen.insert($0.id).inserted }
         return LibraryCloudItem(kind: kind, providerID: id, name: name?.nonemptyCloudID ?? id,
-                                status: status, ready: ready, files: files, hash: hash)
+                                status: status, ready: ready, files: files, hash: hash, activity: activity)
     }
 }
 
-private struct CloudEnvelope<T: Decodable>: Decodable {
+struct CloudEnvelope<T: Decodable>: Decodable {
     let success: Bool?
     let data: T?
 }
@@ -139,7 +160,7 @@ struct CloudLibraryClient: Sendable {
     typealias Fetch = @Sendable (URLRequest, RateLimiter.Kind) async throws -> (Data, HTTPURLResponse)
     var fetch: Fetch = { try await HTTP.data(for: $0, kind: $1) }
 
-    private func request<T: Decodable>(_ type: T.Type, provider: LibraryCloudProvider, path: String, key: String,
+    func request<T: Decodable>(_ type: T.Type, provider: LibraryCloudProvider, path: String, key: String,
                                        query: [URLQueryItem] = [], mint: Bool = false) async throws -> T {
         try Task.checkCancellation()
         guard !key.isEmpty else { throw URLError(.userAuthenticationRequired) }
@@ -149,12 +170,16 @@ struct CloudLibraryClient: Sendable {
         parts.path = (provider == .torbox ? "/v1/api/" : "/api/") + path
         parts.queryItems = query.isEmpty ? nil : query
         guard let url = parts.url else { throw URLError(.badURL) }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 18
+        var request = HTTP.request(url: url, timeout: 18)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         let (data, response) = try await fetch(request, provider == .torbox ? (mint ? .torboxRequestDL : .torbox) : .general)
         try Task.checkCancellation()
         guard (200..<300).contains(response.statusCode) else {
+            if provider == .torbox && (response.statusCode == 429 || response.statusCode >= 500) {
+                throw CloudRequestError.throttled
+            }
             throw URLError(response.statusCode == 401 || response.statusCode == 403 ? .userAuthenticationRequired : .badServerResponse)
         }
         return try JSONDecoder().decode(type, from: data)
@@ -165,7 +190,7 @@ struct CloudLibraryClient: Sendable {
         guard result.status == "success" else { throw URLError(.userAuthenticationRequired) }
     }
 
-    func list(_ kind: LibraryCloudKind, key: String) async throws -> [LibraryCloudItem] {
+    func list(_ kind: LibraryCloudKind, key: String, fresh: Bool = false) async throws -> [LibraryCloudItem] {
         if kind == .file {
             let result = try await request(PremiumizeResult.self, provider: .premiumize, path: "item/listall", key: key)
             guard result.status == "success", let files = result.files else { throw URLError(.badServerResponse) }
@@ -186,18 +211,18 @@ struct CloudLibraryClient: Sendable {
         var offset = 0
         var items: [LibraryCloudItem] = []
         var seen = Set<String>()
-        var previousPage: [String]?
         while true {
+            var query = [URLQueryItem(name: "offset", value: String(offset)), .init(name: "limit", value: "100")]
+            if fresh { query.append(.init(name: "bypass_cache", value: "true")) }
             let page = try await request(CloudEnvelope<[TorBoxCloudWireItem]>.self, provider: .torbox,
                                          path: kind.rawValue + "/mylist", key: key,
-                                         query: [.init(name: "offset", value: String(offset)), .init(name: "limit", value: "100")])
+                                         query: query)
             guard page.success != false, let rows = page.data else { throw URLError(.badServerResponse) }
+            let previousCount = items.count
             let mapped = rows.compactMap { $0.mapped(kind: kind) }
             items.append(contentsOf: mapped.filter { seen.insert($0.id).inserted })
             if rows.count < 100 { return items }
-            let signature = mapped.map(\.id)
-            guard !signature.isEmpty, signature != previousPage else { throw URLError(.cannotParseResponse) }
-            previousPage = signature
+            guard items.count > previousCount else { throw URLError(.cannotParseResponse) }
             offset += rows.count
         }
     }
@@ -209,7 +234,7 @@ struct CloudLibraryClient: Sendable {
 
     func playbackURL(item: LibraryCloudItem, fileID: String, key: String) async throws -> URL {
         guard !key.isEmpty, item.ready, let file = item.files.first(where: { $0.id == fileID }),
-              file.isVideo else { throw URLError(.fileDoesNotExist) }
+              file.isVideo, !file.infected, file.size != 0 else { throw URLError(.fileDoesNotExist) }
         if item.kind == .file, let direct = file.directURL { return direct }
         guard let ref = item.locator(for: file) else { throw URLError(.fileDoesNotExist) }
         return try await resolve(ref, key: key)
@@ -259,25 +284,46 @@ struct CloudLibraryScope: Hashable, Sendable {
     private(set) var scope: CloudLibraryScope?
     private var generation = UUID()
 
-    func load(scope next: CloudLibraryScope, settings: DebridSettings, client: CloudLibraryClient = .init()) async {
+    func load(scope next: CloudLibraryScope, settings: DebridSettings, client: CloudLibraryClient = .init(),
+              fresh: Bool = false) async {
         let id = UUID()
         generation = id
+        let permitted = next.enabled && CloudLibraryScope(profile: next.profile, settings: settings) == next
+        let reset = scope != next || !permitted
         scope = next
-        items = []
-        failures = []
-        loading = next.enabled
-        defer { if generation == id { loading = false } }
-        guard next.enabled else { return }
+        if reset && !items.isEmpty { items = [] }
+        if reset && !failures.isEmpty { failures = [] }
+        if loading != permitted { loading = permitted }
+        defer { if generation == id && loading { loading = false } }
+        guard permitted else { return }
+        var pages: [[LibraryCloudItem]] = []
+        var failedKinds: [LibraryCloudKind] = []
+        var torboxBlocked = false
         for kind in settings.cloudProviders.flatMap(\.kinds) {
             guard generation == id, !Task.isCancelled else { return }
+            if torboxBlocked && kind.provider == .torbox {
+                failedKinds.append(kind)
+                continue
+            }
             do {
-                let page = try await client.list(kind, key: settings.apiKey(for: kind.provider.rawValue))
+                let page = try await client.list(kind, key: settings.apiKey(for: kind.provider.rawValue), fresh: fresh)
                 guard generation == id, !Task.isCancelled else { return }
-                items.append(contentsOf: page)
+                pages.append(page)
             } catch {
                 guard generation == id, !Task.isCancelled else { return }
-                failures.append(kind)
+                failedKinds.append(kind)
+                if kind.provider == .torbox && CloudRequestError.needsBackoff(error) { torboxBlocked = true }
             }
         }
+        let changed = await Self.merge(pages, previous: items)
+        guard generation == id, !Task.isCancelled else { return }
+        if let changed { items = changed }
+        if failures != failedKinds { failures = failedKinds }
+    }
+
+    private nonisolated static func merge(_ pages: [[LibraryCloudItem]],
+                                          previous: [LibraryCloudItem]) async -> [LibraryCloudItem]? {
+        let next = pages.flatMap { $0 }
+        return previous == next ? nil : next
     }
 }

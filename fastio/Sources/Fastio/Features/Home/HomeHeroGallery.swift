@@ -343,7 +343,7 @@ private struct GalleryWheel: NSViewRepresentable {
             guard event.momentumPhase.isEmpty, !event.hasPreciseScrollingDeltas || abs(dx) > 2 else { return }
             let advance = lastScroll.map { event.timestamp - $0 > 0.145 } ?? true
             lastScroll = event.timestamp
-            if advance || event.phase.contains(.began) { move(dx < 0 ? 1 : -1) }
+            if advance || event.phase.contains(.began) { move?(dx < 0 ? 1 : -1) }
         }
     }
 }

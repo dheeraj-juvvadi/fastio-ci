@@ -134,6 +134,10 @@ struct DownloadsScreen: View {
                 section("In progress.", items: inProgress, width: width)
                 section("On this Mac.", items: completed, width: width)
             }
+            if let profile = manager.profileID {
+                EpisodeAutomationControls(profile: profile, activeID: manager.activeID, downloadCount: manager.items.count)
+                    .id(profile)
+            }
             if manager.items.isEmpty || embeddedPage { storage }
         }
         .frame(maxWidth: 1100, alignment: .leading)

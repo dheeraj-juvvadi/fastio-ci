@@ -26,13 +26,13 @@ struct DetailActionRow: View {
     var isInCollection: (String) -> Bool = { _ in false }
     var onToggleCollection: (String) -> Void = { _ in }
     var onCreateCollection: () -> Void = {}
-    @FocusState private var overflowFocused: Bool
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) { play; secondaryActions }.fixedSize()
-            VStack(alignment: .leading, spacing: 10) { play; secondaryActions }
+            HStack(spacing: 12) { play; secondaryActions }
+            VStack(alignment: .leading, spacing: 8) { play; secondaryActions }
         }
+        .environment(\.darkGlass, true)
     }
 
     private var play: some View {
@@ -45,39 +45,46 @@ struct DetailActionRow: View {
     }
 
     private var secondaryActions: some View {
-        FGlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
-                PillButton(title: "Trailer", icon: "play.circle", height: 48) { onTrailer?() }
-                    .disabled(onTrailer == nil)
-                    .help(onTrailer == nil ? "No trailer available" : "Play trailer")
-                Droplet(icon: isSaved ? "bookmark.fill" : "bookmark", size: 48,
-                        accessibilityTitle: isSaved ? "Remove from library" : "Add to library", action: onSave)
-                    .burst(when: isSaved)
-                Droplet(
-                    icon: "checkmark", size: 48, isOn: isWatched,
-                    accessibilityTitle: isWatched ? "Mark unwatched" : "Mark watched",
-                    action: onWatched
-                )
+        HStack(spacing: 0) {
+            iconButton("play.rectangle", title: "Play trailer") { onTrailer?() }
+                .disabled(onTrailer == nil)
+                .help(onTrailer == nil ? "No trailer available" : "Play trailer")
+            iconButton(isSaved ? "bookmark.fill" : "bookmark", title: isSaved ? "Remove from library" : "Add to library", action: onSave)
+            iconButton(isWatched ? "checkmark.circle.fill" : "checkmark",
+                       title: isWatched ? "Mark unwatched" : "Mark watched", action: onWatched)
                 .disabled(!watchedEnabled)
-                .fMotion(Motion.snap, value: isWatched)
-                .burst(when: isWatched)
-                Menu { overflowItems } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 17))
-                        .foregroundStyle(Theme.ink2)
-                        .frame(width: 48, height: 48)
-                }
-                .menuStyle(.button)
-                .buttonStyle(FButtonStyle())
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .focused($overflowFocused)
-                .environment(\.fButtonFocused, overflowFocused)
-                .focusEffectDisabled()
-                .help("More actions")
-                .accessibilityLabel("More actions")
+            Menu { overflowItems } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
             }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More actions")
+            .accessibilityLabel("More actions")
         }
+        .foregroundStyle(DetailPalette.ink)
+        .padding(.horizontal, 4)
+        .frame(height: 52)
+        .background(.black.opacity(0.25), in: Capsule())
+        .overlay { Capsule().strokeBorder(.white.opacity(0.10)).allowsHitTesting(false) }
+        .fGlass(Capsule())
+        .fixedSize()
+    }
+
+    private func iconButton(_ icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
     }
 
     @ViewBuilder
@@ -101,57 +108,55 @@ struct DetailActionRow: View {
     }
 }
 
-struct DetailBestSourceLine: View {
-    let source: ScoredStream?
-    let additionalCount: Int
-    let isLoading: Bool
-    let message: String?
-    var onRetry: (() -> Void)? = nil
+struct DetailPlayButton: View {
+    let title: String
+    var subtitle: String? = nil
+    var height: CGFloat
+    var isLoading = false
+    var white = true
+    var icon = "play.fill"
+    let action: () -> Void
+    @FocusState private var focused: Bool
 
     var body: some View {
-        Group {
-            if let source {
-                HStack(spacing: 8) {
-                    Circle().fill(Theme.ok).frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-                    if let quality = source.stream.quality {
-                        FTag(quality == "2160p" ? "4K" : quality, style: .quality)
-                    }
-                    ForEach(Array(source.stream.technicalBadges.prefix(2)), id: \.self) { tag in FTag(tag) }
-                    Text(additionalCount > 0 ? "Best source ready · \(additionalCount) more" : "Best source ready")
-                        .font(FFont.body)
-                        .foregroundStyle(Theme.ink.opacity(0.74))
-                        .lineLimit(1)
+        Button(action: action) {
+            HStack(spacing: height > 40 ? 11 : 8) {
+                if isLoading {
+                    FLoader(tint: white ? DetailPalette.canvas : DetailPalette.ink)
+                } else {
+                    Image(systemName: icon).font(.system(size: height > 40 ? 15 : 12, weight: .semibold))
                 }
-            } else if isLoading {
-                DetailLoadingShape().frame(width: 280, height: 22)
-            } else {
-                HStack(spacing: 10) {
-                    Text(message ?? "No sources yet.")
-                        .font(FFont.body)
-                        .foregroundStyle(Theme.ink.opacity(0.74))
-                        .lineLimit(2)
-                    if let onRetry { PillButton(title: "Retry", height: 32, action: onRetry) }
+                Text(isLoading ? "Finding source…" : title)
+                    .font(.system(size: height > 40 ? 15 : 13, weight: .semibold))
+                if !isLoading, let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: height > 40 ? 13 : 11, design: .monospaced))
+                        .foregroundStyle(white ? .black.opacity(0.65) : DetailPalette.secondary)
                 }
             }
+            .padding(.horizontal, height > 40 ? 22 : 15)
+            .frame(height: height)
+            .foregroundStyle(white ? DetailPalette.canvas : DetailPalette.ink)
+            .background(white ? Color.white : .white.opacity(0.13), in: Capsule())
+            .contentShape(Capsule())
         }
-        .frame(minHeight: 32, alignment: .leading)
+        .buttonStyle(.plain)
+        .focused($focused)
+        .focusEffectDisabled()
+        .fFocusRing(Capsule(), isFocused: focused)
+        .disabled(isLoading)
+        .fixedSize()
     }
 }
 
+/// Stable geometry while metadata arrives. No timer per placeholder.
 struct DetailLoadingShape: View {
     var isRound = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.screenIsActive) private var screenIsActive
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.1, paused: reduceMotion || !screenIsActive)) { timeline in
-            let phase = timeline.date.timeIntervalSinceReferenceDate * .pi / 0.6
-            Group {
-                if isRound { Circle().fill(Theme.raised) }
-                else { Capsule().fill(Theme.raised) }
-            }
-            .opacity(reduceMotion ? 1 : 0.85 + 0.15 * cos(phase))
+        Group {
+            if isRound { Circle().fill(DetailPalette.ink.opacity(0.09)) }
+            else { Capsule().fill(DetailPalette.ink.opacity(0.09)) }
         }
         .accessibilityHidden(true)
     }

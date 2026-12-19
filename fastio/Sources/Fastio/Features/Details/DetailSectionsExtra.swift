@@ -66,9 +66,9 @@ struct MetaCommentsSection: View {
                                     .foregroundStyle(Theme.ink3)
                             }
                         }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(.vertical, 16)
+                        .frame(maxWidth: 720, alignment: .leading)
+                        .overlay(alignment: .top) { Rectangle().fill(DetailPalette.line).frame(height: 1) }
                     }
                 }
             }
@@ -76,96 +76,107 @@ struct MetaCommentsSection: View {
     }
 }
 
-struct MetaProductionSection: View {
-    let companies: [MetaCompany]
-    let networks: [MetaCompany]
-    let countries: [String]
-    let languages: [String]
-
+struct DetailAboutSection<Ratings: View>: View {
+    let item: MediaItem
+    let extra: MetaExtra
+    let crew: [MetaCrewMember]
+    let showProduction: Bool
+    let showDetails: Bool
+    let onPerson: (Int) -> Void
     let onBrowse: (TMDBEntityCatalog) -> Void
-
-    private var entities: [TMDBEntityCatalog] {
-        companies.map { .init(entity: $0, kind: .company) }
-            + networks.map { .init(entity: $0, kind: .network) }
-    }
+    @ViewBuilder let ratings: () -> Ratings
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            MetaSectionHeader(title: "Production")
-            if !entities.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(entities) { catalog in
-                            let entity = catalog.entity
-                            Button { onBrowse(catalog) } label: {
-                                HStack(spacing: 12) {
-                                    if let raw = entity.logoPath, let url = URL(string: raw) {
-                                        CachedImage(url: url, contentMode: .fit, targetSize: CGSize(width: 40, height: 38),
-                                                    placeholder: { Color.clear }, failure: { Color.clear })
-                                            .frame(width: 40, height: 38)
-                                    }
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        Text(entity.name).font(FFont.body.weight(.semibold))
-                                            .foregroundStyle(Theme.ink).lineLimit(2)
-                                        Text([catalog.kind == .network ? "Network" : "Studio", entity.country]
-                                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                                            .font(FFont.caption).foregroundStyle(Theme.ink2)
-                                    }
-                                    Spacer(minLength: 4)
-                                    Image(systemName: "chevron.right").foregroundStyle(Theme.ink3)
+        VStack(alignment: .leading, spacing: 16) {
+            MetaSectionHeader(title: "About")
+            ratings()
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 320), spacing: 16, alignment: .topLeading)],
+                      alignment: .leading, spacing: 24) {
+                if showProduction {
+                    ForEach(crewGroups) { group in
+                        fact(group.label) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(group.people) { person in
+                                    factLink(person.name, enabled: person.id > 0) { onPerson(person.id) }
                                 }
-                                .padding(14).frame(width: 206, alignment: .leading)
-                                .background(Theme.fill, in: RoundedRectangle(cornerRadius: 14))
                             }
-                            .buttonStyle(.plain)
-                            .disabled(entity.id <= 0)
-                            .accessibilityLabel("Browse \(entity.name)")
                         }
                     }
-                    .padding(.vertical, 4)
+                    if !extra.companies.isEmpty { entities("Studios", extra.companies, kind: .company) }
+                    if !extra.networks.isEmpty { entities("Networks", extra.networks, kind: .network) }
+                    if !extra.languages.isEmpty { fact("Language") { Text(extra.languages.joined(separator: ", ")) } }
                 }
-            }
-            if !countries.isEmpty {
-                Text("Countries: \(countries.joined(separator: ", "))")
-                    .font(FFont.caption)
-                    .foregroundStyle(Theme.ink2)
-            }
-            if !languages.isEmpty {
-                Text("Languages: \(languages.joined(separator: ", "))")
-                    .font(FFont.caption)
-                    .foregroundStyle(Theme.ink2)
-            }
-        }
-    }
-}
-
-struct MetaDetailsTable: View {
-    let extra: MetaExtra
-    let mediaType: MediaType
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            MetaSectionHeader(title: "Details")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 320), spacing: 32, alignment: .topLeading)],
-                      alignment: .leading, spacing: 22) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.0).jbs(12).foregroundStyle(Theme.ink2)
-                        Text(row.1)
-                            .jbs(14)
-                            .monospacedDigit()
-                            .foregroundStyle(Theme.ink)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                if showDetails {
+                    ForEach(Array(detailRows.enumerated()), id: \.offset) { _, row in
+                        fact(row.0) {
+                            Text(row.1).font(.system(size: 13, design: monoLabels.contains(row.0) ? .monospaced : .default))
+                                .textSelection(.enabled)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .combine)
+                    if let homepage = extra.homepage, let url = URL(string: homepage),
+                       ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                        fact("Homepage") { Link(destination: url) { Text(homepage).underline() } }
+                    }
+                }
+                if (showProduction || showDetails) && !extra.countries.isEmpty {
+                    fact("Countries") { Text(extra.countries.joined(separator: ", ")) }
                 }
             }
         }
     }
 
-    private var rows: [(String, String)] {
+    private struct CrewGroup: Identifiable {
+        let label: String
+        let people: [MetaCrewMember]
+        var id: String { label }
+    }
+
+    private var crewGroups: [CrewGroup] {
+        let jobs = [
+            ("Director", ["Director"]), ("Writers", ["Writer", "Screenplay", "Story"]),
+            ("Music", ["Original Music Composer"]), ("Cinematography", ["Director of Photography"]),
+            ("Editor", ["Editor"]), ("Crew", [])
+        ]
+        let featured = Set(jobs.flatMap { $0.1 })
+        return jobs.compactMap { label, roles in
+            var ids = Set<Int>()
+            let people = crew.filter { person in
+                (roles.isEmpty ? !featured.contains(person.job) : roles.contains(person.job)) && ids.insert(person.id).inserted
+            }
+            return people.isEmpty ? nil : CrewGroup(label: label, people: people)
+        }
+    }
+
+    private let monoLabels: Set<String> = ["Release date", "Runtime", "Budget", "Revenue", "IMDb", "TMDB", "Seasons", "Episodes"]
+
+    private func fact<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.system(size: 12)).foregroundStyle(DetailPalette.secondary)
+            value().font(.system(size: 13)).foregroundStyle(DetailPalette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func factLink(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).underline(enabled, color: DetailPalette.muted).multilineTextAlignment(.leading)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private func entities(_ label: String, _ companies: [MetaCompany], kind: TMDBEntityCatalog.Kind) -> some View {
+        fact(label) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(companies) { company in
+                    factLink(company.name, enabled: company.id > 0) { onBrowse(.init(entity: company, kind: kind)) }
+                }
+            }
+        }
+    }
+
+    private var detailRows: [(String, String)] {
         var rows: [(String, String)] = []
         func add(_ label: String, _ value: String?) {
             if let value, !value.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -178,39 +189,16 @@ struct MetaDetailsTable: View {
         add("Release date", MetaFormat.date(extra.releaseDate))
         add("Genres", extra.genres.isEmpty ? nil : extra.genres.joined(separator: ", "))
         add("Runtime", MetaFormat.runtime(extra.runtimeMinutes))
-        if mediaType == .series || mediaType == .tv {
+        if item.type == .series || item.type == .tv {
             add("Seasons", extra.seasonCount.map(String.init))
             add("Episodes", extra.episodeCount.map(String.init))
         }
         add("Certification", extra.certification)
         add("Budget", MetaFormat.money(extra.budget))
         add("Revenue", MetaFormat.money(extra.revenue))
-        add("Countries", extra.countries.isEmpty ? nil : extra.countries.joined(separator: ", "))
-        add("Networks", extra.networks.isEmpty ? nil : extra.networks.map(\.name).joined(separator: ", "))
-        add("IMDB", extra.imdbID)
+        add("IMDb", extra.imdbID ?? item.imdbID)
         add("TMDB", extra.tmdbID.map(String.init))
-        add("Homepage", extra.homepage)
         return rows
-    }
-}
-
-struct MetaCollectionSection: View {
-    let collection: MetaCollection
-    let items: [MediaItem]
-    var onOpen: ((MediaItem) -> Void)?
-    var onViewCollection: (() -> Void)? = nil
-    @FocusState private var focused: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            MetaSectionHeader(title: collection.name, count: items.count, action: onViewCollection)
-            DetailRail(ids: items.map(\.id), focus: $focused) {
-                ForEach(items) { item in
-                    HomePosterCard(item: item, width: 148, onOpenDetails: onOpen, rowFocus: $focused, focusID: item.id)
-                        .id(item.id)
-                }
-            }
-        }
     }
 }
 

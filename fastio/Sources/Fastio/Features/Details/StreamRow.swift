@@ -1,9 +1,11 @@
 import SwiftUI
 
 struct StreamRow: View {
+    static let height: CGFloat = 48
     let scored: ScoredStream
+    var preparedFacts: DetailSourceFacts? = nil
     var isStarting = false
-    var isBest = false
+    var compact = false
     var onSelect: () -> Void
     var onWarm: ((Bool) -> Void)? = nil
     var focus: FocusState<String?>.Binding
@@ -11,67 +13,78 @@ struct StreamRow: View {
     var onInfo: () -> Void
 
     @State private var hovering = false
-    @State private var infoHovering = false
-    @FocusState private var infoFocused: Bool
     private var focused: Bool { focus.wrappedValue == scored.id }
-    private var active: Bool { hovering || infoHovering || focused || infoFocused }
 
-    var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onSelect) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        SourcePickerTags(scored: scored)
-                        SourcePickerFileName(stream: scored.stream)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: .trailing, spacing: 7) {
-                        Text(scored.stream.sizeLabel ?? "Size unknown")
-                            .font(FFont.caption)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(Theme.ink)
-                        SourcePickerAvailability(stream: scored.stream)
-                    }
-                    if isStarting { FLoader() }
-                }
-                .frame(minHeight: 54)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focused(focus, equals: scored.id)
-            .focusEffectDisabled()
-            .onMoveCommand(perform: onMove)
-            .onKeyPress(.return) { onSelect(); return .handled }
-            .accessibilityLabel(accessibilityTitle)
-            .accessibilityHint("Return plays this source. Arrow keys move between sources.")
-            .accessibilityAction(named: Text("Stream info"), onInfo)
-
-            // Built for the row in use only; a hidden button per row is not free.
-            if active {
-                Droplet(icon: "info", size: 32, accessibilityTitle: "Stream info", action: onInfo)
-                    .focused($infoFocused)
-                    .onHover { infoHovering = $0 }
-                    .help("Source details")
-            } else {
-                Color.clear.frame(width: 32, height: 32)
-            }
+    private var statusSymbol: String? {
+        switch scored.stream.availability {
+        case .cached: return "bolt.fill"
+        case .pending: return "hourglass"
+        case .unavailable: return "exclamationmark.circle"
+        case .uncached: return "icloud.and.arrow.down"
+        case .unknown: return nil
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background {
-            if active || isStarting {
-                Capsule().fill(.white.opacity(0.05)).allowsHitTesting(false)
-            }
-        }
-        .fFocusRing(Capsule(), isFocused: focused)
-        .onHover { hovering = $0; onWarm?($0) }
-        .onChange(of: focused) { _, value in onWarm?(value) }
     }
 
-    private var accessibilityTitle: String {
-        [isBest ? "Best match" : nil, scored.stream.quality, scored.addonName,
-         scored.stream.sizeLabel, scored.stream.availability.label]
-            .compactMap { $0 }.joined(separator: ", ")
+    var body: some View {
+        let facts = preparedFacts ?? DetailSourceFacts(scored.stream)
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(facts.release ?? "—").fontWeight(.semibold)
+                        .frame(width: compact ? 48 : 60, alignment: .leading)
+                    Text(facts.range ?? "—")
+                        .foregroundStyle(DetailPalette.secondary)
+                        .frame(width: compact ? 57 : 73, alignment: .leading)
+                    Text(facts.audio ?? "—")
+                        .foregroundStyle(DetailPalette.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if isStarting { FLoader() }
+                    Text(facts.size(precision: 2) ?? "—")
+                        .font(.system(size: compact ? 10.5 : 12, design: .monospaced))
+                        .fixedSize()
+                }
+                HStack(spacing: 8) {
+                    Text(facts.shortFilename ?? "Unnamed source")
+                        .font(.system(size: 11, design: .monospaced))
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let statusSymbol {
+                        Image(systemName: statusSymbol).font(.system(size: 9))
+                            .foregroundStyle(DetailPalette.ink)
+                            .help(facts.availability.label)
+                    }
+                    Text(scored.addonName)
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .frame(maxWidth: 84, alignment: .trailing)
+                }
+                .foregroundStyle(DetailPalette.muted)
+            }
+            .font(.system(size: compact ? 11.5 : 13))
+            .foregroundStyle(DetailPalette.ink)
+            .lineLimit(1)
+            .frame(height: Self.height)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused(focus, equals: scored.id)
+        .focusEffectDisabled()
+        .fFocusRing(RoundedRectangle(cornerRadius: 8), isFocused: focused)
+        .onMoveCommand(perform: onMove)
+        .onKeyPress(.return) { onSelect(); return .handled }
+        .background {
+            if hovering || focused || isStarting {
+                RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.06))
+            }
+        }
+        .onHover { hovering = $0; onWarm?($0 || focused) }
+        .onChange(of: focused) { _, value in onWarm?(value || hovering) }
+        .help(facts.filename ?? facts.title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([facts.title, facts.range, facts.audio, facts.size(), scored.addonName,
+                             scored.stream.availability.label].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint("Return plays this source. Arrow keys move between sources.")
+        .accessibilityAction(named: Text("Stream info"), onInfo)
     }
 }
 
@@ -100,33 +113,5 @@ struct SourcePickerTags: View {
             scored.stream.hintText.localizedCaseInsensitiveContains($0)
         }
         return [format?.uppercased()].compactMap { $0 } + scored.stream.technicalBadges
-    }
-}
-
-struct SourcePickerFileName: View {
-    let stream: Stream
-
-    var body: some View {
-        Text(stream.behaviorHints?.filename ?? stream.name ?? stream.title ?? "Unnamed source")
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(Theme.ink2)
-            .lineLimit(1)
-            .truncationMode(.middle)
-    }
-}
-
-struct SourcePickerAvailability: View {
-    let stream: Stream
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(stream.isCached ? Theme.ok : Theme.ink3).frame(width: 6, height: 6)
-            Text(stream.availability.label)
-                .jbs(11, .semibold)
-                .foregroundStyle(stream.isCached ? Theme.ink2 : Theme.ink3)
-                .lineLimit(1)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(stream.availability.label)
     }
 }

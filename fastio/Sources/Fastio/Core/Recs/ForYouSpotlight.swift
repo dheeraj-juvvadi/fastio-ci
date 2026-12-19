@@ -2,6 +2,41 @@ import FastioRecs
 import FastioRecsBridge
 import Foundation
 
+/// A profile-scoped value for Home's final history and playback checks.
+/// Exact keys only. Nothing is looked up by title text or bare number.
+struct ForYouSpotlightIdentity: Sendable {
+    private let resolved: [String: Int]
+
+    init(_ resolved: [String: Int] = [:]) { self.resolved = resolved }
+
+    func title(_ raw: String, type: MediaType) -> TitleID? {
+        guard raw.utf8.count <= 64, type != .channel else { return nil }
+        let media = RecsMedia(id: raw, kind: type == .movie ? .movie : .tv)
+        guard let id = media.directID ?? (media.imdb == nil ? nil : resolved[media.key]), id > 0 else { return nil }
+        return TitleID(media.kind, id)
+    }
+
+    func series(for card: RecsPage.Card, in known: [String: MediaItem]) -> MediaItem? {
+        guard card.id.kind == .tv else { return nil }
+        var keys = [String]()
+        if let season = card.season, season > 0, let episode = card.episode, episode > 0,
+           let video = card.episodeID, video.utf8.count <= 160 {
+            let suffix = ":\(season):\(episode)"
+            if video.hasSuffix(suffix) {
+                let raw = String(video.dropLast(suffix.count))
+                if title(raw, type: .series) == card.id, let imdb = RecsMedia(id: raw, kind: .tv).imdb {
+                    keys = [raw, imdb, "imdb:" + imdb]
+                }
+            }
+        }
+        keys.append("tmdb:\(card.id.tmdb)")
+        for key in keys {
+            if let item = known[key], item.id == key, title(key, type: item.type) == card.id { return item }
+        }
+        return nil
+    }
+}
+
 /// Copy-on-write snapshots captured together on the main actor. All sampling,
 /// ID matching, date parsing and cache reads happen in the background.
 struct ForYouSpotlight: Sendable {
@@ -15,6 +50,7 @@ struct ForYouSpotlight: Sendable {
 
     func metadata(resolved: [String: Int], cache: ForYouSpotlightCache, now: Date = .now,
                   lookup: @Sendable (String) async -> Data?) async -> [RecsSpotlightMetadata] {
+        let identities = ForYouSpotlightIdentity(resolved)
         var order = [TitleID]()
         var seen = Set<TitleID>()
         var items = [TitleID: MediaItem]()
@@ -22,7 +58,7 @@ struct ForYouSpotlight: Sendable {
             if id.tmdb > 0, order.count < Self.titleLimit, seen.insert(id).inserted { order.append(id) }
         }
         func add(_ item: MediaItem) {
-            guard let id = Self.identity(item.id, type: item.type, resolved: resolved) else { return }
+            guard let id = identities.title(item.id, type: item.type) else { return }
             include(id)
             guard seen.contains(id) else { return }
             if var existing = items[id] {
@@ -64,9 +100,11 @@ struct ForYouSpotlight: Sendable {
             let item = items[id]
             var details: ForYouSpotlightCache.Details?
             if index < Self.lookupLimit, remainingBytes > 0, let key = cache.key(for: id),
-               let data = await lookup(key), data.count <= min(remainingBytes, 256 * 1_024) {
+               let data = await lookup(key) {
+                guard !Task.isCancelled else { return [] }
                 remainingBytes -= data.count
-                if let value = try? JSONDecoder().decode(ForYouSpotlightCache.Details.self, from: data),
+                if remainingBytes >= 0, data.count <= 256 * 1_024,
+                   let value = try? JSONDecoder().decode(ForYouSpotlightCache.Details.self, from: data),
                    value.id == id.tmdb { details = value }
             }
             let imdb = item.flatMap { RecsMedia(id: $0.id, kind: id.kind).imdb }
@@ -76,18 +114,11 @@ struct ForYouSpotlight: Sendable {
                 ?? Self.publicArt(TMDBImage.backdrop(details?.backdrop_path))
             let logo = Self.publicArt(cache.logo(in: details)) ?? Self.publicArt(item?.logo, role: "logo", imdb: imdb)
             let episodes = id.kind == .tv ? Self.episodes(item?.videos ?? [], for: id, imdb: imdb,
-                resolved: resolved, details: details, now: now) : []
+                identities: identities, details: details, now: now) : []
             guard poster != nil || backdrop != nil || logo != nil || !episodes.isEmpty else { continue }
             output.append(RecsSpotlightMetadata(id: id, poster: poster, backdrop: backdrop, logo: logo, episodes: episodes))
         }
         return output
-    }
-
-    private static func identity(_ raw: String, type: MediaType, resolved: [String: Int]) -> TitleID? {
-        guard raw.utf8.count <= 64, type != .channel else { return nil }
-        let media = RecsMedia(id: raw, kind: type == .movie ? .movie : .tv)
-        guard let id = media.directID ?? (media.imdb == nil ? nil : resolved[media.key]), id > 0 else { return nil }
-        return TitleID(media.kind, id)
     }
 
     /// Do not forward addon addresses, credentials, server paths or queries.
@@ -103,10 +134,10 @@ struct ForYouSpotlight: Sendable {
     }
 
     private static func episodes(_ videos: [Video], for title: TitleID, imdb: String?,
-                                 resolved: [String: Int], details: ForYouSpotlightCache.Details?,
+                                 identities: ForYouSpotlightIdentity, details: ForYouSpotlightCache.Details?,
                                  now: Date) -> [SpotlightEpisode] {
         // Addons use both newest-first and oldest-first ordering.
-        let sample = Array(videos.prefix(64)) + videos.dropFirst(64).suffix(192)
+        let sample = Array(videos.prefix(32)) + videos.dropFirst(32).suffix(32)
         var unique = [String: SpotlightEpisode]()
         var ambiguous = Set<String>()
         for video in sample {
@@ -115,7 +146,7 @@ struct ForYouSpotlight: Sendable {
                   let released = airDate(video.released), video.id.utf8.count <= 160 else { continue }
             let suffix = ":\(season):\(episode)"
             guard video.id.hasSuffix(suffix),
-                  identity(String(video.id.dropLast(suffix.count)), type: .series, resolved: resolved) == title else { continue }
+                  identities.title(String(video.id.dropLast(suffix.count)), type: .series) == title else { continue }
             var still = publicArt(video.thumbnail)
             if let imdb, let raw = video.thumbnail, raw.utf8.count <= 300,
                raw == "https://episodes.metahub.space/\(imdb)/\(season)/\(episode)/w780.jpg" { still = raw }
@@ -125,7 +156,8 @@ struct ForYouSpotlight: Sendable {
             unique[suffix] = fact
         }
         let recent = unique.compactMap { key, fact -> SpotlightEpisode? in
-            guard !ambiguous.contains(key), (0.0...14 * 86_400).contains(now.timeIntervalSince(fact.released)) else { return nil }
+            guard !ambiguous.contains(key),
+                  (0.0...(14.0 * 86_400)).contains(now.timeIntervalSince(fact.released)) else { return nil }
             return fact
         }
         return Array(recent.sorted { ($0.season, $0.episode) < ($1.season, $1.episode) }.prefix(16))

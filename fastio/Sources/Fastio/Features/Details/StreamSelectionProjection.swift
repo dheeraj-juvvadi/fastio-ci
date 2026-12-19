@@ -1,6 +1,6 @@
 import Foundation
 
-struct StreamProviderGroup: Identifiable {
+struct StreamProviderGroup: Identifiable, Sendable {
     let id: String
     let name: String
     let streams: [ScoredStream]

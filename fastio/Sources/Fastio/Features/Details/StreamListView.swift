@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 struct StreamListView: View {
     let item: MediaItem
@@ -15,14 +16,30 @@ struct StreamListView: View {
     var containerWidth: CGFloat = 1440
     var roomRelease: PartyReleaseHint? = nil
     var originalLanguage: String? = nil
+    let episodeRuntime: Double?
 
     @ObservedObject private var settings = Settings.shared
-    @ObservedObject private var player = PlayerBridge.shared
-    @ObservedObject private var history = WatchHistory.shared
+    private let player = PlayerBridge.shared
+    @State private var isPlaying = false
+    @State private var playbackFailed = false
+    @State private var historyEntry: WatchHistoryEntry?
     @ObservedObject private var externalPlayer = ExternalPlayerLauncher.shared
     @StateObject private var loader: StreamsLoader
-    @State private var memo = PickerMemo()
+    @State private var projection = DetailSourceProjection()
+    @State private var memoryReady = false
+    @State private var retryTask: Task<Void, Never>?
+    @State private var startingTask: Task<Void, Never>?
+    @State private var hasInteracted = false
     private let sharesLoader: Bool
+    private let reloadShared: (() -> Void)?
+    @State private var rowBudget = 0
+    private static let stagedRowCount = 8
+
+    private var showsRows: Bool {
+        guard loader.hasRequested(item: item, video: video, settings: settings) else { return false }
+        if loader.streams.isEmpty { return loader.errorMessage != nil || loader.emptyMessage != nil }
+        return projection.request?.target == target && rowBudget > 0
+    }
 
     @State private var startingID: String?
     @State private var warmTask: Task<Void, Never>?
@@ -40,12 +57,12 @@ struct StreamListView: View {
     @State private var selectedResolution: String?
     @State private var searchText = ""
     @State private var showsSearch = false
-    @State private var showsLowerResolutions = false
     @FocusState private var focusedStream: String?
     @FocusState private var searchFocused: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.screenIsActive) private var screenIsActive
 
     /// `loader`: the list the page behind already holds for this same title or
     /// episode. Without one the picker asks the addons itself.
@@ -54,7 +71,8 @@ struct StreamListView: View {
          choosingReplacement: Bool = false, replacementPosition: Double? = nil,
          resumeRepair: ResumeRepairAttempt? = nil, sheetHeight: CGFloat = 620,
          containerWidth: CGFloat = 1440, roomRelease: PartyReleaseHint? = nil,
-         originalLanguage: String? = nil, loader: StreamsLoader? = nil) {
+         originalLanguage: String? = nil, episodeRuntime: Double? = nil, loader: StreamsLoader? = nil,
+         reloadShared: (() -> Void)? = nil) {
         self.item = item
         self.video = video
         self.onClose = onClose
@@ -67,7 +85,9 @@ struct StreamListView: View {
         self.containerWidth = containerWidth
         self.roomRelease = roomRelease
         self.originalLanguage = originalLanguage
+        self.episodeRuntime = episodeRuntime
         sharesLoader = loader != nil
+        self.reloadShared = reloadShared
         _loader = StateObject(wrappedValue: loader ?? StreamsLoader())
     }
 
@@ -79,92 +99,214 @@ struct StreamListView: View {
         return item.name
     }
 
+    private var target: DetailSourceTarget {
+        DetailSourceTarget(item: item, video: video, profile: settings.activeProfileID)
+    }
+
+    private var query: DetailSourceQuery {
+        DetailSourceQuery(target: target, version: loader.streamsVersion, selection: settings.streamSelection,
+                          displaySelection: displaySelection, provider: selectedProviderID, showAll: showingAllStreams,
+                          remembered: rememberedSource, resolution: selectedResolution, search: searchText,
+                          roomRelease: roomRelease)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        lifecycle
+            .task(id: screenIsActive ? target : nil) { if screenIsActive { await loadPicker() } }
+            .task(id: screenIsActive ? query : nil) { if screenIsActive { await prepareRows() } }
+            .onChange(of: loader.settledTarget) { _, settled in
+                if screenIsActive, settled == target, memoryReady { finishLookup() }
+            }
+            .onReceive(WatchHistory.shared.$entries) { entries in
+                if screenIsActive { updateHistory(entries) }
+            }
+            .onChange(of: settings.streamSelection) { _, _ in cancelAutoplay() }
+            .onChange(of: settings.playback.upNext) { _, _ in cancelAutoplay() }
+            .onChange(of: screenIsActive) { _, active in if !active { stopTasks() } }
+            .onDisappear(perform: stopTasks)
+            .sheet(isPresented: $showingSettings) { StreamsSettingsScreen(onBack: { showingSettings = false }) }
+            .sheet(item: $infoStream) { StreamInfoSheet(scored: $0) }
+    }
+
+    private var lifecycle: some View {
+        panelBody
+            .background {
+                if screenIsActive {
+                    // Ignore frame and telemetry publishes. Only these two
+                    // changes affect the content of a visible source panel.
+                    Color.clear
+                        .onReceive(player.$isRunning.removeDuplicates()) { running in
+                            if isPlaying != running { isPlaying = running }
+                            if running && startingID != nil { startingID = nil }
+                        }
+                        .onReceive(player.$state.removeDuplicates()) { state in
+                            let failed: Bool
+                            if case .failed = state { failed = true } else { failed = false }
+                            if playbackFailed != failed { playbackFailed = failed }
+                        }
+                }
+            }
+            .simultaneousGesture(TapGesture().onEnded { cancelAutoplay() })
+            .onKeyPress(.escape) { closePicker(); return .handled }
+            .onKeyPress { _ in cancelAutoplay(); return .ignored }
+            .onExitCommand(perform: closePicker)
+    }
+
+    private func stopTasks() {
+        if !sharesLoader { loader.cancelPending() }
+        warmTask?.cancel()
+        retryTask?.cancel()
+        startingTask?.cancel()
+        if startingID != nil { startingID = nil }
+        cancelAutoplay()
+    }
+
+    private var panelBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
             header
-            selectionControls
-            content
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+            VStack(alignment: .leading, spacing: 10) {
+                if !showsRows { selectionPlaceholders }
+                else if !loader.streams.isEmpty { selectionControls }
+                if !showsRows || !loader.streams.isEmpty { resumeBanner }
+            }
+            .padding(.horizontal, pickerWidth < 400 ? 18 : 22)
+            .padding(.top, !showsRows || !loader.streams.isEmpty ? 14 : 0)
+            if showsRows {
+                content.padding(.top, 12)
+                filterRecovery
+            } else {
+                sourcePlaceholders.padding(.horizontal, 12).padding(.top, 12)
+            }
         }
-        .padding(24)
-        .frame(width: pickerWidth, height: max(360, sheetHeight), alignment: .topLeading)
-        .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .frame(width: pickerWidth, height: max(0, sheetHeight), alignment: .topLeading)
+        .background(DetailPalette.canvas, in: RoundedRectangle(cornerRadius: 20))
+        .clipShape(RoundedRectangle(cornerRadius: 20))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20).strokeBorder(DetailPalette.line).allowsHitTesting(false)
+        }
         .environment(\.flatControls, true)
         .artContext(false)
         .presentationBackground(.clear)
-        .task(id: "\(settings.activeProfileID?.uuidString ?? "")/\(video?.id ?? item.id)") {
-            guard !SnapshotHarness.isActive else { return }
-            if !sharesLoader { _ = player.beginTimeline(playbackKey: WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode)) }
-            cancelAutoplay()
-            userPickedStream = false
-            startFromBeginning = initialStartFromBeginning ?? !settings.playback.alwaysResume
-            rememberedSource = nil
-            if let profileID = settings.activeProfileID {
-                let saved = await StreamSourceMemory.shared.source(itemID: item.id,
-                    mediaType: item.type.rawValue, profileID: profileID)
-                guard !Task.isCancelled, settings.activeProfileID == profileID else { return }
-                rememberedSource = saved
+    }
+
+    private func prepareRows() async {
+        let input = query
+        guard !loader.streams.isEmpty, loader.hasRequested(item: item, video: video, settings: settings) else {
+            if rowBudget != 0 { rowBudget = 0 }
+            if projection.request != nil { projection = DetailSourceProjection() }
+            if focusedStream != nil { focusedStream = nil }
+            return
+        }
+        if projection.request != input {
+            let streams = loader.streams
+            let preparation = Task.detached(priority: .userInitiated) {
+                DetailSourceProjection(streams, query: input)
             }
-            let wait = settings.streamSelection.discoveryWait
-            if wait >= 0, pickerAutoplay.autoplayMode != .manual, !explicitSelection, !choosingReplacement, roomRelease == nil {
-                discoveryTimer = Task {
-                    do { try await Task.sleep(for: .seconds(wait)) } catch { return }
-                    guard !Task.isCancelled, !userPickedStream else { return }
-                    discoveryElapsed = true
-                    scheduleAutoPlay()
-                }
+            let result = await withTaskCancellationHandler { await preparation.value } onCancel: { preparation.cancel() }
+            guard !Task.isCancelled, query == input else { return }
+            projection = result
+            if let focusedStream, result.indices[focusedStream] == nil { self.focusedStream = result.visibleIDs.first }
+            if rowBudget == 0 { rowBudget = 1 }
+            if memoryReady && (discoveryElapsed || loader.settledTarget == target) { scheduleAutoPlay() }
+        }
+        guard rowBudget != .max else { return }
+        // Real rows and their stand-ins share one 48 pt slot. Give the best
+        // match and each small pair of native menus separate layout turns.
+        let limit = min(Self.stagedRowCount, projection.visible.count) + 1
+        while rowBudget < limit {
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+            guard !Task.isCancelled, rowBudget != .max else { return }
+            rowBudget = min(limit, rowBudget + 2)
+        }
+        do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+        guard !Task.isCancelled else { return }
+        rowBudget = .max
+    }
+
+    private func updateHistory(_ entries: [WatchHistoryEntry]) {
+        let playbackKey = WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode)
+        let latest = entries.first { $0.id == playbackKey }
+        if historyEntry != latest { historyEntry = latest }
+    }
+
+    private func loadPicker() async {
+        guard screenIsActive, !SnapshotHarness.isActive else { return }
+        updateHistory(WatchHistory.shared.entries)
+        let request = target
+        if memoryReady { memoryReady = false }
+        if !sharesLoader {
+            _ = player.beginTimeline(playbackKey: WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode))
+        }
+        let initial = initialStartFromBeginning ?? !settings.playback.alwaysResume
+        if !hasInteracted && startFromBeginning != initial { startFromBeginning = initial }
+        let saved: RememberedStreamSource?
+        if let profileID = request.profile {
+            saved = await StreamSourceMemory.shared.selectedSource(itemID: item.id, mediaType: item.type.rawValue, profileID: profileID)
+        } else { saved = nil }
+        guard !Task.isCancelled, request == target else { return }
+        if rememberedSource != saved { rememberedSource = saved }
+        memoryReady = true
+        let wait = settings.streamSelection.discoveryWait
+        if wait >= 0, !userPickedStream, pickerAutoplay.autoplayMode != .manual, !explicitSelection,
+           !choosingReplacement, roomRelease == nil {
+            discoveryTimer = Task {
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+                guard !Task.isCancelled, !userPickedStream, target == request else { return }
+                if !discoveryElapsed { discoveryElapsed = true }
+                scheduleAutoPlay()
             }
-            if sharesLoader { await loader.settle(item: item, video: video, settings: settings) }
-            else { await loader.load(item: item, video: video, settings: settings) }
-            guard !Task.isCancelled else { return }
-            discoveryTimer?.cancel()
-            if !sharesLoader { player.streamsReady(playbackKey: WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode)) }
-            scheduleAutoPlay()
         }
-        .onChange(of: loader.streams.count) { _, _ in
-            if discoveryElapsed { scheduleAutoPlay() }
+        if sharesLoader {
+            // The page may still be launching this exact request. Its
+            // completion signal covers both "already ready" and late results.
+            if loader.settledTarget == request { finishLookup() }
+        } else {
+            await loader.load(item: item, video: video, settings: settings)
+            guard !Task.isCancelled, request == target else { return }
+            player.streamsReady(playbackKey: WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode))
+            finishLookup()
         }
-        .onChange(of: settings.streamSelection) { _, _ in cancelAutoplay() }
-        .onChange(of: settings.playback.upNext) { _, _ in cancelAutoplay() }
-        .simultaneousGesture(TapGesture().onEnded { cancelAutoplay() })
-        .onKeyPress { _ in cancelAutoplay(); return .ignored }
-        .onKeyPress(.escape) { closePicker(); return .handled }
-        .onExitCommand(perform: closePicker)
-        .onChange(of: player.isRunning) { _, running in
-            if running { startingID = nil }
-        }
-        .onDisappear {
-            warmTask?.cancel()
-            cancelAutoplay()
-        }
-        .sheet(isPresented: $showingSettings) { StreamsSettingsScreen(onBack: { showingSettings = false }) }
-        .sheet(item: $infoStream) { StreamInfoSheet(scored: $0) }
+    }
+
+    private func finishLookup() {
+        discoveryTimer?.cancel()
+        scheduleAutoPlay()
     }
 
     private var pickerWidth: CGFloat { Self.width(in: containerWidth) }
 
-    static func width(in container: CGFloat) -> CGFloat {
-        if container < 1100 { return max(320, min(520, container * 0.9)) }
-        return container < 1280 ? 480 : 560
+    static func width(in container: CGFloat) -> CGFloat { DetailLayout.pickerWidth(in: container) }
+
+    private var sourceSubtitle: String {
+        if let video, let code = DetailFormatting.episodeCode(season: video.season, episode: video.episode, separator: " ") {
+            return [code, video.title].compactMap { $0 }.joined(separator: " · ")
+        }
+        return [item.name, item.year.map(String.init)].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Choose a source")
-                        .font(FFont.page)
-                        .foregroundStyle(Theme.ink)
-                        .accessibilityAddTraits(.isHeader)
-                    Text([playbackTitle, item.year.map(String.init), "\(pickerStreams.count) sources"]
-                        .compactMap { $0 }.joined(separator: " · "))
-                        .font(FFont.caption)
-                        .foregroundStyle(Theme.ink2)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 9) {
+                Text("Sources")
+                    .font(.system(size: 20, weight: .semibold))
+                    .tracking(-0.4)
+                    .foregroundStyle(DetailPalette.ink)
+                    .accessibilityAddTraits(.isHeader)
+                if showsRows && !loader.streams.isEmpty {
+                    Text("\(projection.streams.count) of \(loader.streams.count)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(DetailPalette.muted)
+                        .fixedSize()
                 }
                 Spacer(minLength: 0)
                 headerActions
             }
+            Text(sourceSubtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(DetailPalette.secondary)
+                .lineLimit(1)
             if let attempt = resumeRepair {
                 HStack(spacing: 12) {
                     Text("This release returned a short provider video. Choose another source or retry this release.")
@@ -178,7 +320,7 @@ struct StreamListView: View {
                     }
                 }
             }
-            if showsSearch && loader.streams.count > 30 {
+            if showsSearch && !loader.streams.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Theme.ink3)
                     TextField("Find a source", text: $searchText)
@@ -202,11 +344,12 @@ struct StreamListView: View {
 
     private var headerActions: some View {
         HStack(spacing: 4) {
-            if loader.streams.count > 30 {
+            if !loader.streams.isEmpty {
                 Droplet(icon: "magnifyingglass", size: 32, accessibilityTitle: "Find a source") {
                     cancelAutoplay()
-                    showsSearch = true
-                    searchFocused = true
+                    showsSearch.toggle()
+                    if showsSearch { searchFocused = true }
+                    else if !searchText.isEmpty { searchText = "" }
                 }
                 .keyboardShortcut("f", modifiers: .command)
             }
@@ -238,9 +381,9 @@ struct StreamListView: View {
             }
         } else if startingID != nil {
             banner(text: "Starting playback", systemImage: "hourglass", showStop: false)
-        } else if player.isRunning {
+        } else if isPlaying {
             banner(text: "Playing in player", systemImage: "play.circle.fill", showStop: true)
-        } else if case .failed = player.state {
+        } else if playbackFailed {
             HStack {
                 Text("Playback failed. Try another stream or refresh.")
                 Spacer()
@@ -267,23 +410,17 @@ struct StreamListView: View {
 
     @ViewBuilder
     private var content: some View {
-        // Each of these sorts and filters every stream, so cache them per
-        // data/filter key instead of re-sorting on every row-staging tick.
-        let remembered = rememberedCandidate
-        let projection = currentProjection(remembered: remembered)
         let streams = projection.streams
+        let remembered = projection.remembered
         let recommended = projection.recommended
         let groups = projection.groups
-        let lowerCount = projection.lowerCount
-        // Every row's menu lists the addons.
-        let providers = allProviderGroups
+        let providers = projection.providers
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     statusBanner
-                    resumeBanner
-                    if let hint = roomRelease {
-                        if let match = hint.match(in: streams) {
+                    if roomRelease != nil {
+                        if let match = projection.roomMatch {
                             HStack {
                                 Label("Matches host’s release", systemImage: "person.2.fill").font(FFont.body.weight(.semibold))
                                 Spacer()
@@ -293,111 +430,185 @@ struct StreamListView: View {
                             Text("No exact release match among these sources.").font(FFont.caption).foregroundStyle(Theme.ink2)
                         }
                     }
-                    if let remembered, streams.contains(where: { $0.id == remembered.id }),
-                       !player.isRunning, startingID == nil {
+                    if let remembered, remembered.id != recommended?.id,
+                       !isPlaying, startingID == nil {
                         RememberedSourceBanner(source: remembered) { play(remembered) }
                     }
                     if let recommended { bestMatchCard(recommended, providers: providers) }
-                    if loader.isLoading && loader.streams.isEmpty {
-                        loadingState
-                    } else if let error = loader.errorMessage, loader.streams.isEmpty {
-                        messageState(symbol: "wifi.exclamationmark", text: error, showRetry: true)
-                    } else if let empty = loader.emptyMessage {
-                        messageState(symbol: "antenna.radiowaves.left.and.right.slash", text: empty, showRetry: true)
+                    if loader.streams.isEmpty {
+                        if loader.errorMessage != nil || loader.emptyMessage != nil {
+                            emptySources
+                        } else {
+                            loadingState
+                        }
                     } else if streams.isEmpty && !loader.isLoading && loader.pendingPlugins == 0 {
                         messageState(symbol: "line.3.horizontal.decrease", text: "No sources match your filters.", showRetry: false)
                         PillButton(title: "Clear filters", icon: "arrow.counterclockwise", action: clearFilters)
                     }
                     ForEach(groups) { group in
-                        resolutionSection(group, bestID: recommended?.id, providers: providers)
-                    }
-                    if settings.streamSelection.sortMode != .preferenceScore && lowerCount > 0 && selectedResolution == nil && searchText.isEmpty {
-                        PillButton(title: showsLowerResolutions ? "Show fewer" : "Show \(lowerCount) more",
-                                   icon: showsLowerResolutions ? "chevron.up" : "chevron.down", height: 32) {
-                            cancelAutoplay()
-                            showsLowerResolutions.toggle()
+                        if rowBudget == .max || group.offset < Self.stagedRowCount {
+                            resolutionSection(group, more: group.id == recommended?.stream.quality, providers: providers)
                         }
                     }
                     if loader.isLoading || loader.pendingPlugins > 0 { pendingLookups }
-                    filterRecovery
-                    addonErrors
+                    if !loader.streams.isEmpty { addonErrors }
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
             }
             .onChange(of: focusedStream) { _, streamID in
                 if let streamID { proxy.scrollTo(streamID, anchor: .center) }
             }
-            .onChange(of: groups.flatMap(\.streams).map(\.id)) { _, streamIDs in
-                if let focusedStream, !streamIDs.contains(focusedStream) {
-                    self.focusedStream = streamIDs.first
-                }
-            }
         }
     }
 
-    private func resolutionSection(_ group: PickerResolutionGroup, bestID: String?,
+    private func resolutionSection(_ group: DetailSourceProjection.Group, more: Bool,
                                    providers: [StreamProviderGroup]) -> some View {
-        // Not a stack: each row stays a direct child of the lazy list, so only
-        // the rows on screen are built.
-        Group {
+        let countToMount = rowBudget == .max ? group.streams.count : max(0, Self.stagedRowCount - group.offset)
+        let mounted = group.streams.prefix(countToMount)
+        let count = "\(group.streams.count)" + (more ? " more" : "")
+        return Group {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                SectionTitle(group.title)
-                Text("\(group.streams.count) sources")
-                    .font(FFont.caption)
-                    .foregroundStyle(Theme.ink3)
+                Text(group.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(DetailPalette.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text(count).font(.system(size: 12)).monospacedDigit().foregroundStyle(DetailPalette.muted)
             }
-            .padding(.horizontal, 12)
-            ForEach(group.streams) { scored in
-                streamRow(scored, isBest: bestID == scored.id, providers: providers)
-                    .padding(.top, -12)
-                    .id(scored.id)
+            .padding(.horizontal, 10)
+            ForEach(mounted) { scored in
+                Group {
+                    if rowBudget == .max || (projection.indices[scored.id] ?? 0) < rowBudget - 1 {
+                        streamRow(scored, providers: providers)
+                    } else { sourceRowPlaceholder }
+                }
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(DetailPalette.line).frame(height: 1).allowsHitTesting(false)
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, -16)
+                .id(scored.id)
             }
         }
     }
 
     private func bestMatchCard(_ scored: ScoredStream, providers: [StreamProviderGroup]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SourcePickerTags(scored: scored, showsAddon: false)
-            HStack(spacing: 6) {
-                Text("Best match").font(FFont.body).fontWeight(.semibold).foregroundStyle(Theme.ink)
-                Text("· \(scored.stream.sizeLabel ?? "Size unknown") · \(scored.addonName)")
-                    .font(FFont.caption).foregroundStyle(Theme.ink2).lineLimit(1)
+        let facts = projection.facts[scored.id] ?? DetailSourceFacts(scored.stream)
+        let reason = projection.reason
+        let playbackDuration = historyEntry.flatMap { $0.durationSeconds > 1 ? $0.durationSeconds : nil }
+        let metadataDuration = video == nil ? DetailFormatting.runtimeMinutes(item.runtime).map { Double($0) * 60 } : episodeRuntime
+        let runtime = metadataDuration ?? playbackDuration
+        let bitrate = facts.averageBitrate(seconds: runtime)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(Text("Best match").fontWeight(.semibold).foregroundColor(DetailPalette.ink)) · \(reason)")
+                        .font(.system(size: 12)).foregroundStyle(DetailPalette.secondary).lineLimit(2)
+                    Text(facts.title)
+                        .font(.system(size: 20, weight: .semibold)).tracking(-0.4)
+                        .foregroundStyle(DetailPalette.ink).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                streamMenu(scored, providers: providers)
+                DetailPlayButton(title: "Play", height: 36, isLoading: startingID == scored.id, white: false) {
+                    play(scored)
+                }
             }
-            if settings.streamSelection.usesScore {
-                Text("\(settings.streamSelection.scoreProfile.total(for: scored.stream)) points · Your stream preferences")
-                    .font(FFont.caption).foregroundStyle(Theme.ink2)
+            if pickerWidth < 400 {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        sourceFact("Range", facts.range).frame(maxWidth: .infinity, alignment: .leading)
+                        sourceFact("Audio", facts.audio).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(alignment: .top, spacing: 8) {
+                        sourceFact("Size", facts.size(), mono: true).frame(maxWidth: .infinity, alignment: .leading)
+                        if let bitrate {
+                            sourceFact("Average", bitrate, mono: true).frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                        }
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 8) {
+                    sourceFact("Range", facts.range).frame(maxWidth: .infinity, alignment: .leading)
+                    sourceFact("Audio", facts.audio).frame(maxWidth: .infinity, alignment: .leading)
+                    sourceFact("Size", facts.size(), mono: true).frame(maxWidth: .infinity, alignment: .leading)
+                    if let bitrate {
+                        sourceFact("Average", bitrate, mono: true).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             }
-            SourcePickerFileName(stream: scored.stream)
-            HStack(spacing: 12) {
-                SourcePickerAvailability(stream: scored.stream)
-                Spacer(minLength: 0)
-                PlayCapsule(title: "Play", sub: resumeSubtitle, isLoading: startingID == scored.id) { play(scored) }
+            if let name = facts.filename {
+                Text(name)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(DetailPalette.muted)
+                    .lineLimit(1).truncationMode(.middle).help(name)
             }
         }
-        .padding(16)
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: bestCardHeight, alignment: .leading)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(DetailPalette.line).allowsHitTesting(false) }
+        .contextMenu {
+            streamActions(scored, providers: providers)
+        }
+    }
+
+    private func sourceFact(_ label: String, _ value: String?, mono: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.system(size: 11)).foregroundStyle(DetailPalette.secondary)
+            Text(value ?? "—").font(.system(size: 12, design: mono ? .monospaced : .default))
+                .foregroundStyle(DetailPalette.ink)
+                .lineLimit(1).minimumScaleFactor(0.84)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var emptySources: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("No sources found")
+                .font(.system(size: 17, weight: .semibold)).foregroundStyle(DetailPalette.ink)
+            if let message = loader.errorMessage ?? loader.emptyMessage {
+                Text(message).font(.system(size: 12)).foregroundStyle(DetailPalette.secondary)
+            }
+            ForEach(loader.addonOutcomes) { addon in
+                VStack(spacing: 0) {
+                    Rectangle().fill(DetailPalette.line).frame(height: 1)
+                    HStack {
+                        Text(addon.name).foregroundStyle(DetailPalette.ink)
+                        Spacer()
+                        if let count = addon.count {
+                            Text("\(count)").monospacedDigit()
+                        } else {
+                            Text("Could not be reached")
+                            Button("Retry", action: refresh).buttonStyle(.plain).fontWeight(.semibold)
+                        }
+                    }
+                    .font(.system(size: 12)).foregroundStyle(DetailPalette.secondary)
+                    .frame(minHeight: 38)
+                }
+            }
+            HStack {
+                PillButton(title: "Retry", icon: "arrow.clockwise", height: 32, action: refresh)
+                PillButton(title: "Source settings", height: 32) { showingSettings = true }
+            }
+        }
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .fGlass(RoundedRectangle(cornerRadius: 28, style: .continuous), style: .flat)
-        .contextMenu { streamActions(scored, providers: providers) }
     }
 
     private var resumePosition: Double? {
         if let replacementPosition { return replacementPosition }
-        guard let entry = history.entry(itemID: item.id, season: video?.season, episode: video?.episode),
+        guard let entry = historyEntry,
               !entry.isEffectivelyCompleted else { return nil }
         return entry.positionSeconds
-    }
-
-    private var resumeSubtitle: String? {
-        guard !startFromBeginning, let resumePosition, resumePosition >= 1 else { return nil }
-        return "Resume · \(resumeTimestamp(resumePosition))"
     }
 
     private var pendingLookups: some View {
         let remaining = max(0, loader.totalAddons - loader.completedAddons)
         return HStack(spacing: 10) {
-            if reduceMotion { ProgressPill(fraction: 0.5).frame(width: 32) }
-            else { HomeShimmer(corner: 16).frame(width: 32, height: 8) }
+            if !reduceMotion && screenIsActive {
+                HomeShimmer(corner: 16).frame(width: 32, height: 8)
+            }
             Text(remaining > 0 ? "Asking \(remaining) more addons…" :
                  loader.pendingPlugins > 0 ? "Asking \(loader.pendingPlugins) more plugins…" : "Checking source availability…")
                 .font(FFont.caption)
@@ -421,9 +632,11 @@ struct StreamListView: View {
                     selectedResolution = nil
                     searchText = ""
                     showingAllStreams = true
-                    showsLowerResolutions = true
                 }
             }
+            .padding(.horizontal, 22)
+            .frame(height: 44)
+            .overlay(alignment: .top) { Rectangle().fill(DetailPalette.line).frame(height: 1) }
         }
     }
 
@@ -441,94 +654,15 @@ struct StreamListView: View {
         }
     }
 
-    struct PickerResolutionGroup: Identifiable {
-        let id: String
-        let title: String
-        let streams: [ScoredStream]
-    }
-
-    private var pickerCandidates: [ScoredStream] {
-        displayedGroups.flatMap(\.streams)
-    }
-
-    private var pickerStreams: [ScoredStream] {
-        currentProjection(remembered: rememberedCandidate).streams
-    }
-
-    private func currentProjection(remembered: ScoredStream?) -> PickerMemo.Projection {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filterKey = PickerMemo.FilterKey(base: memoKey, query: query, resolution: selectedResolution,
-                                             showsLower: showsLowerResolutions, hasSearch: !searchText.isEmpty)
-        return memo.projection(filterKey) {
-            let streams = pickerCandidates.filter { scored in
-                matchesQuickFilters(scored) && (selectedResolution == nil || scored.stream.quality == selectedResolution)
-            }
-            let recommended = bestMatch(in: streams, remembered: remembered)
-            let groups = visibleResolutionGroups(of: streams)
-            return PickerMemo.Projection(streams: streams, recommended: recommended, groups: groups,
-                                         lowerCount: lowerResolutionCount(in: streams))
-        }
-    }
-
-    private func matchesQuickFilters(_ scored: ScoredStream) -> Bool {
-        let query = loader.streams.count > 30 ? searchText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        return query.isEmpty || [scored.addonName, scored.stream.behaviorHints?.filename ?? "",
-                                scored.stream.name ?? "", scored.stream.title ?? "", scored.stream.description ?? ""]
-            .contains { $0.localizedCaseInsensitiveContains(query) }
-    }
-
-    private func bestMatch(in rows: [ScoredStream], remembered: ScoredStream?) -> ScoredStream? {
-        let streams = rows.filter(\.canRecommendForPlayback)
-        if settings.streamSelection.usesScore {
-            return settings.streamSelection.scoreProfile.ranked(streams).first
-        }
-        if let remembered, streams.contains(where: { $0.id == remembered.id }) {
-            return remembered
-        }
-        return settings.streamSelection.sorted(streams).first
-    }
-
-    /// One pass over the streams; this used to rebuild the whole filtered
-    /// list once per resolution.
-    private func resolutionGroups(of streams: [ScoredStream]) -> [PickerResolutionGroup] {
-        var byQuality: [String: [ScoredStream]] = [:]
-        for scored in streams { byQuality[scored.stream.quality ?? "Other", default: []].append(scored) }
-        return byQuality.keys.sorted {
-            let leftRank = StreamOrdering.qualityRank($0)
-            let rightRank = StreamOrdering.qualityRank($1)
-            return leftRank == rightRank ? $0 < $1 : leftRank > rightRank
-        }.map { quality in
-            PickerResolutionGroup(id: quality, title: quality == "2160p" ? "4K." : "\(quality).",
-                                  streams: byQuality[quality] ?? [])
-        }
-    }
-
-    private func lowerResolutionCount(in streams: [ScoredStream]) -> Int {
-        streams.filter { StreamOrdering.qualityRank($0.stream.quality) <= StreamOrdering.qualityRank("720p") }.count
-    }
-
-    private var visibleResolutionGroups: [PickerResolutionGroup] {
-        currentProjection(remembered: rememberedCandidate).groups
-    }
-
-    private func visibleResolutionGroups(of streams: [ScoredStream]) -> [PickerResolutionGroup] {
-        if settings.streamSelection.sortMode == .preferenceScore {
-            return streams.isEmpty ? [] : [PickerResolutionGroup(id: "ranked", title: "Ranked sources",
-                streams: settings.streamSelection.scoreProfile.ranked(streams))]
-        }
-        return resolutionGroups(of: streams).filter { group in
-            showsLowerResolutions || selectedResolution != nil || !searchText.isEmpty
-                || StreamOrdering.qualityRank(group.id) > StreamOrdering.qualityRank("720p")
-        }
-    }
-
-    private var visibleStreams: [ScoredStream] {
-        visibleResolutionGroups.flatMap(\.streams)
-    }
+    private var visibleStreams: [ScoredStream] { projection.visible }
+    private var displayedGroups: [StreamProviderGroup] { projection.displayed }
+    private var allProviderGroups: [StreamProviderGroup] { projection.providers }
+    private var rememberedCandidate: ScoredStream? { projection.remembered }
+    private var hiddenStreamCount: Int { projection.hidden }
 
     private func moveFocus(_ direction: MoveCommandDirection, from scored: ScoredStream) {
         let streams = visibleStreams
-        guard let index = streams.firstIndex(where: { $0.id == scored.id }) else { return }
+        guard let index = projection.indices[scored.id] else { return }
         let delta: Int
         switch direction {
         case .up: delta = -1
@@ -537,7 +671,8 @@ struct StreamListView: View {
         }
         cancelAutoplay()
         let destination = min(max(0, index + delta), streams.count - 1)
-        focusedStream = streams[destination].id
+        if rowBudget != .max { rowBudget = .max }
+        if focusedStream != streams[destination].id { focusedStream = streams[destination].id }
     }
 
     private func closePicker() {
@@ -546,55 +681,28 @@ struct StreamListView: View {
         else { dismiss() }
     }
 
-    private var displayedGroups: [StreamProviderGroup] {
-        memo.displayed(memoKey) { displayedGroups(for: loader.streams) }
+    private func displayedGroups(for streams: [ScoredStream]) -> [StreamProviderGroup] {
+        StreamSelectionProjection.groups(streams, selection: displaySelection, showAll: showingAllStreams)
     }
 
-    private func displayedGroups(for streams: [ScoredStream]) -> [StreamProviderGroup] {
+    private var displaySelection: StreamSelectionSettings {
         var selection = settings.streamSelection
         if settings.debrid.enabled && settings.debrid.hasCredentials {
             selection.resultLimit = min(selection.resultLimit, max(5, min(settings.debrid.maxResults, 50)))
             if settings.debrid.useCachedStreams && selection.sortMode != .preferenceScore { selection.sortMode = .cachedFirst }
         }
-        return StreamSelectionProjection.groups(streams, selection: selection,
-                                                selectedProviderID: selectedProviderID, showAll: showingAllStreams)
-    }
-
-    private var memoKey: PickerMemo.Key {
-        PickerMemo.Key(version: loader.streamsVersion, selection: settings.streamSelection, debrid: settings.debrid,
-                       provider: selectedProviderID, showAll: showingAllStreams, remembered: rememberedSource,
-                       season: video?.season, episode: video?.episode)
-    }
-
-    private var allProviderGroups: [StreamProviderGroup] {
-        memo.providers(memoKey) {
-            StreamSelectionProjection.groups(loader.streams, selection: settings.streamSelection, showAll: true)
-        }
-    }
-
-    private var rememberedCandidate: ScoredStream? {
-        guard let rememberedSource else { return nil }
-        return memo.remembered(memoKey) {
-            let eligible = settings.streamSelection.sorted(loader.streams.filter {
-                (showingAllStreams || settings.streamSelection.includes($0))
-                    && (selectedProviderID == nil || selectedProviderID == $0.providerID)
-            })
-            return rememberedSource.preferred(in: eligible, season: video?.season, episode: video?.episode)
-        }
-    }
-
-    private var hiddenStreamCount: Int {
-        max(0, loader.streams.count - displayedGroups.reduce(0) { $0 + $1.streams.count })
+        return selection
     }
 
     private var selectionControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
+            if pickerWidth >= 440 {
                 HStack(spacing: 6) {
                     resolutionFilters
-                    Spacer(minLength: 6)
+                    Spacer(minLength: 2)
                     instantFilter
                 }
+            } else {
                 VStack(alignment: .leading, spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) { resolutionFilters }
@@ -610,65 +718,92 @@ struct StreamListView: View {
     }
 
     private var resolutionFilters: some View {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let summary = memo.resolutionSummary(memoKey, query: query) {
-            let candidates = pickerCandidates.filter(matchesQuickFilters)
-            let counts = Dictionary(grouping: candidates, by: { $0.stream.quality ?? "" }).mapValues(\.count)
-            return PickerMemo.ResolutionSummary(total: candidates.count, counts: counts)
-        }
-        return HStack(spacing: 6) {
-            FilterPill(title: "All \(summary.total)", isOn: selectedResolution == nil) {
+        let counts = projection.counts
+        return HStack(spacing: 0) {
+            segment("All", note: "\(projection.total)", selected: selectedResolution == nil) {
                 cancelAutoplay()
                 selectedResolution = nil
             }
             ForEach(["2160p", "1080p", "720p"], id: \.self) { quality in
-                let count = summary.counts[quality, default: 0]
-                FilterPill(title: "\(quality == "2160p" ? "4K" : quality) \(count)", isOn: selectedResolution == quality) {
+                segment(quality == "2160p" ? "4K" : quality, note: "\(counts[quality, default: 0])",
+                        selected: selectedResolution == quality) {
                     cancelAutoplay()
                     selectedResolution = quality
                 }
             }
         }
-        .pillTrack(selectedResolution ?? "all")
+        .padding(3)
+        .background(.white.opacity(0.06), in: Capsule())
+        .overlay { Capsule().strokeBorder(DetailPalette.line).allowsHitTesting(false) }
         .fixedSize()
+    }
+
+    private func segment(_ title: String, note: String? = nil, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                if let note { Text(note).font(.system(size: 11, design: .monospaced)).foregroundStyle(DetailPalette.secondary) }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(selected ? .white : DetailPalette.secondary)
+            .padding(.horizontal, pickerWidth < 400 ? 6 : 10)
+            .frame(height: 29)
+            .background(.white.opacity(selected ? 0.15 : 0), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var instantFilter: some View {
         let enabled = settings.streamSelection.cachedOnly && !showingAllStreams
-        return FilterPill(title: "Instant only", icon: enabled ? "bolt.fill" : "bolt", isOn: enabled) {
+        return Button {
             cancelAutoplay()
             showingAllStreams = false
             var selection = settings.streamSelection
             selection.cachedOnly = !enabled
             settings.streamSelection = selection
+        } label: {
+            Label(pickerWidth < 400 ? "Instant" : "Instant only", systemImage: "bolt.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(enabled ? .white : DetailPalette.secondary)
+                .padding(.horizontal, 8).frame(height: 30)
+                .background(.white.opacity(enabled ? 0.13 : 0), in: Capsule())
         }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel("Instant only")
+        .accessibilityAddTraits(enabled ? .isSelected : [])
     }
 
     @ViewBuilder
     private var resumeBanner: some View {
         if let resumePosition, resumePosition >= 1 {
             HStack {
-                Text("Resume at \(resumeTimestamp(resumePosition))")
+                Text("Start at")
                 Spacer()
-                FilterPill(title: "Resume", isOn: !startFromBeginning) {
-                    cancelAutoplay()
-                    startFromBeginning = false
+                HStack(spacing: 0) {
+                    segment("Resume", note: DetailTimestamp.label(resumePosition), selected: !startFromBeginning) {
+                        cancelAutoplay()
+                        startFromBeginning = false
+                    }
+                    segment("Start over", selected: startFromBeginning) {
+                        cancelAutoplay()
+                        startFromBeginning = true
+                    }
                 }
-                FilterPill(title: "Start over", isOn: startFromBeginning) {
-                    cancelAutoplay()
-                    startFromBeginning = true
-                }
+                .padding(3)
+                .background(.white.opacity(0.06), in: Capsule())
             }
-            .pillTrack(startFromBeginning)
-            .font(FFont.caption)
-            .foregroundStyle(Theme.ink2)
+            .font(.system(size: 12))
+            .foregroundStyle(DetailPalette.secondary)
         }
     }
 
-    private func streamRow(_ scored: ScoredStream, isBest: Bool, providers: [StreamProviderGroup]) -> some View {
+    private func streamRow(_ scored: ScoredStream, providers: [StreamProviderGroup]) -> some View {
         HStack(spacing: 6) {
-            StreamRow(scored: scored, isStarting: startingID == scored.id,
-                      isBest: isBest,
+            StreamRow(scored: scored, preparedFacts: projection.facts[scored.id],
+                      isStarting: startingID == scored.id, compact: pickerWidth < 400,
                       onSelect: { play(scored) }, onWarm: { hot in scheduleWarm(scored, hot: hot) },
                       focus: $focusedStream, onMove: { moveFocus($0, from: scored) },
                       onInfo: { cancelAutoplay(); infoStream = scored })
@@ -683,18 +818,17 @@ struct StreamListView: View {
         Menu {
             streamActions(scored, providers: providers)
         } label: {
-            Image(systemName: "ellipsis.circle")
+            Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(Theme.ink3)
-                .frame(width: 32, height: 32)
-                .contentShape(Circle())
+                .frame(width: 22, height: 32)
+                .contentShape(Rectangle())
         }
         // Not .borderlessButton: that is an AppKit pop-up button per row.
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .frame(width: 32, height: 32)
-        .fGlass(Circle())
+        .frame(width: 22, height: 32)
         .help("Stream actions")
         .accessibilityLabel("Actions for \(scored.stream.name ?? "stream")")
     }
@@ -753,24 +887,22 @@ struct StreamListView: View {
     }
 
     private func cancelAutoplay() {
-        userPickedStream = true
+        if !hasInteracted { hasInteracted = true }
+        if !userPickedStream { userPickedStream = true }
         discoveryTimer?.cancel()
-        discoveryTimer = nil
-        discoveryElapsed = false
+        if discoveryTimer != nil { discoveryTimer = nil }
+        if discoveryElapsed { discoveryElapsed = false }
         autoPlayTask?.cancel()
-        autoPlayTask = nil
-        autoplayCountdown = nil
-    }
-
-    private func resumeTimestamp(_ seconds: Double) -> String {
-        let total = Int(max(0, seconds.isFinite ? seconds : 0))
-        return String(format: "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
+        if autoPlayTask != nil { autoPlayTask = nil }
+        if autoplayCountdown != nil { autoplayCountdown = nil }
     }
 
     private func refresh() {
         cancelAutoplay()
         warmTask?.cancel()
-        Task { await loader.retry(item: item, video: video, settings: settings) }
+        if let reloadShared { reloadShared(); return }
+        retryTask?.cancel()
+        retryTask = Task { await loader.retry(item: item, video: video, settings: settings) }
     }
 
     private func clearFilters() {
@@ -778,10 +910,8 @@ struct StreamListView: View {
         selectedResolution = nil
         selectedProviderID = nil
         searchText = ""
-        showingAllStreams = false
-        var selection = settings.streamSelection
-        selection.clearFilters()
-        settings.streamSelection = selection
+        // Empty search recovery should never erase the profile's exclusions.
+        if projection.hidden > 0 { showingAllStreams = true }
     }
 
     private func downloadURL(_ scored: ScoredStream) -> URL? {
@@ -825,19 +955,90 @@ struct StreamListView: View {
         NSWorkspace.shared.open(link)
     }
 
-    private var loadingState: some View {
-        VStack(spacing: 6) {
-            ForEach(0..<4, id: \.self) { _ in
-                if reduceMotion {
-                    Capsule().fill(Theme.fill).frame(height: 68)
-                } else {
-                    HomeShimmer(corner: 34).frame(height: 68)
+    private var selectionPlaceholders: some View {
+        HStack(spacing: 8) {
+            placeholderBar(54, height: 22)
+            placeholderBar(44, height: 22)
+            placeholderBar(48, height: 22)
+            placeholderBar(46, height: 22)
+        }
+        .frame(height: pickerWidth >= 440 ? 35 : 73, alignment: .top)
+        .accessibilityHidden(true)
+    }
+
+    private var bestCardHeight: CGFloat { pickerWidth < 400 ? 182 : 144 }
+
+    private var sourcePlaceholders: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    placeholderBar(64).frame(height: 14)
+                    placeholderBar(112, height: 16).frame(height: 24)
                 }
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(0..<(pickerWidth < 400 ? 2 : 1), id: \.self) { _ in
+                        HStack(spacing: 8) {
+                            ForEach(0..<(pickerWidth < 400 ? 2 : 4), id: \.self) { _ in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    placeholderBar(28)
+                                    placeholderBar(44)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+                placeholderBar(140).frame(height: 13)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: bestCardHeight, alignment: .leading)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(DetailPalette.line) }
+            VStack(alignment: .leading, spacing: 0) {
+                placeholderBar(40).frame(height: 18)
+                loadingState.padding(.horizontal, -10)
+            }
+            .padding(.horizontal, 10)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading sources")
+        .allowsHitTesting(false)
+    }
+
+    private func placeholderBar(_ width: CGFloat? = nil, height: CGFloat = 8) -> some View {
+        Capsule().fill(.white.opacity(0.09)).frame(width: width, height: height)
+    }
+
+    private var loadingState: some View {
+        VStack(spacing: 0) {
+            ForEach(0..<5, id: \.self) { _ in
+                sourceRowPlaceholder
+                    .overlay(alignment: .bottom) { Rectangle().fill(DetailPalette.line).frame(height: 1) }
             }
         }
+        .padding(.horizontal, 10)
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Loading sources")
+    }
+
+    private var sourceRowPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                placeholderBar(42)
+                placeholderBar(52)
+                placeholderBar(54)
+                Spacer(minLength: 2)
+                placeholderBar(42)
+            }
+            HStack(spacing: 18) {
+                placeholderBar()
+                placeholderBar(36)
+            }
+        }
+        .frame(height: StreamRow.height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func messageState(symbol: String, text: String, showRetry: Bool) -> some View {
@@ -861,7 +1062,7 @@ struct StreamListView: View {
     private func scheduleWarm(_ scored: ScoredStream, hot: Bool) {
         warmTask?.cancel()
         let scope = PlaybackSourceAttempt.Scope.current
-        guard hot, !choosingReplacement, !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
+        guard screenIsActive, hot, !choosingReplacement, !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
         cancelAutoplay()
         if settings.playback.torrent.enabled && TorrentSource.identity(scored.stream) != nil { return }
         if scored.stream.url != nil {
@@ -917,7 +1118,8 @@ struct StreamListView: View {
     }
 
     private func scheduleAutoPlay() {
-        guard autoPlayTask == nil, !explicitSelection, !choosingReplacement, roomRelease == nil,
+        guard screenIsActive, memoryReady, projection.request == query,
+              autoPlayTask == nil, !explicitSelection, !choosingReplacement, roomRelease == nil,
               pickerAutoplay.canSelectSource(discoveryElapsed: discoveryElapsed,
                   loading: loader.isLoading, pendingPlugins: loader.pendingPlugins),
               !userPickedStream,
@@ -938,11 +1140,11 @@ struct StreamListView: View {
         warmLink(first)
         autoPlayTask = Task {
             for remaining in (1...3).reversed() {
-                guard !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
+                guard screenIsActive, !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
                 autoplayCountdown = remaining
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
             }
-            guard !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
+            guard screenIsActive, !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
             guard PlaybackSourceAttempt.Scope.current == scope else { return }
             let available = RejectedPlaybackSources.shared.eligible(matches, scope: scope)
             guard let next = available.first else { autoplayCountdown = nil; return }
@@ -951,7 +1153,8 @@ struct StreamListView: View {
     }
 
     private func play(_ scored: ScoredStream, automatic: Bool = false, matches: [ScoredStream] = []) {
-        userPickedStream = true
+        guard screenIsActive, projection.request == query, startingID == nil else { return }
+        if !userPickedStream { userPickedStream = true }
         autoPlayTask?.cancel()
         autoplayCountdown = nil
         startingID = scored.id
@@ -993,8 +1196,9 @@ struct StreamListView: View {
                                      replacementPosition: replacementPosition, quickStart: quick.map { ($0.stream, playSource(for: $0)) }, startupFallback: fallback, onSourceConfirmed: remember)
         }
         onClose?()
-        Task {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+        startingTask?.cancel()
+        startingTask = Task {
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
             if startingID == scored.id, !player.isRunning { startingID = nil }
         }
     }
@@ -1062,106 +1266,5 @@ struct StreamListView: View {
             sizeBytes: scored.stream.exactSizeBytes,
             durationSeconds: DetailFormatting.runtimeMinutes(item.runtime).map { Double($0) * 60 }
         )
-    }
-}
-
-/// Filtering and sorting every source is the picker's largest cost, and one
-/// redraw needs the result about seven times.
-@MainActor
-private final class PickerMemo {
-    struct Key: Equatable {
-        let version: Int
-        let selection: StreamSelectionSettings
-        let debrid: DebridSettings
-        let provider: String?
-        let showAll: Bool
-        let remembered: RememberedStreamSource?
-        let season: Int?
-        let episode: Int?
-    }
-
-    struct FilterKey: Equatable {
-        let base: Key
-        let query: String
-        let resolution: String?
-        let showsLower: Bool
-        let hasSearch: Bool
-    }
-
-    struct Projection {
-        let streams: [ScoredStream]
-        let recommended: ScoredStream?
-        let groups: [StreamListView.PickerResolutionGroup]
-        let lowerCount: Int
-    }
-
-    struct ResolutionSummary {
-        let total: Int
-        let counts: [String: Int]
-    }
-
-    private var key: Key?
-    private var displayed: [StreamProviderGroup]?
-    private var providers: [StreamProviderGroup]?
-    private var remembered: ScoredStream??
-    private var projectionKey: FilterKey?
-    private var projectionValue: Projection?
-    private var resolutionKey: (Key, String)?
-    private var resolutionSummary: ResolutionSummary?
-
-    private func use(_ next: Key) {
-        guard key != next else { return }
-        key = next
-        displayed = nil
-        providers = nil
-        remembered = .none
-        projectionKey = nil
-        projectionValue = nil
-        resolutionKey = nil
-        resolutionSummary = nil
-    }
-
-    func projection(_ key: FilterKey, _ make: () -> Projection) -> Projection {
-        use(key.base)
-        if projectionKey == key, let projectionValue { return projectionValue }
-        let made = make()
-        projectionKey = key
-        projectionValue = made
-        return made
-    }
-
-    func resolutionSummary(_ base: Key, query: String, _ make: () -> ResolutionSummary) -> ResolutionSummary {
-        use(base)
-        if let resolutionKey, resolutionKey.0 == base, resolutionKey.1 == query, let resolutionSummary {
-            return resolutionSummary
-        }
-        let made = make()
-        resolutionKey = (base, query)
-        resolutionSummary = made
-        return made
-        }
-
-    func displayed(_ key: Key, _ make: () -> [StreamProviderGroup]) -> [StreamProviderGroup] {
-        use(key)
-        if let displayed { return displayed }
-        let made = make()
-        displayed = made
-        return made
-    }
-
-    func providers(_ key: Key, _ make: () -> [StreamProviderGroup]) -> [StreamProviderGroup] {
-        use(key)
-        if let providers { return providers }
-        let made = make()
-        providers = made
-        return made
-    }
-
-    func remembered(_ key: Key, _ make: () -> ScoredStream?) -> ScoredStream? {
-        use(key)
-        if let remembered { return remembered }
-        let made = make()
-        remembered = .some(made)
-        return made
     }
 }

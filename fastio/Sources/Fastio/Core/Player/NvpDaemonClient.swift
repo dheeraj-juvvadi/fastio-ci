@@ -43,6 +43,7 @@ private struct NvpReply: Sendable {
     var ready: Bool? = nil
     var durationSeconds: Double? = nil
     var warmed: Bool? = nil
+    var cacheKey: String? = nil
     var proxyPort: Int? = nil
     var aheadSeconds: Double? = nil
 }
@@ -384,6 +385,19 @@ actor NvpDaemonClient {
         return seconds
     }
 
+    /// A speculative audio read must never start, reconnect or replace the
+    /// daemon. Check both the active file and its owning connection on return.
+    func seekAudioStatus(key: String) async -> (port: Int, ahead: Double)? {
+        let connection = fd
+        guard !Task.isCancelled, !stopping, connection >= 0, let owner = process, owner.isRunning,
+              !key.isEmpty, activeKey == key, openingKey == key,
+              let reply = try? await request(["op": "stats"], connectedOnly: true), reply.ok, reply.cacheKey == key,
+              !Task.isCancelled, !stopping, fd == connection, process === owner, owner.isRunning,
+              activeKey == key, openingKey == key, let port = reply.proxyPort, (1...65535).contains(port),
+              let ahead = reply.aheadSeconds, ahead.isFinite, ahead >= 0 else { return nil }
+        return (port, ahead)
+    }
+
     func cacheSnapshot() async -> String? {
         guard let reply = try? await request(["op": "stats"]), reply.ok else { return nil }
         return reply.cacheJSON
@@ -444,8 +458,12 @@ actor NvpDaemonClient {
 
     // MARK: Transport
 
-    private func request(_ op: [String: Any]) async throws -> NvpReply {
-        guard await ensureConnected() else { throw NvpDaemonError.unavailable }
+    private func request(_ op: [String: Any], connectedOnly: Bool = false) async throws -> NvpReply {
+        if connectedOnly {
+            guard fd >= 0 else { throw NvpDaemonError.unavailable }
+        } else {
+            guard await ensureConnected() else { throw NvpDaemonError.unavailable }
+        }
         let payload = try JSONSerialization.data(withJSONObject: op)
         var line = payload
         line.append(0x0A)
@@ -649,6 +667,7 @@ actor NvpDaemonClient {
             ready: object["ready"] as? Bool,
             durationSeconds: Self.doubleValue(object["duration_s"]),
             warmed: object["warmed"] as? Bool,
+            cacheKey: object["key"] as? String,
             proxyPort: object["proxy_port"] as? Int,
             aheadSeconds: Self.doubleValue(object["ahead_s"])
         ))

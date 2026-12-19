@@ -49,7 +49,7 @@ struct DetailSplitButton: View, Equatable {
                 .buttonStyle(segmentStyle(.play))
                 .focused($focused, equals: .play)
                 .focusEffectDisabled()
-                .keyboardShortcut(acceptsReturn ? KeyboardShortcut(.return, modifiers: []) : nil)
+                .keyboardShortcut(acceptsReturn && focused != .sources ? KeyboardShortcut(.return, modifiers: []) : nil)
                 .accessibilityLabel(title)
                 .accessibilityValue(playbackDetails)
                 .disabled(!enabled)
@@ -63,6 +63,11 @@ struct DetailSplitButton: View, Equatable {
             }
             .buttonStyle(segmentStyle(.sources, isSelected: sourcesOpen))
             .focused($focused, equals: .sources)
+            .onKeyPress(.return) {
+                guard focused == .sources else { return .ignored }
+                onSources()
+                return .handled
+            }
             .focusEffectDisabled()
             .accessibilityLabel(sourcesOpen ? "Close sources" : "Choose source")
             .accessibilityAddTraits(sourcesOpen ? .isSelected : [])

@@ -25,6 +25,50 @@ final class MetaEnrichmentLoader: ObservableObject {
     private var loadedKey: Request?
     private var revision = UUID()
     private var loadedCommentsKey: String?
+    private var commentsRevision = UUID()
+    @Published private(set) var commentsRetry = 0
+    private(set) var director: String?
+    @Published private(set) var rankedTrailers = [MetaTrailer]()
+    private(set) var related = [MediaItem]()
+    var firstTrailer: MetaTrailer? { rankedTrailers.first }
+
+    func requestCommentsRetry() {
+        loadedCommentsKey = nil
+        commentsRetry &+= 1
+    }
+
+    func cancelPending() {
+        if isLoading {
+            revision = UUID()
+            loadedKey = nil
+            isLoading = false
+        }
+        if isLoadingComments {
+            commentsRevision = UUID()
+            loadedCommentsKey = nil
+            isLoadingComments = false
+        }
+    }
+
+    private var embeddedTrailer: MetaTrailer?
+
+    func includeEmbeddedTrailer(from item: MediaItem) {
+        guard let key = HomeBannerTrailer.embeddedKey(in: item) else { return }
+        let trailer = MetaTrailer(id: key, key: key, name: item.name, site: "YouTube", type: "Trailer", isOfficial: false)
+        embeddedTrailer = trailer
+        if rankedTrailers.isEmpty { rankedTrailers = [trailer] }
+    }
+
+    private func prepareSections(_ result: MetaEnrichment, item: MediaItem) {
+        director = result.crew.first { $0.job == "Director" }?.name
+        var trailers = MetaTrailer.ranked(result.trailers).filter { $0.youtubeURL != nil }
+        if trailers.isEmpty, let embeddedTrailer { trailers = [embeddedTrailer] }
+        if rankedTrailers != trailers { rankedTrailers = trailers }
+        var seen = Set<String>()
+        related = (result.recommendations + result.similar).filter {
+            $0.id != item.id && seen.insert($0.type.rawValue + "/" + $0.id).inserted
+        }
+    }
 
     private var configuration: TmdbConfiguration {
         TmdbConfiguration(settings: EnrichmentStore.shared.settings)
@@ -35,17 +79,22 @@ final class MetaEnrichmentLoader: ObservableObject {
     func load(item: MediaItem, force: Bool = false) async {
         let key = Request(itemID: item.id, type: item.type, configuration: configuration)
         guard force || loadedKey != key else { return }
+        let changingTitle = loadedKey?.itemID != item.id || loadedKey?.type != item.type
         loadedKey = key
         let token = UUID()
         revision = token
-        enrichment = MetaEnrichment()
-        isLoading = false
-        errorMessage = nil
-        guard configuration.isConfigured else {
-            errorMessage = nil
+        if changingTitle || !key.configuration.isConfigured {
+            if enrichment.hasAnyContent || enrichment.localizedTitle != nil || enrichment.backdrop != nil {
+                enrichment = MetaEnrichment()
+            }
+            prepareSections(enrichment, item: item)
+        }
+        if errorMessage != nil { errorMessage = nil }
+        guard key.configuration.isConfigured else {
+            if isLoading { isLoading = false }
             return
         }
-        isLoading = true
+        if !isLoading { isLoading = true }
         defer {
             if revision == token {
                 isLoading = false
@@ -61,6 +110,7 @@ final class MetaEnrichmentLoader: ObservableObject {
                 forceRefresh: force
             )
             guard revision == token, !Task.isCancelled else { return }
+            prepareSections(result, item: item)
             enrichment = result
         } catch let error as TmdbError {
             guard revision == token, !Task.isCancelled else { return }
@@ -75,8 +125,16 @@ final class MetaEnrichmentLoader: ObservableObject {
         let key = "\(item.type.rawValue)/\(item.id)"
         guard force || loadedCommentsKey != key else { return }
         loadedCommentsKey = key
-        comments = []
-        commentsMessage = nil
+        let token = UUID()
+        commentsRevision = token
+        if !comments.isEmpty { comments = [] }
+        if commentsMessage != nil { commentsMessage = nil }
+        defer {
+            if commentsRevision == token {
+                if isLoadingComments { isLoadingComments = false }
+                if Task.isCancelled { loadedCommentsKey = nil }
+            }
+        }
         guard TraktClient.shared.isAuthenticated else {
             commentsMessage = "Connect Trakt in Settings → Tracking to see reviews."
             return
@@ -85,18 +143,20 @@ final class MetaEnrichmentLoader: ObservableObject {
             commentsMessage = "Reviews need an IMDB or Trakt id for this title."
             return
         }
-        isLoadingComments = true
-        defer { isLoadingComments = false }
+        if !isLoadingComments { isLoadingComments = true }
         do {
             let rows = try await TraktClient.shared.comments(
                 mediaID: mediaID,
                 isMovie: item.type == .movie
             )
-            comments = rows.compactMap(Self.parseComment)
+            guard !Task.isCancelled, commentsRevision == token else { return }
+            let parsed = rows.compactMap(Self.parseComment)
+            if comments != parsed { comments = parsed }
             if comments.isEmpty {
                 commentsMessage = "No reviews yet."
             }
         } catch {
+            guard !Task.isCancelled, commentsRevision == token else { return }
             commentsMessage = "Couldn't load reviews."
         }
     }

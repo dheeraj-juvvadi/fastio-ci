@@ -30,6 +30,7 @@ final class ForYouHost {
     @ObservationIgnored private let work = ForYouWorkQueue()
     @ObservationIgnored private var subscriptions = Set<AnyCancellable>()
     @ObservationIgnored private var profile: String?
+    @ObservationIgnored private var resolvedIDs: [String: Int] = [:]
     @ObservationIgnored private var session = ""
     @ObservationIgnored private var playerActive = false
     @ObservationIgnored private var livePlayers = Set<ObjectIdentifier>()
@@ -46,6 +47,8 @@ final class ForYouHost {
     @ObservationIgnored private var enabled = false
 
     private var playing: Bool { playerActive || !livePlayers.isEmpty || casting || externalHandoff }
+
+    var identities: ForYouSpotlightIdentity { ForYouSpotlightIdentity(resolvedIDs) }
 
     func start() {
         guard !enabled else { return }
@@ -85,6 +88,7 @@ final class ForYouHost {
         let next = id?.uuidString.lowercased()
         guard next != profile else { return }
         profile = next
+        resolvedIDs = [:]
         session = UUID().uuidString
         lastSelection = nil
         if page != nil { page = nil }
@@ -103,6 +107,7 @@ final class ForYouHost {
         loading = Task {
             let state = await work.read(root: root, profile: next)
             guard !Task.isCancelled, next == profile else { return }
+            resolvedIDs = state.resolvedIDs
             publish(state.page)
             nightlyDue = !state.ranTonight
             schedule(delay: .seconds(30))
@@ -166,13 +171,12 @@ final class ForYouHost {
                              verified: [String: Bool], complete: Bool, at date: Date = .now) {
         guard enabled, let profile, target.profile?.uuidString.lowercased() == profile,
               target.type == .movie, !verified.isEmpty else { return }
-        work.observeAvailability(for: target, streams: streams, verified: verified,
+        work.observeAvailability(for: target, streams: streams, verified: verified, resolvedIDs: resolvedIDs,
                                  complete: complete, at: date, root: Self.root) { [weak self] record in
             guard let self, self.profile == record.event.profile else { return }
             if record.event.premium == false, let page = self.page, let premium = page.premium,
                record.media.directID == premium.id.tmdb {
-                let remaining = RecsPage(hero: page.hero, rows: page.rows, spotlight: page.spotlight)
-                self.publish(remaining.isEmpty ? nil : remaining)
+                self.publish(ForYouAvailability.withoutPremium(page))
             }
             self.refreshRequested = true
             self.schedule()
@@ -196,9 +200,8 @@ final class ForYouHost {
                 recent: WatchHistory.shared.fileURL == history ? WatchHistory.shared.entries : [],
                 page: page)
             let artwork = ForYouSpotlightCache(settings: EnrichmentStore.shared.settings)
-            let prepare = Task.detached(priority: .background) {
-                await snapshot.metadata(resolved: ForYouSpotlightCache.identities(in: root, profile: owner),
-                                        cache: artwork) { key in
+            let prepare = Task.detached(priority: .background) { [resolvedIDs = self.resolvedIDs] in
+                await snapshot.metadata(resolved: resolvedIDs, cache: artwork) { key in
                     await ResponseCache.shared.lookup(key)?.data
                 }
             }
@@ -221,10 +224,16 @@ final class ForYouHost {
             let success = await work.run(request)
             let state = success ? await work.read(root: request.root, profile: profile) : nil
             running = false
-            if let state, self.profile == profile { publish(state.page) }
+            if let state, self.profile == profile {
+                resolvedIDs = state.resolvedIDs
+                // A loss or feedback that arrived after the worker drained
+                // its journal takes precedence over this older result.
+                if !refreshRequested { publish(state.page) }
+            }
             if !success, self.profile == profile {
-                // The next nightly alarm or finishing a title can retry a failed job.
-                nightlyDue = nightly
+                nightlyDue = nightlyDue || nightly
+                if playing { refreshRequested = true }
+                else if refreshRequested { schedule() }
             } else {
                 schedule()
             }
@@ -322,11 +331,12 @@ private final class ForYouWorkQueue: @unchecked Sendable {
     }
 
     func observeAvailability(for target: DetailSourceTarget, streams: [ScoredStream],
-                             verified: [String: Bool], complete: Bool, at date: Date, root: URL,
+                             verified: [String: Bool], resolvedIDs: [String: Int],
+                             complete: Bool, at date: Date, root: URL,
                              changed: @escaping @MainActor @Sendable (RecsRecord) -> Void) {
         queue.async { [self] in
             guard let record = availability.observe(for: target, streams: streams, verified: verified,
-                                                    complete: complete, at: date) else { return }
+                                                    complete: complete, at: date, resolvedIDs: resolvedIDs) else { return }
             append(record, root: root)
             DispatchQueue.main.async { changed(record) }
         }
@@ -365,16 +375,18 @@ private final class ForYouWorkQueue: @unchecked Sendable {
         buffered = Array(retry.suffix(512))
     }
 
-    func read(root: URL, profile: String) async -> (page: RecsPage?, ranTonight: Bool) {
+    func read(root: URL, profile: String) async -> (page: RecsPage?, ranTonight: Bool, resolvedIDs: [String: Int]) {
         await withCheckedContinuation { continuation in
             queue.async {
                 let directory = root.appendingPathComponent(profile)
                 let saved = (try? Data(contentsOf: directory.appendingPathComponent("page.json")))
                     .flatMap { try? JSONDecoder().decode(RecsPage.self, from: $0) }
-                let page = saved?.cached(in: ImagePipeline.diskDirectory)
+                let prepared = saved?.cached(in: ImagePipeline.diskDirectory)
+                let page = self.availability.visiblePage(prepared, profile: profile)
                 let day = RecsWork.nightKey()
                 let nightly = try? String(contentsOf: directory.appendingPathComponent("nightly"), encoding: .utf8)
-                continuation.resume(returning: (page, day == nightly && saved == page))
+                let ids = UUID(uuidString: profile).map { ForYouSpotlightCache.identities(in: root, profile: $0) } ?? [:]
+                continuation.resume(returning: (page, day == nightly && saved == prepared, ids))
             }
         }
     }

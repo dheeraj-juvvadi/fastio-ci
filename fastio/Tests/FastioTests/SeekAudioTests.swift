@@ -94,13 +94,21 @@ final class SeekAudioTests: XCTestCase {
         XCTAssertNil(truncated)
     }
 
+    private actor ReplacedCache {
+        var checks = 0
+        func status() -> (port: Int, ahead: Double)? {
+            checks += 1
+            return checks == 1 ? (49151, 20) : (49152, 20)
+        }
+    }
+
     func testEveryReadUsesResidentBytesAndNeverRetriesAMiss() async throws {
-        let fixture = try fixture()
+        let fixture = try self.fixture()
         let proxy = self.proxy
         let key = "\(hash)/1/\(fixture.count)"
         let input = try XCTUnwrap(SeekAudioInput(url: proxy, cacheKey: key))
-        let access = SeekAudioCacheAccess(proxy: { proxy }, reserve: { observed, port in
-            observed == key && port == 49151 ? 20 : nil
+        let access = SeekAudioCacheAccess(status: { observed in
+            observed == key ? (49151, 20) : nil
         }, protocolClass: StubURLProtocol.self)
         defer { StubURLProtocol.uninstall() }
         func install(miss: Bool) {
@@ -119,8 +127,10 @@ final class SeekAudioTests: XCTestCase {
                 }
                 if miss && bounds[0] > 0 { return .init(status: 416) }
                 let data = fixture.subdata(in: bounds[0]..<(bounds[1] + 1))
-                return .init(headers: ["Content-Length": String(data.count),
-                                       "Content-Range": "bytes \(bounds[0])-\(bounds[1])/\(fixture.count)"], body: data)
+                return .init(status: 206, headers: [
+                    "Content-Length": String(data.count),
+                    "Content-Range": "bytes \(bounds[0])-\(bounds[1])/\(fixture.count)"
+                ], body: data)
             }
         }
         install(miss: false)
@@ -128,6 +138,12 @@ final class SeekAudioTests: XCTestCase {
         XCTAssertEqual(decoded?.count, 44 + 3 * 8000 * 2)
         XCTAssertGreaterThanOrEqual(StubURLProtocol.requests.count, 2)
         XCTAssertLessThanOrEqual(StubURLProtocol.requests.count, 48)
+        let replaced = ReplacedCache()
+        let switched = SeekAudioCacheAccess(status: { _ in await replaced.status() }, protocolClass: StubURLProtocol.self)
+        let stale = await SeekAudioReader.read(input, track: 1, start: 18, access: switched)
+        XCTAssertNil(stale, "The original file must still own the cache after the read")
+        let checks = await replaced.checks
+        XCTAssertEqual(checks, 2)
         StubURLProtocol.uninstall()
         install(miss: true)
         let failed = await SeekAudioReader.read(input, track: 1, start: 18, access: access)
@@ -136,10 +152,38 @@ final class SeekAudioTests: XCTestCase {
             $0.value(forHTTPHeaderField: "Range")?.hasPrefix("bytes=0-") == false
         }.count, 1)
         let count = StubURLProtocol.requests.count
-        let starved = SeekAudioCacheAccess(proxy: { proxy }, reserve: { _, _ in 2 }, protocolClass: StubURLProtocol.self)
+        let starved = SeekAudioCacheAccess(status: { _ in (49151, 2) }, protocolClass: StubURLProtocol.self)
         let blocked = await SeekAudioReader.read(input, track: 1, start: 18, access: starved)
         XCTAssertNil(blocked)
         XCTAssertEqual(StubURLProtocol.requests.count, count)
+    }
+
+    func testMissingOrMismatchedDaemonCannotStartOrReadBytes() async throws {
+        let key = "\(hash)/2/12345"
+        let input = try XCTUnwrap(SeekAudioInput(url: proxy, cacheKey: key))
+        let daemon = NvpDaemonClient.shared
+        let pid = await daemon.testProcessPID()
+        let restarts = await daemon.unreachableRestartCountForTests()
+        let status = await daemon.seekAudioStatus(key: UUID().uuidString)
+        XCTAssertNil(status, "A missing or unrelated player cannot answer the query")
+        let after = await daemon.testProcessPID()
+        let count = await daemon.unreachableRestartCountForTests()
+        XCTAssertEqual(after, pid)
+        XCTAssertEqual(count, restarts)
+        StubURLProtocol.install { _ in
+            XCTFail("No side read is allowed without a matching, live cache")
+            return .init(status: 416)
+        }
+        defer { StubURLProtocol.uninstall() }
+        let absent = SeekAudioCacheAccess(status: { _ in nil }, protocolClass: StubURLProtocol.self)
+        let other = SeekAudioCacheAccess(status: { observed in
+            observed == "\(String(repeating: "b", count: 40))/2/12345" ? (49151, 20) : nil
+        }, protocolClass: StubURLProtocol.self)
+        for access in [absent, other] {
+            let result = await SeekAudioReader.read(input, track: 1, start: 105, access: access)
+            XCTAssertNil(result)
+        }
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
     }
 
     func testPrivateSampleIsUnlinkedAfterSuccessAndCancellation() async throws {

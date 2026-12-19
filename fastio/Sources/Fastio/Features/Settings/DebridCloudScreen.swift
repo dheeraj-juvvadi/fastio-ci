@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DebridCloudScreen: View {
     var isSheet = true
@@ -8,196 +9,301 @@ struct DebridCloudScreen: View {
 
     var body: some View {
         let scope = CloudLibraryScope(profile: settings.activeProfileID, settings: debrid.settings)
-        CloudBrowser(scope: scope, settings: debrid.settings, isSheet: isSheet, close: { dismiss() })
+        CloudBrowser(scope: scope, settings: debrid.settings, isSheet: isSheet, live: true, close: { dismiss() })
             .id(scope)
     }
 }
 
 struct CloudBrowser: View {
-    let scope: CloudLibraryScope
-    let settings: DebridSettings
     let isSheet: Bool
     let close: () -> Void
-    let client: CloudLibraryClient
+    @StateObject private var model: CloudWorkspace
+    @Environment(\.screenIsActive) private var active
+    @FocusState private var searchFocused: Bool
+    @State private var dropping = false
+    @State private var mounted = false
 
-    @StateObject private var store: CloudLibraryBrowseStore
-    init(scope: CloudLibraryScope, settings: DebridSettings, isSheet: Bool, store: CloudLibraryBrowseStore? = nil, client: CloudLibraryClient = .init(), close: @escaping () -> Void) {
-        self.scope = scope
-        self.settings = settings
+    init(scope: CloudLibraryScope, settings: DebridSettings, isSheet: Bool, store: CloudLibraryBrowseStore? = nil,
+         client: CloudLibraryClient = .init(), live: Bool = false, close: @escaping () -> Void) {
         self.isSheet = isSheet
         self.close = close
-        self.client = client
-        _store = StateObject(wrappedValue: store ?? .init())
-    }
-    @State private var selectedProvider: LibraryCloudProvider?
-    @State private var selectedKind: LibraryCloudKind?
-    @State private var query = ""
-    @State private var expanded: String?
-    @State private var refresh = UUID()
-    @State private var message: String?
-    @State private var opening: String?
-    @State private var playTask: Task<Void, Never>?
-
-    private var kinds: [LibraryCloudKind] {
-        (selectedProvider.map { [$0] } ?? settings.cloudProviders).flatMap(\.kinds)
+        _model = StateObject(wrappedValue: CloudWorkspace(scope: scope, settings: settings, store: store,
+                                                         client: client, live: live))
     }
 
-    private var visible: [LibraryCloudItem] {
-        store.items.filter { $0.matches(provider: selectedProvider, type: selectedKind, search: query) }
+    init(model: CloudWorkspace, isSheet: Bool, close: @escaping () -> Void) {
+        self.isSheet = isSheet
+        self.close = close
+        _model = StateObject(wrappedValue: model)
+    }
+
+    private var shortcuts: Bool {
+        active && !searchFocused && model.review == nil && model.confirmation == nil && model.enabled
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 12) {
-                if !isSheet { Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Back to Library", action: close) }
-                Text("Cloud library").font(FFont.page).accessibilityAddTraits(.isHeader)
-                Spacer()
-                PillButton(title: "Refresh", icon: "arrow.clockwise", height: 32) { refresh = UUID() }
-                    .disabled(store.loading || settings.cloudProviders.isEmpty || !scope.enabled)
-                if isSheet { Droplet(icon: "xmark", size: 32, accessibilityTitle: "Close cloud library", action: close) }
+        surface
+            .frame(minWidth: isSheet ? 360 : nil, idealWidth: isSheet ? 1000 : nil, maxWidth: .infinity,
+                   minHeight: isSheet ? 420 : nil, idealHeight: isSheet ? 700 : nil, maxHeight: .infinity)
+            .foregroundStyle(CloudStyle.ink).font(CloudStyle.body).tint(CloudStyle.ink)
+            .background(CloudStyle.canvas).artContext(false)
+            .onAppear { mounted = true; model.setVisible(active) }
+            .onChange(of: active) { _, value in if mounted { model.setVisible(value) } }
+            .onDisappear { mounted = false; model.unmount() }
+            .onExitCommand(perform: exit)
+            .onMoveCommand(perform: shortcuts && model.selection.panel == .item ? move : nil)
+            .onDeleteCommand(perform: shortcuts && model.selection.panel == .item ? removeSelected : nil)
+            .onDrop(of: model.torbox ? CloudWorkspace.dropTypes : [], isTargeted: $dropping) { model.accept($0) }
+            .onPasteCommand(of: shortcuts && model.torbox ? CloudWorkspace.dropTypes : []) { providers in
+                _ = model.accept(providers)
             }
-            if !scope.enabled || settings.cloudProviders.isEmpty {
-                SettingsGroup {
-                    SettingsInfoRow(text: scope.enabled ? "Connect TorBox or Premiumize in Connected Services." : "Enable Cloud library in Connected Services.", symbol: "cloud")
+            .alert(model.confirmation?.title ?? "Review changes", isPresented: presenting,
+                   presenting: model.confirmation) { prompt in
+                Button(prompt.action, role: prompt.destructive ? .destructive : nil) { model.confirm(prompt) }
+                Button("Cancel", role: .cancel) {}
+            } message: { prompt in Text(prompt.detail) }
+    }
+
+    private var presenting: Binding<Bool> {
+        Binding(get: { model.confirmation != nil }, set: { if !$0 && model.confirmation != nil { model.confirmation = nil } })
+    }
+
+    private func exit() {
+        if model.review != nil { model.dismissReview() }
+        else if searchFocused { searchFocused = false }
+        else if model.selection.panel != .item { model.panel(.item) }
+        else { close() }
+    }
+
+    private func removeSelected() {
+        guard shortcuts, let job = model.selected, model.mayWrite else { return }
+        model.request(.delete, job: job)
+    }
+
+    private func move(_ direction: MoveCommandDirection) {
+        guard shortcuts, model.selection.panel == .item else { return }
+        if direction == .down { model.step(1) }
+        if direction == .up { model.step(-1) }
+    }
+
+    private var surface: some View {
+        GeometryReader { proxy in
+            let inset: CGFloat = isSheet || proxy.size.width < 760 ? 16 : 28
+            let width = max(1, proxy.size.width - 2 * inset)
+            let short = proxy.size.height < 600
+            VStack(alignment: .leading, spacing: short ? 12 : 18) {
+                CloudHeader(model: model, width: width, isSheet: isSheet, close: close)
+                if !model.enabled {
+                    CloudPlaceholder(title: "Cloud library",
+                                     message: model.scope.enabled ? "Connect TorBox or Premiumize in Connected Services."
+                                         : "Enable Cloud library in Connected Services.")
+                } else if !model.loaded && model.review == nil {
+                    CloudSkeleton()
+                } else {
+                    notice
+                    content(width: width, short: short)
                 }
-            } else {
-                toolbar
-                if let message { Text(message).font(FFont.caption).foregroundStyle(Theme.ink2) }
-                if !store.failures.isEmpty {
-                    ForEach(store.failures.filter { kinds.contains($0) && (selectedKind == nil || selectedKind == $0) }, id: \.self) { kind in
-                        Label("Couldn’t load \(kind.provider.title) \(kind.title.lowercased()). Check the account, then refresh.", systemImage: "exclamationmark.circle")
-                            .font(FFont.caption).foregroundStyle(Theme.ink2)
+            }
+            .padding(.horizontal, inset)
+            .padding(.top, isSheet || short ? 16 : 36)
+            .padding(.bottom, 16)
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+            .overlay {
+                if dropping && model.torbox {
+                    CloudPlaceholder(title: "Drop to review", message: "Magnet  ·  .torrent  ·  NZB  ·  Link",
+                                     symbol: "tray.and.arrow.down")
+                        .background(CloudStyle.canvas.opacity(0.94), in: RoundedRectangle(cornerRadius: 18))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 18)
+                                .strokeBorder(CloudStyle.secondary, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                        }
+                        .padding(inset).allowsHitTesting(false)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var notice: some View {
+        if let text = model.busy ?? model.notice ?? failureText {
+            HStack(spacing: 10) {
+                Image(systemName: model.busy == nil ? "info.circle" : "hourglass")
+                Text(text).lineLimit(2)
+                Spacer(minLength: 0)
+                if model.busy == nil {
+                    if model.notice != nil {
+                        CloudButton(title: "", icon: "xmark", style: .quiet, small: true) { model.show(nil) }
+                            .accessibilityLabel("Dismiss message")
+                    } else {
+                        CloudButton(title: "Review", style: .quiet, small: true) { model.panel(.doctor) }
                     }
                 }
+            }.font(CloudStyle.caption).foregroundStyle(CloudStyle.secondary)
+        }
+    }
+
+    private var failureText: String? {
+        if !model.board.failures.isEmpty { return "Some cloud files couldn’t be loaded." }
+        if model.torbox {
+            switch model.board.extras.account {
+            case .unauthorized: return "Check your TorBox account in Connected Services."
+            case .unavailable: return "TorBox account details unavailable. Changes are paused."
+            default: break
+            }
+        }
+        return nil
+    }
+
+    @ViewBuilder private func content(width: CGFloat, short: Bool) -> some View {
+        if width >= 790 && !short {
+            VStack(alignment: .leading, spacing: 20) {
+                if model.torbox { top(width: width, short: short) }
+                split(width: width)
+            }
+        } else {
+            ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(visible) { item in group(item) }
-                        if store.loading { FLoader(size: .regular).frame(maxWidth: .infinity).padding(20) }
-                        if !store.loading && visible.isEmpty && store.failures.isEmpty {
-                            Text(query.isEmpty ? "No files in this view." : "No files match your search.")
-                                .font(FFont.body).foregroundStyle(Theme.ink2).padding(.vertical, 28)
+                    VStack(alignment: .leading, spacing: 14) {
+                        if model.torbox { top(width: width, short: true) }
+                        if width >= 790 {
+                            split(width: width).frame(height: 440)
+                        } else {
+                            inspector(compact: true).id("cloud-detail")
+                            jobList(width: width).frame(height: 450)
                         }
                     }
+                    .frame(width: width, alignment: .topLeading)
                 }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(isSheet ? 24 : 36)
-        .frame(minWidth: isSheet ? 560 : nil, minHeight: isSheet ? 420 : nil, maxHeight: .infinity)
-        .foregroundStyle(Theme.ink).font(FFont.body).tint(Theme.ink)
-        .background(Theme.canvas)
-        .artContext(false)
-        .onExitCommand(perform: close)
-        .task(id: refresh) {
-            guard !SnapshotHarness.isActive else { return }
-            expanded = nil
-            message = nil
-            await store.load(scope: scope, settings: settings, client: client)
-        }
-        .onDisappear { playTask?.cancel() }
-    }
-
-    private var toolbar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").foregroundStyle(Theme.ink2)
-            TextField("Search cloud files", text: $query).textFieldStyle(.plain)
-                .accessibilityLabel("Search cloud files")
-            LibraryFilterChip(title: "Filter cloud provider", label: selectedProvider?.title ?? "All providers") {
-                Button("All providers") { selectedProvider = nil; selectedKind = nil }
-                ForEach(settings.cloudProviders, id: \.self) { provider in
-                    Button(provider.title) { selectedProvider = provider; selectedKind = nil }
-                }
-            }
-            LibraryFilterChip(title: "Filter cloud type", label: selectedKind?.title ?? "All types") {
-                Button("All types") { selectedKind = nil }
-                ForEach(kinds, id: \.self) { kind in Button(kind.title) { selectedKind = kind } }
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(Theme.ink.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private func group(_ item: LibraryCloudItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                expanded = expanded == item.id ? nil : item.id
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: expanded == item.id ? "folder.fill" : "folder").foregroundStyle(Theme.ink2)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.name).font(FFont.body.weight(.semibold)).lineLimit(2)
-                        Text([item.kind.provider.title, item.kind == .file ? "" : item.kind.title, item.files.count == 1 ? "1 file" : "\(item.files.count) files", item.status.capitalized].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(FFont.caption).foregroundStyle(Theme.ink2)
-                    }
-                    Spacer()
-                    Image(systemName: expanded == item.id ? "chevron.up" : "chevron.down").font(FFont.caption)
-                }
-                .padding(.vertical, 10).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(expanded == item.id ? "Expanded" : "Collapsed")
-            if expanded == item.id {
-                if item.downloadable.count > 1 {
-                    PillButton(title: "Download \(item.downloadable.count) videos", icon: "arrow.down.to.line", height: 32) {
-                        queue(item, files: item.downloadable)
+                .onChange(of: model.selection) { _, _ in
+                    if width < 790 && !searchFocused && model.review == nil {
+                        proxy.scrollTo("cloud-detail", anchor: .top)
                     }
                 }
-                if item.files.isEmpty { Text("No files available yet.").font(FFont.caption).foregroundStyle(Theme.ink2) }
-                ForEach(item.files) { file in fileRow(file, item: item) }
             }
-            Divider()
         }
-        .padding(.vertical, 5)
     }
 
-    private func fileRow(_ file: LibraryCloudFile, item: LibraryCloudItem) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: file.isVideo ? "film" : "doc").foregroundStyle(Theme.ink3)
-            Text(file.name).lineLimit(2).font(FFont.body)
-            Spacer(minLength: 4)
-            if let size = file.size { Text(DownloadFormat.bytes(size)).font(FFont.caption).foregroundStyle(Theme.ink2) }
-            if item.ready && file.isVideo {
-                if file.providerID != nil && !file.isSample {
-                    Droplet(icon: "arrow.down.to.line", size: 30, accessibilityTitle: "Download " + file.name) { queue(item, files: [file]) }
+    @ViewBuilder private func top(width: CGFloat, short: Bool) -> some View {
+        if let review = model.review {
+            CloudDropReview(model: model, batch: review, narrow: width < 620)
+        } else {
+            CloudTimeline(model: model, width: width, short: short)
+        }
+    }
+
+    private func split(width: CGFloat) -> some View {
+        let compact = width < 1040
+        let side: CGFloat = compact ? 292 : 344
+        let gap: CGFloat = compact ? 20 : 28
+        let listWidth = max(1, width - side - gap)
+        return HStack(alignment: .top, spacing: gap) {
+            jobList(width: listWidth).frame(width: listWidth)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    inspector(compact: compact).id("cloud-inspector-top")
                 }
-                if file.providerID != nil || (item.kind == .file && file.directURL != nil) {
-                    PillButton(title: opening == item.id + file.id ? "Opening…" : "Play", icon: "play.fill", height: 30,
-                               accessibilityTitle: "Play " + file.name) { play(item, file: file) }
-                        .disabled(opening != nil)
+                .onChange(of: model.selection.panel) { _, _ in proxy.scrollTo("cloud-inspector-top", anchor: .top) }
+                .onChange(of: model.selection.id) { _, _ in proxy.scrollTo("cloud-inspector-top", anchor: .top) }
+            }.frame(width: side)
+        }
+        .disabled(model.review != nil)
+    }
+
+    private func inspector(compact: Bool) -> some View {
+        CloudInspector(model: model, compact: compact, shortcuts: shortcuts)
+            .disabled(model.review != nil)
+    }
+
+    private func jobList(width: CGFloat) -> some View {
+        CloudJobList(model: model, width: width, searchFocused: $searchFocused)
+            .disabled(model.review != nil)
+    }
+}
+
+private struct CloudHeader: View {
+    @ObservedObject var model: CloudWorkspace
+    let width: CGFloat
+    let isSheet: Bool
+    let close: () -> Void
+    @Environment(\.screenIsActive) private var active
+    private var narrow: Bool { width < 690 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .center, spacing: 8) {
+                if !isSheet {
+                    CloudButton(title: "", icon: "chevron.left", style: .quiet, action: close)
+                        .accessibilityLabel("Back to Library")
+                }
+                Text("Cloud").font(.system(size: 28, weight: .semibold)).tracking(-0.55)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                if !narrow { tools }
+                refresh
+                if isSheet {
+                    CloudButton(title: "", icon: "xmark", style: .quiet, action: close)
+                        .accessibilityLabel("Close cloud library")
                 }
             }
-        }
-        .padding(.leading, 22).padding(.vertical, 5)
-    }
-
-    @MainActor private var isCurrent: Bool {
-        CloudLibraryScope(profile: Settings.shared.activeProfileID, settings: Settings.shared.debrid) == scope && store.scope == scope
-    }
-
-    private func queue(_ item: LibraryCloudItem, files: [LibraryCloudFile]) {
-        guard isCurrent, let account = scope.account(for: item.kind.provider) else { return }
-        let count = DownloadManager.shared.enqueueLibraryFiles(item, selected: Set(files.map(\.id)), account: account)
-        message = count == 0 ? "Already in Downloads." : count == 1 ? "Added one video to Downloads." : "Added \(count) videos to Downloads."
-    }
-
-    private func play(_ item: LibraryCloudItem, file: LibraryCloudFile) {
-        guard isCurrent, opening == nil, let account = scope.account(for: item.kind.provider) else { return }
-        opening = item.id + file.id
-        message = nil
-        playTask = Task { @MainActor in
-            defer { opening = nil }
-            do {
-                let url = try await client.playbackURL(item: item, fileID: file.id,
-                                                                     key: settings.apiKey(for: item.kind.provider.rawValue))
-                guard !Task.isCancelled, isCurrent else { return }
-                let captions = item.kind == .torrent ? file.providerID.flatMap(Int.init).map {
-                    CloudCaptionSource(torrentID: item.providerID, videoID: $0, account: account, knownFiles: item.captions)
-                } : nil
-                PlayerBridge.shared.play(stream: Stream(url: url.absoluteString), title: file.name, cloudCaptions: captions)
-            } catch {
-                guard !Task.isCancelled, isCurrent else { return }
-                message = "Couldn’t open this file. Check the provider and try again."
+            if model.enabled {
+                facts
+                if narrow { HStack(spacing: 6) { tools } }
             }
         }
+    }
+
+    @ViewBuilder private var tools: some View {
+        if model.enabled {
+            let issues = model.board.issueCount
+            CloudButton(title: issues > 0 ? "Doctor \(issues)" : "Doctor", icon: "waveform.path.ecg",
+                        style: model.selection.panel == .doctor ? .secondary : .quiet, small: narrow) {
+                model.panel(model.selection.panel == .doctor ? .item : .doctor)
+            }.disabled(!model.loaded || model.review != nil)
+            if model.torbox {
+                CloudButton(title: tidyTitle, icon: "sparkles", style: model.selection.panel == .tidy ? .secondary : .quiet,
+                            small: narrow) {
+                    model.panel(model.selection.panel == .tidy ? .item : .tidy)
+                }.disabled(!model.loaded || model.review != nil)
+                CloudButton(title: "Add", icon: "plus", key: narrow ? nil : "⌘V", style: .primary, small: narrow) {
+                    model.review = .init()
+                }.disabled(model.busy != nil || model.review != nil || !model.loaded)
+            }
+        }
+    }
+
+    private var tidyTitle: String {
+        if width > 950, let bytes = model.board.tidy.eligibleBytes, bytes > 0 {
+            return "Tidy · " + DownloadFormat.bytes(bytes)
+        }
+        return "Tidy"
+    }
+
+    private var refresh: some View {
+        CloudButton(title: "", icon: model.loading ? "hourglass" : "arrow.clockwise", style: .quiet) {
+            model.show(nil)
+            model.refresh()
+        }
+        .disabled(!model.enabled || model.loading || model.busy != nil)
+        .keyboardShortcut(active && model.enabled ? KeyboardShortcut("r", modifiers: .command) : nil)
+        .accessibilityLabel(model.loading ? "Refreshing Cloud" : "Refresh Cloud").help("Refresh Cloud (⌘R)")
+    }
+
+    private var facts: some View {
+        HStack(spacing: narrow ? 10 : 17) {
+            Text(accountTitle).font(CloudStyle.body.weight(.medium)).foregroundStyle(CloudStyle.ink)
+            if model.loaded {
+                if model.torbox { Text(model.board.slots.summary + " slots") }
+                if let bytes = model.board.storedSize {
+                    Text(DownloadFormat.bytes(bytes) + (model.board.failures.isEmpty ? " stored" : " known"))
+                }
+                if width > 850, let expiry = model.board.extras.plan?.expiry, model.board.extras.plan?.plan != 0 {
+                    Text("expires " + expiry.formatted(date: .abbreviated, time: .omitted))
+                }
+            }
+        }.font(CloudStyle.mono).foregroundStyle(CloudStyle.secondary).lineLimit(1)
+    }
+
+    private var accountTitle: String {
+        guard model.torbox else { return "Premiumize" }
+        return ["TorBox", model.board.extras.plan?.planName].compactMap { $0 }.joined(separator: " ")
     }
 }

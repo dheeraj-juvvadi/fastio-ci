@@ -1266,6 +1266,7 @@ public final class Settings: ObservableObject {
             Task {
                 await TrackChoiceMemory.shared.profileRemoved(id)
                 await StreamSourceMemory.shared.profileRemoved(id)
+                await EpisodeAutomationStore.shared.profileRemoved(id)
             }
         }
         if perProfile[key]?.posters?.templateRevision != nil {

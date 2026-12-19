@@ -12,7 +12,7 @@ final class StreamsLoader: ObservableObject {
     @Published private(set) var streams: [ScoredStream] = [] { didSet { streamsVersion &+= 1 } }
     @Published private(set) var isLoading = false
     private(set) var streamsVersion = 0
-    private var inFlight = 0
+    @Published private(set) var settledTarget: DetailSourceTarget?
     private var bestMemo: (version: Int, selection: StreamSelectionSettings, best: ScoredStream?)?
 
     /// The top source under `selection`, recomputed only when the list or the
@@ -36,6 +36,12 @@ final class StreamsLoader: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var emptyMessage: String?
     @Published private(set) var failedAddons: [String] = []
+    struct AddonOutcome: Identifiable {
+        let id: UUID
+        let name: String
+        let count: Int?
+    }
+    @Published private(set) var addonOutcomes: [AddonOutcome] = []
     @Published private(set) var completedAddons = 0
     @Published private(set) var totalAddons = 0
 
@@ -44,37 +50,53 @@ final class StreamsLoader: ObservableObject {
     static var fixtureBatches: [[ScoredStream]]?
     #endif
 
-    private var loadedKey: String?
+    private var loadedKey: DetailSourceTarget?
     private var generation = UUID()
     private var publication: Task<Void, Never>?
 
+    func cancelPending() {
+        guard loadedKey != nil, loadedKey != settledTarget else { return }
+        generation = UUID()
+        publication?.cancel()
+        loadedKey = nil
+        if isLoading { isLoading = false }
+        if pendingPlugins != 0 { pendingPlugins = 0 }
+    }
+
     func load(item: MediaItem, video: Video?, settings: Settings, forceRefresh: Bool = false, autoplayOnly: Bool = false) async {
+        guard !Task.isCancelled else { return }
         let type = item.type.rawValue
         let requestID = video?.id ?? item.id
         let key = Self.key(item: item, video: video, settings: settings)
         guard loadedKey != key else { return }
         loadedKey = key
-        inFlight += 1
-        defer { inFlight -= 1 }
+        if settledTarget != nil { settledTarget = nil }
         let requestGeneration = UUID()
         generation = requestGeneration
         publication?.cancel()
         defer {
-            if generation == requestGeneration && Task.isCancelled {
-                loadedKey = nil
-                publication?.cancel()
-                isLoading = false
+            if generation == requestGeneration {
+                if Task.isCancelled || settings.activeProfileID != key.profile {
+                    loadedKey = nil
+                    publication?.cancel()
+                    if isLoading { isLoading = false }
+                    if pendingPlugins != 0 { pendingPlugins = 0 }
+                } else if settledTarget != key {
+                    settledTarget = key
+                }
             }
         }
 
-        isLoading = true
-        pendingPlugins = 0
-        errorMessage = nil
-        emptyMessage = nil
+        if !isLoading { isLoading = true }
+        if pendingPlugins != 0 { pendingPlugins = 0 }
+        if errorMessage != nil { errorMessage = nil }
+        if emptyMessage != nil { emptyMessage = nil }
         hasPlayableSource = false
         if !streams.isEmpty { streams = [] }
-        failedAddons = []
-        completedAddons = 0
+        if !failedAddons.isEmpty { failedAddons = [] }
+        if !addonOutcomes.isEmpty { addonOutcomes = [] }
+        if completedAddons != 0 { completedAddons = 0 }
+        if totalAddons != 0 { totalAddons = 0 }
 
         #if DEBUG
         if let batches = Self.fixtureBatches {
@@ -87,6 +109,7 @@ final class StreamsLoader: ObservableObject {
             }
             await publication?.value
             guard generation == requestGeneration, !Task.isCancelled else { return }
+            if streams.isEmpty { emptyMessage = "No streams found for this title." }
             isLoading = false
             return
         }
@@ -102,10 +125,10 @@ final class StreamsLoader: ObservableObject {
             !selection.excludedAddonIDs.contains(addon.id) && (!autoplayOnly || (selection.sourceScope != .plugins
                 && selection.autoplayAddonIDs?.contains(addon.id) != false))
         }
-        totalAddons = candidates.count
+        if totalAddons != candidates.count { totalAddons = candidates.count }
         let pluginCount = includePlugins ? PluginStore.shared.sources(type: type).filter { allowedPlugins?.contains($0.repository.id) != false }.count : 0
         let hasPlugins = pluginCount > 0
-        pendingPlugins = pluginCount
+        if pendingPlugins != pluginCount { pendingPlugins = pluginCount }
         let hasServers = includeServers && !MediaServerStore.shared.matches(item).isEmpty
         guard !candidates.isEmpty || hasPlugins || hasServers else {
             isLoading = false
@@ -125,8 +148,8 @@ final class StreamsLoader: ObservableObject {
                 collected.append(contentsOf: pluginStreams)
                 self.publish(collected)
             } onPluginFinished: { [weak self] in
-                guard let self, self.generation == requestGeneration else { return }
-                self.pendingPlugins = max(0, self.pendingPlugins - 1)
+                guard let self, self.generation == requestGeneration, self.pendingPlugins > 0 else { return }
+                self.pendingPlugins -= 1
             }
         } : nil
         defer { pluginTask?.cancel() }
@@ -145,6 +168,8 @@ final class StreamsLoader: ObservableObject {
                     break
                 }
                 completedAddons += 1
+                addonOutcomes.append(AddonOutcome(id: result.addonID, name: result.name,
+                                                  count: result.failed ? nil : result.streams.count))
                 if result.failed {
                     failed = true
                     failedAddons.append(result.name)
@@ -167,7 +192,7 @@ final class StreamsLoader: ObservableObject {
             let result = await MediaServerStreamSources.load(item: item, video: video)
             guard generation == requestGeneration, !Task.isCancelled else { return }
             collected += result.streams
-            failedAddons += result.failures
+            if !result.failures.isEmpty { failedAddons += result.failures }
             failed = failed || !result.failures.isEmpty
             publish(collected)
         }
@@ -178,16 +203,26 @@ final class StreamsLoader: ObservableObject {
         if let pluginTask {
             let pluginFailures = await withTaskCancellationHandler { await pluginTask.value } onCancel: { pluginTask.cancel() }
             guard generation == requestGeneration, !Task.isCancelled else { return }
-            failedAddons += pluginFailures
+            if !pluginFailures.isEmpty { failedAddons += pluginFailures }
             failed = failed || !pluginFailures.isEmpty
         }
-        collected = await Self.enrichCachedFacts(collected, settings: settings)
+        let proof = await Self.enrichCachedFacts(collected, settings: settings)
         guard generation == requestGeneration, !Task.isCancelled else { return }
-        pendingPlugins = 0
+        collected = proof.rows
+        if pendingPlugins != 0 { pendingPlugins = 0 }
         publish(collected)
         await publication?.value
         guard generation == requestGeneration, !Task.isCancelled else { return }
-        isLoading = false
+        if key == Self.key(item: item, video: video, settings: settings) {
+            // Only a provider response can prove availability. An incomplete
+            // search can prove a hit but cannot retire a previously known one.
+            if !proof.verified.isEmpty, video == nil, item.type == .movie {
+                ForYouHost.shared.observeAvailability(for: key, streams: collected, verified: proof.verified,
+                                                      complete: !failed && !autoplayOnly)
+            }
+            EpisodeAutomation.observe(target: key, rows: streams, verified: proof.verified, settings: settings)
+        }
+        if isLoading { isLoading = false }
         if failed { errorMessage = "Some addons could not be reached." }
         if streams.isEmpty {
             emptyMessage = failed ? "Could not reach: \(failedAddons.joined(separator: ", ")). Check your connection."
@@ -227,8 +262,8 @@ final class StreamsLoader: ObservableObject {
     private static func enrichCachedFacts(
         _ items: [ScoredStream],
         settings: Settings
-    ) async -> [ScoredStream] {
-        guard let provider = settings.makeDebridProvider() else { return items }
+    ) async -> (rows: [ScoredStream], verified: [String: Bool]) {
+        guard let provider = settings.makeDebridProvider() else { return (items, [:]) }
         var hashes: [String] = []
         for item in items {
             guard let hash = item.stream.infoHash?.lowercased(), !hashes.contains(hash) else { continue }
@@ -236,8 +271,8 @@ final class StreamsLoader: ObservableObject {
             if hashes.count == 100 { break }
         }
         guard !hashes.isEmpty,
-              let facts = try? await provider.checkCached(hashes: hashes) else { return items }
-        return items.map { item in
+              let facts = try? await provider.checkCached(hashes: hashes) else { return (items, [:]) }
+        let rows = items.map { item in
             guard let hash = item.stream.infoHash?.lowercased(),
                   let cached = facts[hash] else { return item }
             var updated = item
@@ -246,6 +281,7 @@ final class StreamsLoader: ObservableObject {
             updated.stream.behaviorHints = hints
             return updated
         }
+        return (rows, facts)
     }
 
     private nonisolated static func fetch(
@@ -268,21 +304,12 @@ final class StreamsLoader: ObservableObject {
         }
     }
 
-    /// A picker showing the page's list waits for the page's request rather
-    /// than making its own.
-    func settle(item: MediaItem, video: Video?, settings: Settings) async {
-        let key = Self.key(item: item, video: video, settings: settings)
-        while !Task.isCancelled, loadedKey != key || inFlight > 0 {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-    }
-
     func hasRequested(item: MediaItem, video: Video?, settings: Settings) -> Bool {
         loadedKey == Self.key(item: item, video: video, settings: settings)
     }
 
-    private static func key(item: MediaItem, video: Video?, settings: Settings) -> String {
-        "\(settings.activeProfileID?.uuidString ?? "")/\(item.type.rawValue)/\(video?.id ?? item.id)"
+    private static func key(item: MediaItem, video: Video?, settings: Settings) -> DetailSourceTarget {
+        DetailSourceTarget(item: item, video: video, profile: settings.activeProfileID)
     }
 
     func retry(item: MediaItem, video: Video?, settings: Settings) async {

@@ -32,7 +32,10 @@ enum DetailAddonCapability {
 
 @MainActor
 final class MetaDetailLoader: ObservableObject {
-    @Published private(set) var item: MediaItem
+    @Published private(set) var item: MediaItem {
+        didSet { if item.videos != oldValue.videos { episodeRevision &+= 1 } }
+    }
+    private(set) var episodeRevision = 0
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
 
@@ -45,6 +48,15 @@ final class MetaDetailLoader: ObservableObject {
     init(item: MediaItem) {
         self.item = item
         initialItem = item
+    }
+
+    /// A provider can ignore cancellation. Invalidate its generation now so
+    /// an immediate return may start the same lookup before that call unwinds.
+    func cancelPending() {
+        guard isLoading else { return }
+        requestID = UUID()
+        loadedKey = nil
+        isLoading = false
     }
 
     func load(settings: Settings) async {
@@ -89,12 +101,12 @@ final class MetaDetailLoader: ObservableObject {
               failureMessage: String = "Couldn't load metadata.", force: Bool = false) async {
         let key = "\(profileID?.uuidString ?? "default")/\(initialItem.type.rawValue)/\(initialItem.id)"
         guard force || loadedKey != key else { return }
-        if loadedKey != key { item = initialItem }
+        if loadedKey != key, item != initialItem { item = initialItem }
         loadedKey = key
         let request = UUID()
         requestID = request
-        isLoading = true
-        errorMessage = nil
+        if !isLoading { isLoading = true }
+        if errorMessage != nil { errorMessage = nil }
         defer {
             if requestID == request {
                 isLoading = false
@@ -117,7 +129,8 @@ final class MetaDetailLoader: ObservableObject {
                 let meta = try await fetch()
                 guard isCurrent() else { return }
                 if let meta {
-                    item = Self.merged(meta, fallback: item)
+                    let merged = Self.merged(meta, fallback: item)
+                    if merged != item { item = merged }
                     return
                 }
             } catch {
@@ -140,7 +153,12 @@ final class MetaDetailLoader: ObservableObject {
         if out.genres == nil { out.genres = fallback.genres }
         if out.releaseInfo == nil { out.releaseInfo = fallback.releaseInfo }
         if out.runtime == nil { out.runtime = fallback.runtime }
+        if out.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || out.name == out.id {
+            out.name = fallback.name
+        }
         if (out.videos ?? []).isEmpty { out.videos = fallback.videos }
+        if out.trailers?.isEmpty != false { out.trailers = fallback.trailers }
+        if out.trailerStreams?.isEmpty != false { out.trailerStreams = fallback.trailerStreams }
         return out
     }
 }

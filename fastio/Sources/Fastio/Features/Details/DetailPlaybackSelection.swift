@@ -1,6 +1,6 @@
 import Foundation
 
-struct DetailEpisodeKey: Hashable {
+struct DetailEpisodeKey: Hashable, Sendable {
     let season: Int
     let episode: Int
     init?(_ season: Int?, _ episode: Int?) {
@@ -12,7 +12,7 @@ struct DetailEpisodeKey: Hashable {
 
 /// The hero, source lookup and initial season must agree on the same episode.
 /// Completion comes from WatchHistory, including remote progress and short-clip rules.
-struct DetailPlaybackSelection {
+struct DetailPlaybackSelection: Equatable, Sendable {
     var video: Video?
     var resumeEntry: WatchHistoryEntry?
     var isUpNext = false
@@ -112,7 +112,7 @@ enum DetailEpisodeState {
 
 /// Rebuilt when the episode list, profile history, release time or selection
 /// preference changes. Rendering a scroll frame only reads the result.
-struct DetailEpisodeSnapshot {
+struct DetailEpisodeSnapshot: Equatable, Sendable {
     var selection = DetailPlaybackSelection()
     var released: [Video] = []
     var regular: [Video] = []
@@ -123,6 +123,11 @@ struct DetailEpisodeSnapshot {
     var allWatched = false
     var regularWatched = false
     var watchedSeasons = Set<Int>()
+    var watchedCounts = [Int: Int]()
+    var watchedPrefixes = [Int: Int]()
+    var episodePositions = [String: Int]()
+    var previousReleasedCounts = [String: Int]()
+    var firstUnwatchedIndex: Int?
     var nextRelease: Date?
 
     init() {}
@@ -136,20 +141,30 @@ struct DetailEpisodeSnapshot {
             var groupVideos: [Video] = []
             var watchedIDs = Set<String>()
             var progress: [String: Double] = [:]
-            for video in group.episodes {
+            var watchedPrefix = 0
+            for (index, video) in group.episodes.enumerated() {
+                episodePositions[video.id] = index
+                previousReleasedCounts[video.id] = released.count
                 if let row = entry(for: video) {
-                    if row.isEffectivelyCompleted { watchedIDs.insert(video.id) }
-                    else if row.progress > 0 { progress[video.id] = row.progress }
+                    if row.isEffectivelyCompleted {
+                        watchedIDs.insert(video.id)
+                        if index == watchedPrefix { watchedPrefix += 1 }
+                    } else if row.progress > 0 { progress[video.id] = row.progress }
                 }
                 guard let season = video.season, video.episode != nil else { continue }
                 if let date = homeReleaseDate(video.released), date > now {
                     nextRelease = min(nextRelease ?? date, date)
                     continue
                 }
+                if firstUnwatchedIndex == nil, !watchedIDs.contains(video.id) {
+                    firstUnwatchedIndex = released.count
+                }
                 released.append(video)
                 groupVideos.append(video)
                 if season > 0 { regular.append(video) }
             }
+            watchedCounts[group.season] = watchedIDs.count
+            watchedPrefixes[group.season] = watchedPrefix
             nextUpBySeason[group.season] = SeriesNextUp.episode(in: group.episodes, watchedIDs: watchedIDs, progressByID: progress)
             seasons[group.season] = groupVideos
             if !groupVideos.isEmpty && groupVideos.allSatisfy(isWatched) { watchedSeasons.insert(group.season) }

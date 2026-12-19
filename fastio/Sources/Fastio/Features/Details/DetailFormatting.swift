@@ -10,7 +10,7 @@ import Foundation
 //  - DetailSeriesContent.kt `Int.label()` / `MetaVideo.episodeBadge()`
 
 /// One season and its ordered episodes (`groupedEpisodesForDisplay` bucket).
-struct SeasonGroup: Identifiable, Hashable {
+struct SeasonGroup: Identifiable, Hashable, Sendable {
     let season: Int
     let episodes: [Video]
     var id: Int { season }
@@ -120,9 +120,9 @@ enum DetailFormatting {
         season <= 0 ? "Specials" : "Season \(season)"
     }
 
-    static func episodeCode(season: Int?, episode: Int?) -> String? {
+    static func episodeCode(season: Int?, episode: Int?, separator: String = "") -> String? {
         guard let season, let episode else { return nil }
-        return "S\(season)E\(episode)"
+        return "S\(season)\(separator)E\(episode)"
     }
 
     /// `MetaDetails.groupedEpisodesForDisplay()` — numbered videos grouped by

@@ -70,7 +70,7 @@ struct SeekAudioRange: Sendable {
               let last = raw.split(separator: "/").last, let total = Int64(last),
               total > offset, total <= Self.maximumSize, size == nil || size == total else { return nil }
         let count = min(Int64(length), total - offset)
-        guard response.expectedContentLength == count,
+        guard response.value(forHTTPHeaderField: "Content-Length") == String(count),
               raw == "bytes \(offset)-\(offset + count - 1)/\(total)" else { return nil }
         return (total, Int(count))
     }
@@ -79,14 +79,10 @@ struct SeekAudioRange: Sendable {
 /// The snapshot and its proxy port must belong to this file on both sides
 /// of a read. Tests can substitute an inert URL protocol and a fake owner.
 struct SeekAudioCacheAccess: Sendable {
-    let proxy: @Sendable () async -> URL?
-    let reserve: @Sendable (String, Int) async -> Double?
+    let status: @Sendable (String) async -> (port: Int, ahead: Double)?
     var protocolClass: URLProtocol.Type? = nil
 
-    static let live = SeekAudioCacheAccess(
-        proxy: { await NvpDaemonClient.shared.proxyURL() },
-        reserve: { await NvpDaemonClient.shared.previewReserve(key: $0, port: $1) }
-    )
+    static let live = SeekAudioCacheAccess(status: { await NvpDaemonClient.shared.seekAudioStatus(key: $0) })
 }
 
 /// Runs FFmpeg's synchronous random reads on a dedicated background
@@ -138,13 +134,13 @@ final class SeekAudioReader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         if let file = input.file {
             return await SeekAudioReader(file: file, cache: nil, size: nil).decode(track: track, start: start)
         }
-        guard let key = input.cacheKey, let proxy = await access.proxy(),
-              let port = SeekAudioRange.localPort(proxy), !Task.isCancelled,
-              let reserve = await access.reserve(key, port), reserve >= 8,
-              !Task.isCancelled else { return nil }
+        guard let key = input.cacheKey, let before = await access.status(key),
+              (1...65535).contains(before.port), before.ahead.isFinite, before.ahead >= 8,
+              let proxy = URL(string: "http://127.0.0.1:\(before.port)/stream"), !Task.isCancelled else { return nil }
         let reader = SeekAudioReader(file: nil, cache: proxy, size: input.size, protocolClass: access.protocolClass)
         guard let data = await reader.decode(track: track, start: start), !Task.isCancelled,
-              await access.reserve(key, port) != nil else { return nil }
+              let after = await access.status(key), after.port == before.port,
+              after.ahead.isFinite, after.ahead >= 8, !Task.isCancelled else { return nil }
         return data
     }
 
@@ -171,9 +167,15 @@ final class SeekAudioReader: NSObject, URLSessionDataDelegate, @unchecked Sendab
                 .volumeIsLocalKey, .isRegularFileKey, .isSymbolicLinkKey, .isUbiquitousItemKey
             ]), values.volumeIsLocal == true, values.isRegularFile == true,
                   values.isSymbolicLink != true, values.isUbiquitousItem != true else { return nil }
+            // Opening a File Provider placeholder may itself download data.
+            // Reject dataless files before opening and recheck on the descriptor.
+            var local = stat()
+            guard lstat(file.path, &local) == 0, local.st_mode & S_IFMT == S_IFREG,
+                  local.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
             descriptor = Darwin.open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
             var info = stat()
             guard descriptor >= 0, fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_flags & UInt32(SF_DATALESS) == 0, info.st_dev == local.st_dev, info.st_ino == local.st_ino,
                   info.st_size >= 12, info.st_size <= SeekAudioRange.maximumSize else { return nil }
             size = info.st_size
         } else {
@@ -290,8 +292,9 @@ final class SeekAudioReader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         guard descriptor >= 0, let size, firstByte < size else { return false }
         let amount = Int(min(width, size - firstByte))
         block.count = amount
-        let read = block.withUnsafeMutableBytes { bytes in
-            Darwin.pread(descriptor, bytes.baseAddress, amount, firstByte)
+        let read = block.withUnsafeMutableBytes { [descriptor, firstByte] (bytes: UnsafeMutableRawBufferPointer) -> Int in
+            guard let destination = bytes.baseAddress else { return -1 }
+            return Darwin.pread(descriptor, destination, amount, firstByte)
         }
         return read == amount
     }
