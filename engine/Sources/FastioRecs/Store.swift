@@ -115,6 +115,14 @@ public actor RecsStore {
         return snapshot
     }
 
+    /// A private Stats page needs the viewer's observations and edits. Leave
+    /// recommendations, other profiles' activity and music out of this read.
+    public func tasteSnapshot(profile: String) throws -> Snapshot {
+        let events: [Event] = try database.load("events", profile: profile)
+        return try Snapshot(titles: titles(ids: Set(events.map(\.title))), events: events,
+                            controls: database.get("controls", profile, "current") ?? TasteControls())
+    }
+
     public func rankingSnapshot(profile: String, historicalCandidates: Bool = false) throws -> Snapshot {
         let events: [Event] = try database.load("events", profile: profile)
         let communities: [Community] = try database.load("communities", profile: profile, includeShared: true)

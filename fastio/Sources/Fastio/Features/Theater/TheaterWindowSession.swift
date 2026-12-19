@@ -42,8 +42,6 @@ final class TheaterWindowSession {
             .sink { [weak self] _ in self?.finish() }.store(in: &observers)
     }
 
-    deinit { entryTimeout?.cancel() }
-
     func playbackBegan(sessionID: UUID) {
         guard let window, !presentation.isFinished else { return }
         let eligible = NSApp?.isActive == true && window.isKeyWindow && window.isVisible
@@ -54,12 +52,12 @@ final class TheaterWindowSession {
             return
         }
 
-        // AppKit can reject a transition during another gesture. Never retry
-        // or attribute a much later manual entry to our unconfirmed request.
-        entryTimeout = Task { [weak self] in
+        // Keep the original window's observers alive if a replacement drops
+        // this session before did-enter. Confirmation, manual input and the
+        // bounded failure path all clear this task. Never retry a refused entry.
+        entryTimeout = Task { [self] in
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            guard let self, self.presentation.awaitingEntry else { return }
-            self.relinquish()
+            if presentation.awaitingEntry { relinquish() }
         }
         window.toggleFullScreen(nil)
     }
@@ -105,7 +103,7 @@ final class TheaterWindowSession {
         entryTimeout = nil
         if presentation.didEnter() {
             // Don't nest a new transition inside AppKit's did-enter callback.
-            DispatchQueue.main.async { [weak self] in self?.finish() }
+            DispatchQueue.main.async { [self] in finish() }
         }
         detachIfFinished()
     }

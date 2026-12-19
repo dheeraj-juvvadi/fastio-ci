@@ -109,9 +109,10 @@ struct PlaybackSpeedSessionTests {
         let clock = Clock()
         let owner = try #require(clock.profile)
         let counter = LocalCounters()
-        let session = try #require(PlaybackSpeedSession(profileID: owner, history: history,
+        let candidate = PlaybackSpeedSession(profileID: owner, history: history,
             startedAt: instant, currentProfile: { clock.profile }, uptime: { clock.uptime },
-            localStats: { await counter.sample(key: $0) }))
+            localStats: { await counter.sample(key: $0) })
+        let session = try #require(candidate)
         #expect(session.sampleIfNeeded(cacheKey: "start", host: nil) == nil)
         session.update(playing, renewer: nil)
         for step in 0..<6 {
@@ -155,9 +156,10 @@ struct PlaybackSpeedSessionTests {
         let link = try #require(URL(string: "https://nexus-4.eu.tb-cdn.pw/fixture"))
         let renewer = PlaybackLinkRenewer(target: target, url: link, mintedAt: date,
                                           environment: environment, measurements: book)
-        let session = try #require(PlaybackSpeedSession(profileID: owner, history: history,
+        let candidate = PlaybackSpeedSession(profileID: owner, history: history,
             startedAt: date, currentProfile: { owner },
-            localStats: { _ in Issue.record("A second reader must not run"); return nil }))
+            localStats: { _ in Issue.record("A second reader must not run"); return nil })
+        let session = try #require(candidate)
         renewer.update(playing)
         session.update(playing, renewer: renewer)
         #expect(session.sampleIfNeeded(cacheKey: "file", host: link.host) == nil)

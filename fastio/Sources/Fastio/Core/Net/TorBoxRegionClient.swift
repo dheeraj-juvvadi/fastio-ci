@@ -5,6 +5,7 @@ import Foundation
 struct TorBoxRegionClient: Sendable {
     typealias Current = @MainActor @Sendable () -> Bool
     typealias Fetch = @Sendable (URLRequest, @escaping Current) async throws -> (Data, HTTPURLResponse)
+    fileprivate static let responseLimit = 512 * 1024
     var fetch: Fetch = { try await TorBoxRegionTransport.send($0, current: $1) }
 
     static var allowsLiveAccess: Bool {
@@ -149,13 +150,15 @@ struct TorBoxRegionClient: Sendable {
             case 400..<500: throw TorBoxRegionError.rejected
             default: throw TorBoxRegionError.unavailable
             }
-            guard !data.isEmpty, data.count <= 512 * 1024 else { throw TorBoxRegionError.invalidResponse }
+            guard !data.isEmpty, data.count <= Self.responseLimit else { throw TorBoxRegionError.invalidResponse }
             return data
         } catch let error as TorBoxRegionError { throw error }
         catch is CancellationError { throw CancellationError() }
-        catch let error as URLError where [.notConnectedToInternet, .networkConnectionLost,
-                                          .dataNotAllowed].contains(error.code) {
-            throw TorBoxRegionError.offline
+        catch let error as URLError {
+            switch error.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed: throw TorBoxRegionError.offline
+            default: throw TorBoxRegionError.unavailable
+            }
         } catch { throw TorBoxRegionError.unavailable }
     }
 }
@@ -177,7 +180,7 @@ private final class TorBoxRegionTransport: NSObject, URLSessionTaskDelegate, Sen
     }()
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
     }
 
@@ -192,13 +195,22 @@ private final class TorBoxRegionTransport: NSObject, URLSessionTaskDelegate, Sen
         catch is RateLimiter.WaitError { throw TorBoxRegionError.limited }
         try Task.checkCancellation()
         guard await current() else { throw TorBoxRegionError.changed }
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else { throw TorBoxRegionError.invalidResponse }
         if http.statusCode == 429 || http.statusCode >= 500 {
             await limiter.recordFailure(host: host, status: http.statusCode,
                                         retryAfter: RetryAfterParser.seconds(from: http), kind: .torbox)
         } else {
             await limiter.recordSuccess(host: host)
+        }
+        guard http.statusCode == 200 else { return (Data(), http) }
+        let limit = TorBoxRegionClient.responseLimit
+        guard http.expectedContentLength <= Int64(limit) else { throw TorBoxRegionError.invalidResponse }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw TorBoxRegionError.invalidResponse }
+            data.append(byte)
         }
         return (data, http)
     }

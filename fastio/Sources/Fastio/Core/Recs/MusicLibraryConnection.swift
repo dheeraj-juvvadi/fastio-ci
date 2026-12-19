@@ -69,6 +69,31 @@ final class MusicLibraryConnection {
         return count
     }
 
+    /// Approval is tied to the exact preview. Replacing or forgetting a
+    /// library while its preview is open invalidates the pending approval.
+    private(set) var musicExportRevision = UUID()
+
+    func saveExport(_ review: MusicExportReview, isCurrent: () -> Bool) async throws -> Int {
+        let profile = review.profile
+        try check(profile)
+        guard isCurrent(), review.revision == musicExportRevision else { throw CancellationError() }
+        guard imports[profile] == nil, writes[profile] == nil else { throw Problem.busy }
+        let ticket = UUID()
+        imports[profile] = ticket
+        defer { if imports[profile] == ticket { imports[profile] = nil } }
+
+        guard let store = try await Self.open(databaseURL(), create: true) else { throw Problem.storage }
+        try check(profile, ticket)
+        guard isCurrent(), review.revision == musicExportRevision else { throw CancellationError() }
+        let signals = review.signals
+        let write = Task { try await store.save(music: signals, profile: profile.uuidString.lowercased()) }
+        try await commit(write, for: profile)
+        try check(profile, ticket)
+        guard isCurrent() else { throw CancellationError() }
+        didChange()
+        return signals.count
+    }
+
     func importLibrary(for profile: UUID) async throws -> Int {
         try check(profile)
         guard access.enabled else { throw Problem.disabled }
@@ -145,6 +170,7 @@ final class MusicLibraryConnection {
     }
 
     private func commit(_ write: Task<Void, Error>, for profile: UUID) async throws {
+        musicExportRevision = UUID()
         writes[profile] = write
         defer { if writes[profile] == write { writes[profile] = nil } }
         try await write.value

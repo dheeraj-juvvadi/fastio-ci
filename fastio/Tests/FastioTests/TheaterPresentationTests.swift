@@ -116,6 +116,27 @@ struct TheaterPresentationTests {
         #expect(!repeated)
     }
 
+    @Test func replacementCannotClaimAnOlderSessionsPendingTransition() throws {
+        var original = try make()
+        _ = original.requestEntry(sessionID: session, canEnter: true)
+        original.willEnter()
+        _ = original.finish(isFullScreen: false)
+
+        let nextID = UUID()
+        var replacement = try #require(TheaterPresentation(
+            sessionID: nextID, profileID: profile, activeProfileID: profile,
+            enabled: true, initiallyFullScreen: false
+        ))
+        let oldNeedsExit = original.didEnter()
+        let newNeedsExit = replacement.didEnter()
+        let oldExit = original.finish(isFullScreen: true)
+        let newExit = replacement.finish(isFullScreen: true)
+        #expect(oldNeedsExit)
+        #expect(!newNeedsExit)
+        #expect(oldExit)
+        #expect(!newExit)
+    }
+
     @Test func manualInputBetweenConfirmationAndDeferredExitWins() throws {
         var mode = try make()
         _ = mode.requestEntry(sessionID: session, canEnter: true)

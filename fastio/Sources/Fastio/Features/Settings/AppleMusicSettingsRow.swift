@@ -26,6 +26,7 @@ struct AppleMusicSettingsSheet: View {
     @State private var count: Int?
     @State private var problem: MusicLibraryConnection.Problem?
     @State private var confirmForget = false
+    @State private var exportBusy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -42,34 +43,36 @@ struct AppleMusicSettingsSheet: View {
             }
             .accessibilityElement(children: .combine)
             VStack(alignment: .leading, spacing: 8) {
-                if connection.canImport || count != nil {
-                    Text("Fastio uses artists, albums, play counts and dates from up to 200 songs to suggest films in For You. Imports stay on this Mac and only update when you choose.")
-                }
-                if !connection.canImport {
-                    Text("Apple Music import is unavailable in this build.")
-                }
+                Text("Fastio uses composers or artists, albums, play counts and dates from up to 200 songs to suggest films in For You. Imports stay on this Mac and only update when you choose.")
                 if let problem {
                     Text(message(for: problem)).foregroundStyle(Theme.warn)
                 }
             }
             .font(FFont.body).foregroundStyle(Theme.ink2)
             .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                if count != nil || problem == .storage {
-                    PillButton(title: "Forget…", height: 36, accessibilityTitle: "Forget this profile’s music import") {
-                        confirmForget = true
-                    }
-                }
-                Spacer()
-                if connection.canImport {
-                    PillButton(title: count == nil ? "Import music" : "Refresh music", height: 36, isOn: true) {
-                        action = .importLibrary
-                    }
-                } else {
-                    PillButton(title: "Done", height: 36) { dismiss() }
-                }
+            MusicExportSection(profile: profile, connection: connection, savedCount: count, busy: $exportBusy) { imported in
+                count = imported
+                problem = nil
             }
-            .disabled(action != nil)
+            .disabled(action != nil || problem == .storage)
+            if !exportBusy {
+                HStack(spacing: 12) {
+                    if count != nil || problem == .storage {
+                        PillButton(title: "Forget…", height: 36, accessibilityTitle: "Forget this profile’s music import") {
+                            confirmForget = true
+                        }
+                    }
+                    Spacer()
+                    if connection.canImport {
+                        PillButton(title: count == nil ? "Import music" : "Refresh music", height: 36, isOn: true) {
+                            action = .importLibrary
+                        }
+                    } else {
+                        PillButton(title: "Done", height: 36) { dismiss() }
+                    }
+                }
+                .disabled(action != nil)
+            }
         }
         .font(FFont.body)
         .foregroundStyle(Theme.ink)
@@ -78,6 +81,7 @@ struct AppleMusicSettingsSheet: View {
         .background(Theme.canvas)
         .environment(\.flatControls, true)
         .onExitCommand { dismiss() }
+        .onReceive(AuthStore.shared.$state.map(\.userId).removeDuplicates().dropFirst()) { _ in dismiss() }
         .task(id: action) { await perform(action) }
         .alert("Forget this profile’s music import?", isPresented: $confirmForget) {
             Button("Cancel", role: .cancel) {}

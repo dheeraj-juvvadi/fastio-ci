@@ -178,7 +178,8 @@ struct RegionChoiceTests {
         #expect(methods == ["GET", "GET", "GET", "GET", "PUT", "GET"])
         #expect(auth == [false, true, false, true, true, true])
         #expect(queries == expectedQueries)
-        #expect(calls.allSatisfy(\.privateRequest))
+        let everyRequestIsPrivate = calls.allSatisfy { $0.privateRequest }
+        #expect(everyRequestIsPrivate)
         let bodies = calls.filter(\.hasBody)
         #expect(bodies.count == 1)
         #expect(bodies.first?.json == true)
