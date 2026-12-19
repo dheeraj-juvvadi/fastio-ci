@@ -35,6 +35,38 @@ import XCTest
         XCTAssertTrue(frames.takeRetry(next))
     }
 
+    func testUndrawnFrameCanOnlyBeAcknowledgedAfterBothDisplaysMiss() {
+        var frames = EmbeddedFrameRequests()
+        XCTAssertTrue(frames.enqueue())
+        let attempt = frames.begin()
+        XCTAssertFalse(frames.takeUndrawn(attempt))
+        XCTAssertTrue(frames.takeRetry(attempt))
+        XCTAssertTrue(frames.retryMissed(attempt))
+        XCTAssertTrue(frames.takeUndrawn(attempt))
+        XCTAssertFalse(frames.retryMissed(attempt))
+        XCTAssertFalse(frames.takeUndrawn(attempt))
+        XCTAssertFalse(frames.takeRetry(attempt))
+    }
+
+    func testALateDrawableOrCallbackSupersedesAnUndrawnFrame() {
+        for lateDraw in [true, false] {
+            var frames = EmbeddedFrameRequests()
+            XCTAssertTrue(frames.enqueue())
+            let attempt = frames.begin()
+            XCTAssertTrue(frames.takeRetry(attempt))
+            XCTAssertTrue(frames.retryMissed(attempt))
+            if lateDraw { frames.drew() }
+            else { XCTAssertTrue(frames.enqueue()) }
+            XCTAssertFalse(frames.retryMissed(attempt))
+            XCTAssertFalse(frames.takeUndrawn(attempt))
+            if lateDraw { XCTAssertTrue(frames.enqueue()) }
+            let next = frames.begin()
+            XCTAssertTrue(frames.takeRetry(next))
+            XCTAssertFalse(frames.takeUndrawn(attempt))
+            XCTAssertTrue(frames.takeUndrawn(next))
+        }
+    }
+
     func testReplacementMountsNewNativeViewWithoutAnIntermediateEmptyFrame() async throws {
         let first = NSView(), second = NSView()
         let host = NSHostingView(rootView: EmbeddedPlayerHost.mounted(first))

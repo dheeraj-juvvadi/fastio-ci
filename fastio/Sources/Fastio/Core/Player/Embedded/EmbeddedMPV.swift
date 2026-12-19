@@ -5,6 +5,23 @@ import OpenGL
 import OpenGL.GL3
 import QuartzCore
 
+/// The caller owns the render gate and has made its CGL context current.
+/// An unavailable output must still consume a queued frame or libmpv's
+/// video output waits for a timeout. This path never produces a displayed
+/// frame or invokes the renderer's presentation callback.
+private func acknowledgePendingMPVFrame(_ context: OpaquePointer) {
+    guard mpv_render_context_update(context) & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0 else { return }
+    var skip: Int32 = 1
+    let status = withUnsafeMutablePointer(to: &skip) { value in
+        var parameters = [
+            mpv_render_param(type: MPV_RENDER_PARAM_SKIP_RENDERING, data: UnsafeMutableRawPointer(value)),
+            mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
+        ]
+        return mpv_render_context_render(context, &parameters)
+    }
+    if status >= 0 { mpv_render_context_report_swap(context) }
+}
+
 /// Each renderer is single-use. The event thread and owner agree on the
 /// instant at which commands and delayed events no longer belong to it.
 final class EmbeddedPlaybackLifetime: @unchecked Sendable {
@@ -45,6 +62,7 @@ final class EmbeddedMPV: @unchecked Sendable {
     /// System PiP frames. nil whenever PiP is off: the draw path then pays
     /// one locked nil check and nothing else.
     private let pipLock = NSLock()
+    private var windowSink: SampleBufferFrameSink?
     private var pipSink: PiPFrameSink?
     private var retiredSinks: [PiPFrameSink] = []
     /// The IPC socket this player's mpv bound. mpv does not unlink it on
@@ -169,6 +187,7 @@ final class EmbeddedMPV: @unchecked Sendable {
     /// file loads; creating it on the first draw left playback stuck when that
     /// draw came late. Falls back to the first draw if the layer has no context.
     func attach(layer: EmbeddedGLLayer) {
+        pipLock.withLock { windowSink = layer.windowSink }
         renderGate.attach(keepingAlive: layer)
         guard let cgl = layer.ownContext else { return }
         CGLLockContext(cgl)
@@ -186,6 +205,49 @@ final class EmbeddedMPV: @unchecked Sendable {
     /// The first call creates the render context.
     func draw(inCGLContext cgl: CGLContextObj, width: Int, height: Int) {
         renderGate.draw(cgl: cgl, width: width, height: height)
+    }
+
+    /// Render into a reusable, window-sized IOSurface on the display queue.
+    /// The lock order matches layer draws and PiP. No video data crosses
+    /// the main actor, and a slow consumer cannot grow the pool.
+    func drawWindowFrame(cgl: CGLContextObj, sink: SampleBufferFrameSink) -> SampleBufferFrameSink.Result {
+        guard lifetime.isRunning, CGLLockContext(cgl) == kCGLNoError else { return .unavailable }
+        defer { CGLUnlockContext(cgl) }
+        let previous = CGLGetCurrentContext()
+        guard CGLSetCurrentContext(cgl) == kCGLNoError else { return .unavailable }
+        defer { CGLSetCurrentContext(previous) }
+        var result = SampleBufferFrameSink.Result.unavailable
+        renderGate.withContext(for: cgl) { context in
+            guard lifetime.isRunning, !isPictureInPictureActive else { result = .busy; return }
+            result = sink.renderStatus(cgl: cgl) { fbo, width, height in
+                self.renderFrame(context, fbo: GLint(fbo), width: width, height: height, flip: false)
+            }
+        }
+        return result
+    }
+
+    /// Keep the pool alive until the display queue can retire its GL objects.
+    /// The regular PiP retirement path drains the queue at the next redraw.
+    func retireWindowSink(_ sink: SampleBufferFrameSink) {
+        pipLock.withLock {
+            guard windowSink === sink else { return }
+            retiredSinks.append(sink)
+            windowSink = nil
+        }
+    }
+
+    /// Only called on the display queue after CA declined both attempts.
+    /// A late draw, a replacement frame or a PiP switch cancels the fallback.
+    func acknowledgeUndrawnFrame(cgl: CGLContextObj, ifPending: () -> Bool) {
+        guard lifetime.isRunning, CGLLockContext(cgl) == kCGLNoError else { return }
+        defer { CGLUnlockContext(cgl) }
+        let previous = CGLGetCurrentContext()
+        guard CGLSetCurrentContext(cgl) == kCGLNoError else { return }
+        defer { CGLSetCurrentContext(previous) }
+        renderGate.withContext(for: cgl) { context in
+            guard lifetime.isRunning, !needsPictureInPictureDraw, ifPending() else { return }
+            acknowledgePendingMPVFrame(context)
+        }
     }
 
     // MARK: System Picture in Picture
@@ -229,14 +291,14 @@ final class EmbeddedMPV: @unchecked Sendable {
         retired.forEach { $0.teardown(cgl: cgl) }
         guard let sink else { return }
         renderGate.withContext { context in
-            let enqueued = sink.render(cgl: cgl) { fbo, width, height in
+            var rendered = false
+            sink.render(cgl: cgl) { fbo, width, height in
                 self.renderFrame(context, fbo: GLint(fbo), width: width, height: height, flip: false)
+                rendered = true
             }
-            if !enqueued {
-                // Keep mpv's frame clock moving even when the frame was dropped.
-                _ = mpv_render_context_update(context)
-            }
-            mpv_render_context_report_swap(context)
+            // renderFrame already reports the swap, even if AVKit subsequently
+            // declines the sample. Only acknowledge an undrawn frame here.
+            if !rendered { acknowledgePendingMPVFrame(context) }
         }
     }
 
@@ -278,9 +340,10 @@ final class EmbeddedMPV: @unchecked Sendable {
         let previous = CGLGetCurrentContext()
         CGLSetCurrentContext(cgl)
         pipLock.lock()
-        let sinks = retiredSinks + (pipSink.map { [$0] } ?? [])
+        let sinks = retiredSinks + [pipSink, windowSink].compactMap { $0 }
         retiredSinks.removeAll()
         pipSink = nil
+        windowSink = nil
         pipLock.unlock()
         sinks.forEach { $0.teardown(cgl: cgl) }
         mpv_render_context_set_update_callback(context, EmbeddedMPV.noopUpdate, nil)

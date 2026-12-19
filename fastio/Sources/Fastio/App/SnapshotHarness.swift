@@ -49,7 +49,11 @@ enum SnapshotHarness {
                 }
                 let requested = arguments[only + 1].split(separator: ",", omittingEmptySubsequences: false)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                guard !requested.isEmpty, requested.allSatisfy({ Self.allowed.contains($0) }) else {
+                // The private Spotlight comparisons need separately seeded
+                // artwork. Keep them out of the default capture batch.
+                guard !requested.isEmpty, requested.allSatisfy({
+                    Self.allowed.contains($0) || SnapshotSpotlightFixture(rawValue: $0) != nil
+                }) else {
                     throw Failure(message: "Unknown or empty snapshot name; see the handoff report.")
                 }
                 var seen = Set<String>()
@@ -121,8 +125,19 @@ enum SnapshotHarness {
                 .appendingPathComponent("fastio-snap-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             StoreLocation.overrideDirectory = directory
-            ImagePipeline.diskDirectoryOverride = ProcessInfo.processInfo.environment["FASTIO_SNAPSHOT_ART"]
-                .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? directory.appendingPathComponent("images")
+            let environment = ProcessInfo.processInfo.environment
+            if parsed.names.contains(where: { SnapshotSpotlightFixture(rawValue: $0) != nil }) {
+                guard parsed.names.allSatisfy({ SnapshotSpotlightFixture(rawValue: $0) != nil }) else {
+                    throw Failure(message: "Capture the private Spotlight comparisons separately from other screens.")
+                }
+                guard let path = environment["FASTIO_SNAPSHOT_SPOTLIGHT_ART"], path.hasPrefix("/") else {
+                    throw Failure(message: "Set FASTIO_SNAPSHOT_SPOTLIGHT_ART to the isolated Spotlight cache.")
+                }
+                ImagePipeline.diskDirectoryOverride = URL(fileURLWithPath: path, isDirectory: true)
+            } else {
+                ImagePipeline.diskDirectoryOverride = environment["FASTIO_SNAPSHOT_ART"]
+                    .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? directory.appendingPathComponent("images")
+            }
 
             try installFixtures(in: directory)
         } catch {
@@ -252,7 +267,7 @@ extension SnapshotHarness {
                               positionSeconds: position, durationSeconds: duration,
                               updatedAt: Date().addingTimeInterval(-age), season: season, episode: episode)
         }
-        let history = [
+        var history = [
             row("tt45368240", "movie", "You Can See Everything",
                 poster: "https://images.metahub.space/poster/small/tt45368240/img", at: 3780, of: 10500, age: 60),
             row("tmdb:438631", "movie", "Dune",
@@ -266,6 +281,9 @@ extension SnapshotHarness {
             row("fixture:bare", "movie", "The Assassination of Jesse James by the Coward Robert Ford",
                 at: 900, of: 9600, age: 300)
         ]
+        if configuration?.names.contains(SnapshotSpotlightFixture.episode.rawValue) == true {
+            history.append(SnapshotSpotlightFixture.previousEpisode)
+        }
         let historyDirectory = directory.appendingPathComponent("history", isDirectory: true)
         try FileManager.default.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
         try encoder.encode(history).write(
@@ -532,7 +550,15 @@ extension SnapshotHarness {
         // A/B diagnostic only (FASTIO_SNAPSHOT_FLAT_CONTROLS=1): Fastio glass
         // controls take their existing flat surface. Not production-faithful.
         let flatControls = ProcessInfo.processInfo.environment["FASTIO_SNAPSHOT_FLAT_CONTROLS"] == "1"
-        let root = try makeRoot(name)
+        let spotlight = SnapshotSpotlightFixture(rawValue: name)
+        let content: AnyView
+        if let spotlight {
+            let page = try await spotlight.page()
+            content = AnyView(AppShell(snapshotRecommendations: page))
+        } else {
+            content = try makeRoot(name)
+        }
+        let root = content
             .environment(\.flatControls, flatControls)
             .defaultAppStorage(defaults)
             .environment(\.colorScheme, .dark)
@@ -592,6 +618,12 @@ extension SnapshotHarness {
                 try await Task.sleep(nanoseconds: 900_000_000)
             }
         }
+        if spotlight != nil {
+            // This page contains a single qualified lead, directly after Keep watching.
+            hosting.layoutSubtreeIfNeeded()
+            scroll(hosting, by: HeroMetrics.height(viewport: size.height) + 180)
+            try await Task.sleep(for: .seconds(2))
+        }
         if name == "home-for-you" || name == "home-for-you-rows" || name == "home-for-you-spotlight" {
             let offset = switch name {
             case "home-for-you": 690.0
@@ -632,6 +664,10 @@ extension SnapshotHarness {
         var report = "transparent \(Coverage.percent(missing)) of sampled pixels (tolerance \(Coverage.percent(Coverage.tolerance)))\n"
             + "size \(Int(size.width))x\(Int(size.height)) pt @2x\n"
         report += "renderer \(captureMethod)\n"
+        if let spotlight {
+            report += "Spotlight \(spotlight.rawValue), isolated synthetic profile and offline artwork\n"
+            if spotlight == .episode { report += "Episode number, release time and preceding completion are synthetic.\n" }
+        }
         if flatControls { report += "FASTIO_SNAPSHOT_FLAT_CONTROLS=1: glass controls drawn flat (diagnostic, not production)\n" }
         report += "views: " + Coverage.viewClasses(hosting) + "\n"
         try report.write(to: directory.appendingPathComponent("\(name).coverage.txt"), atomically: true, encoding: .utf8)

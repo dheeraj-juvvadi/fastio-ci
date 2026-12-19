@@ -122,4 +122,24 @@ final class RenderContextGateTests: XCTestCase {
         XCTAssertFalse(gate.prepare(cgl: cgl))
         XCTAssertEqual(counts.frees, 1)
     }
+
+    func testDeferredFrameRequiresTheExistingLiveGraphicsContext() {
+        let counts = Counts()
+        let gate = makeGate(counts)
+        var acknowledgements = [OpaquePointer]()
+        let accept: (OpaquePointer) -> Void = { acknowledgements.append($0) }
+        XCTAssertFalse(gate.withContext(for: cgl, accept))
+        gate.attach()
+        XCTAssertFalse(gate.withContext(for: cgl, accept))
+        XCTAssertEqual(counts.creates, 0)
+        XCTAssertTrue(gate.prepare(cgl: cgl))
+        XCTAssertFalse(gate.withContext(for: cgl + 1, accept))
+        XCTAssertTrue(gate.withContext(for: cgl, accept))
+        gate.stop()
+        XCTAssertFalse(gate.withContext(for: cgl, accept))
+        XCTAssertEqual(acknowledgements, [context])
+        XCTAssertEqual(counts.renders, 0)
+        XCTAssertEqual(counts.creates, 1)
+        XCTAssertEqual(counts.frees, 1)
+    }
 }

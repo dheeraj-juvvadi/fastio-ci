@@ -206,6 +206,11 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     private var guideReady = false
     var selected: IPTVSource? { document.sources.first { $0.id == document.selected } }
     var favoriteIDs: Set<String> { document.selected.flatMap { document.favorites[$0] } ?? [] }
+    /// Selecting a source clears the old index before SwiftUI starts its
+    /// load task. An empty result is only meaningful after the task succeeds.
+    var awaitingLineup: Bool {
+        channels.isEmpty && (loading || (loaded == nil && selected != nil && error == nil))
+    }
 
     init(profile: UUID, file: URL? = nil, client: IPTVProvider = .init(),
          currentProfile: @escaping () -> UUID? = { Settings.shared.activeProfileID },

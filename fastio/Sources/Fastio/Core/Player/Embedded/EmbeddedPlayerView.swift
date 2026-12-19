@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreVideo
 import OpenGL.GL3
 import QuartzCore
@@ -37,6 +38,8 @@ struct PlayerTrackpadSwipe {
 final class EmbeddedPlayerView: NSView {
     let mpv: EmbeddedMPV
     private let renderLayer: EmbeddedGLLayer
+    private var outputLayer: CALayer?
+    private var lastPixels = CGSize.zero
     private var waitingForDrawable = true
 
     init(mpv: EmbeddedMPV) {
@@ -46,6 +49,12 @@ final class EmbeddedPlayerView: NSView {
         registerForDraggedTypes([.fileURL])
         wantsLayer = true
         renderLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        renderLayer.fallback = { [weak self] in
+            guard let self, self.mpv.canDraw else { return }
+            self.installOutput(self.renderLayer)
+        }
+        if let sink = renderLayer.windowSink { installOutput(sink.displayLayer) }
+        else { installOutput(renderLayer) }
         mpv.onUpdate = { [weak renderLayer] in renderLayer?.requestFrame() }
         // SwiftUI can install this view after a quick local file has demuxed.
         // The layer owns its CGL context already, so prepare video output now.
@@ -55,18 +64,49 @@ final class EmbeddedPlayerView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// A layer-backed view with our GL layer as its backing layer. Assigning
-    /// `layer` after `wantsLayer` left AppKit owning a different layer.
-    override func makeBackingLayer() -> CALayer { renderLayer }
+    /// AppKit owns the backing layer. The output layer can be replaced in
+    /// place without detaching the view, the renderer or its input handlers.
+    private func installOutput(_ output: CALayer) {
+        guard let layer, outputLayer !== output else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        outputLayer?.removeFromSuperlayer()
+        outputLayer = output
+        output.frame = layer.bounds
+        output.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        layer.backgroundColor = CGColor(gray: 0, alpha: 1)
+        layer.addSublayer(output)
+        CATransaction.commit()
+        waitingForDrawable = true
+        updateDrawable()
+    }
 
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { true }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification,
+                                                      object: window)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         waitingForDrawable = true
         guard let window else { return }
+        NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged(_:)),
+                                               name: NSWindow.didChangeOcclusionStateNotification, object: window)
         window.makeFirstResponder(self)
+        updateDrawable()
+    }
+
+    /// A paused seek can finish while the window has no drawable. Request
+    /// the current picture again on reveal, even if the clock is stationary.
+    @objc private func occlusionChanged(_ notification: Notification) {
+        guard let window, window.occlusionState.contains(.visible) else { return }
+        waitingForDrawable = true
         updateDrawable()
     }
 
@@ -89,9 +129,18 @@ final class EmbeddedPlayerView: NSView {
             renderLayer.contentsScale = window.backingScaleFactor
             waitingForDrawable = true
         }
+        if outputLayer?.contentsScale != window.backingScaleFactor {
+            outputLayer?.contentsScale = window.backingScaleFactor
+        }
         guard bounds.width > 0, bounds.height > 0 else {
             waitingForDrawable = true
             return
+        }
+        let pixels = convertToBacking(bounds.size)
+        if lastPixels != pixels {
+            lastPixels = pixels
+            renderLayer.resizeWindow(pixels: pixels)
+            waitingForDrawable = true
         }
         guard waitingForDrawable else { return }
         waitingForDrawable = false
@@ -208,10 +257,12 @@ final class EmbeddedPlayerView: NSView {
 struct EmbeddedFrameRequests {
     private var queued = false
     private var revision: UInt64 = 0
+    private var retry: UInt64?
 
     mutating func enqueue() -> Bool {
         guard !queued else { return false }
         queued = true
+        retry = nil
         revision &+= 1
         return true
     }
@@ -221,18 +272,59 @@ struct EmbeddedFrameRequests {
         return revision
     }
 
-    mutating func drew() { revision &+= 1 }
+    mutating func drew() {
+        retry = nil
+        revision &+= 1
+    }
     func missed(_ attempt: UInt64) -> Bool { revision == attempt }
 
     mutating func takeRetry(_ attempt: UInt64) -> Bool {
         guard missed(attempt) else { return false }
+        retry = attempt
         revision &+= 1
         return true
+    }
+
+    func retryMissed(_ attempt: UInt64) -> Bool { retry == attempt }
+
+    mutating func takeUndrawn(_ attempt: UInt64) -> Bool {
+        guard retryMissed(attempt) else { return false }
+        retry = nil
+        return true
+    }
+}
+
+/// A temporarily full display queue can recover on the next frame. A
+/// persistent failure switches this session back to the standard GL layer.
+struct WindowFrameDelivery {
+    enum Step: Equatable { case displayed, retry, drop, fallback }
+    private(set) var usingFallback = false
+    private var missedFrames = 0
+
+    mutating func accept(_ result: SampleBufferFrameSink.Result, afterRetry: Bool) -> Step {
+        guard !usingFallback else { return .fallback }
+        switch result {
+        case .enqueued:
+            missedFrames = 0
+            return .displayed
+        case .busy:
+            if !afterRetry { return .retry }
+            missedFrames += 1
+            if missedFrames < 4 { return .drop }
+        case .unavailable:
+            break
+        }
+        usingFallback = true
+        return .fallback
     }
 }
 
 final class EmbeddedGLLayer: CAOpenGLLayer {
     private weak var mpv: EmbeddedMPV?
+    let windowSink: SampleBufferFrameSink?
+    var fallback: (@MainActor @Sendable () -> Void)?
+    private var hasWindowSize = false
+    private var delivery = WindowFrameDelivery()
     /// Created up front so mpv's render context can be made before playback.
     /// Core profile 3.2, as mpv's own macOS output uses; the default layer
     /// format is legacy GL 2.1.
@@ -243,7 +335,9 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
         self.mpv = mpv
         let pixelFormat = EmbeddedGLLayer.makePixelFormat()
         ownPixelFormat = pixelFormat
-        ownContext = pixelFormat.flatMap(EmbeddedGLLayer.makeContext)
+        let context = pixelFormat.flatMap(EmbeddedGLLayer.makeContext)
+        ownContext = context
+        windowSink = context == nil ? nil : SampleBufferFrameSink(width: 2, height: 2)
         super.init()
         isAsynchronous = false
         isOpaque = true
@@ -255,6 +349,7 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
         mpv = (layer as? EmbeddedGLLayer)?.mpv
         ownPixelFormat = nil
         ownContext = nil
+        windowSink = nil
         super.init(layer: layer)
     }
 
@@ -300,6 +395,38 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
     private let pendingLock = NSLock()
     private var frames = EmbeddedFrameRequests()
 
+    func resizeWindow(pixels: CGSize) {
+        guard pixels.width.isFinite, pixels.height.isFinite,
+              pixels.width > 0, pixels.height > 0 else { return }
+        windowSink?.resize(width: Int(pixels.width.rounded()), height: Int(pixels.height.rounded()))
+        pendingLock.withLock { hasWindowSize = true }
+    }
+
+    private func displayWindowFrame(_ attempt: UInt64, afterRetry: Bool = false) {
+        guard let mpv, mpv.canDraw, let ownContext, let windowSink,
+              !mpv.needsPictureInPictureDraw else { return }
+        let result = mpv.drawWindowFrame(cgl: ownContext, sink: windowSink)
+        switch delivery.accept(result, afterRetry: afterRetry) {
+        case .displayed:
+            pendingLock.withLock { frames.drew() }
+        case .retry:
+            displayQueue.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+                guard let self,
+                      self.pendingLock.withLock({ self.frames.takeRetry(attempt) }) else { return }
+                self.displayWindowFrame(attempt, afterRetry: true)
+            }
+        case .drop:
+            mpv.acknowledgeUndrawnFrame(cgl: ownContext) {
+                self.pendingLock.withLock { self.frames.takeUndrawn(attempt) }
+            }
+        case .fallback:
+            mpv.retireWindowSink(windowSink)
+            // Have AppKit install the normal drawable before asking for the
+            // current picture again. No new decoder or media load is needed.
+            if let fallback { DispatchQueue.main.async(execute: fallback) }
+        }
+    }
+
     /// Draws as soon as mpv has a frame. `setNeedsDisplay` waits for AppKit,
     /// which does not redraw this backing layer on its own: mpv then logged
     /// "render() not being called" and the picture froze. Requests coalesce,
@@ -313,6 +440,11 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
                 mpv.drawPictureInPicture(cgl: ownContext)
                 if mpv.isPictureInPictureActive { return }
             }
+            if self.windowSink != nil, !self.delivery.usingFallback {
+                guard self.pendingLock.withLock({ self.hasWindowSize }) else { return }
+                self.displayWindowFrame(attempt)
+                return
+            }
             self.display()
             CATransaction.flush()
             guard self.pendingLock.withLock({ self.frames.missed(attempt) }),
@@ -324,6 +456,14 @@ final class EmbeddedGLLayer: CAOpenGLLayer {
                       !self.bounds.isEmpty, self.pendingLock.withLock({ self.frames.takeRetry(attempt) }) else { return }
                 self.display()
                 CATransaction.flush()
+                // CA may suppress both displays, for instance while the
+                // window is fully covered. Recheck ownership after taking
+                // the CGL lock so a late presentation always takes priority.
+                guard let cgl = self.ownContext,
+                      self.pendingLock.withLock({ self.frames.retryMissed(attempt) }) else { return }
+                mpv.acknowledgeUndrawnFrame(cgl: cgl) {
+                    self.pendingLock.withLock { self.frames.takeUndrawn(attempt) }
+                }
             }
         }
     }

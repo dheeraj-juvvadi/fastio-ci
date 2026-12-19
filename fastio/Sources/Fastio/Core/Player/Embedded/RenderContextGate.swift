@@ -104,6 +104,17 @@ final class RenderContextGate<GLContext>: @unchecked Sendable {
         return true
     }
 
+    /// A deferred display attempt may outlive its drawable. Never create
+    /// or use a renderer on a different current graphics context.
+    @discardableResult
+    func withContext(for current: GLContext, _ body: (OpaquePointer) -> Void) -> Bool where GLContext: Equatable {
+        lock.lock()
+        defer { lock.unlock() }
+        guard attached, !stopped, let context, cgl == current else { return false }
+        body(context)
+        return true
+    }
+
     /// Frees at most once and disables every later draw. Safe to call when no
     /// context was ever created.
     func stop() {

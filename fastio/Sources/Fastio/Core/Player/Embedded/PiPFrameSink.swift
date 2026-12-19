@@ -40,115 +40,64 @@ struct PiPBackPressure {
     }
 }
 
-/// Zero-copy frames for system PiP. mpv renders straight into an
-/// IOSurface-backed pixel buffer (bound as a GL texture through a texture
-/// cache), which is wrapped in a sample buffer and enqueued on an
-/// AVSampleBufferDisplayLayer. No CPU copy, no readback, one render pass.
-///
-/// GL work happens only on the layer's draw thread with its CGL context
-/// current; size changes come from the main thread and take effect on the
-/// next frame. Exists only while PiP is active.
-final class PiPFrameSink: @unchecked Sendable {
-    let displayLayer = AVSampleBufferDisplayLayer()
+/// The PiP controller continues to select its own constrained size. Window
+/// presentation passes the native drawable size directly to the same sink.
+typealias PiPFrameSink = SampleBufferFrameSink
 
-    private let lock = NSLock()
-    private var requested: (width: Int, height: Int)
-    private var poolSize: (width: Int, height: Int) = (0, 0)
-    private var pool: CVPixelBufferPool?
-    private var cache: CVOpenGLTextureCache?
-    private var cacheContext: CGLContextObj?
-    private var fbo: GLuint = 0
-    private var format: CMVideoFormatDescription?
-    private var pressure = PiPBackPressure()
-    private var torn = false
+/// Draw straight into a BGRA IOSurface and submit the corresponding sample
+/// without a CPU copy. The display queue owns every GL and CoreVideo object.
+/// Resizing only publishes dimensions for the next draw.
+final class SampleBufferFrameSink: @unchecked Sendable {
+    enum Result: Equatable, Sendable { case enqueued, busy, unavailable }
 
-    init(width: Int, height: Int) {
-        requested = (max(2, width), max(2, height))
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = CGColor(gray: 0, alpha: 1)
-    }
+    struct Size: Equatable, Sendable {
+        let width: Int
+        let height: Int
 
-    func resize(width: Int, height: Int) {
-        lock.lock(); defer { lock.unlock() }
-        requested = (max(2, width), max(2, height))
-    }
-
-    var stats: PiPBackPressure {
-        lock.lock(); defer { lock.unlock() }
-        return pressure
-    }
-
-    /// Draw thread, `cgl` current. `draw` renders into the bound FBO of the
-    /// given size. Returns true when a frame was enqueued.
-    @discardableResult
-    func render(cgl: CGLContextObj, draw: (_ fbo: GLuint, _ width: Int, _ height: Int) -> Void) -> Bool {
-        lock.lock()
-        let size = requested
-        let gone = torn
-        lock.unlock()
-        guard !gone else { return false }
-        let renderer = displayLayer.sampleBufferRenderer
-        if renderer.status == .failed { renderer.flush() }
-        let ready = renderer.isReadyForMoreMediaData
-        lock.lock()
-        let admitted = pressure.admit(ready: ready)
-        lock.unlock()
-        guard admitted, prepare(cgl: cgl, size: size), let pool, let cache else { return false }
-
-        var buffer: CVPixelBuffer?
-        let aux = [kCVPixelBufferPoolAllocationThresholdKey: 3] as CFDictionary
-        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, aux, &buffer) == kCVReturnSuccess,
-              let buffer else { return false }
-        var texture: CVOpenGLTexture?
-        guard CVOpenGLTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, &texture) == kCVReturnSuccess,
-              let texture else { return false }
-        let target = CVOpenGLTextureGetTarget(texture)
-        let name = CVOpenGLTextureGetName(texture)
-
-        var previous = GLint(0)
-        glGetIntegerv(GLenum(GL_FRAMEBUFFER_BINDING), &previous)
-        glBindFramebuffer(GLenum(GL_FRAMEBUFFER), fbo)
-        glFramebufferTexture2D(GLenum(GL_FRAMEBUFFER), GLenum(GL_COLOR_ATTACHMENT0), target, name, 0)
-        let complete = glCheckFramebufferStatus(GLenum(GL_FRAMEBUFFER)) == GLenum(GL_FRAMEBUFFER_COMPLETE)
-        if complete {
-            glViewport(0, 0, GLsizei(size.width), GLsizei(size.height))
-            draw(fbo, size.width, size.height)
+        init?(width: Int, height: Int) {
+            guard width > 0, height > 0, width <= Int32.max, height <= Int32.max,
+                  width <= Int.max / 4 / height else { return nil }
+            self.width = width
+            self.height = height
         }
-        glFramebufferTexture2D(GLenum(GL_FRAMEBUFFER), GLenum(GL_COLOR_ATTACHMENT0), target, 0, 0)
-        glBindFramebuffer(GLenum(GL_FRAMEBUFFER), GLuint(previous))
-        // IOSurface writes become visible to other users after a flush.
-        glFlush()
-        CVOpenGLTextureCacheFlush(cache, 0)
-        guard complete, let sample = makeSample(buffer) else { return false }
-        renderer.enqueue(sample)
-        return true
     }
 
-    /// Draw thread, `cgl` current. Frees GL objects; later renders do nothing.
-    func teardown(cgl: CGLContextObj?) {
-        lock.lock()
-        torn = true
-        lock.unlock()
-        if fbo != 0, cgl != nil { glDeleteFramebuffers(1, &fbo) }
-        fbo = 0
-        if let cache { CVOpenGLTextureCacheFlush(cache, 0) }
-        cache = nil
-        cacheContext = nil
-        pool = nil
-        format = nil
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-    }
+    /// Keep dimensions and retirement under a short lock. Do not hold it
+    /// while allocating, rendering or asking AVFoundation to accept a frame.
+    struct State {
+        private(set) var size: Size?
+        private(set) var torn = false
+        private(set) var pressure = PiPBackPressure()
 
-    private func prepare(cgl: CGLContextObj, size: (width: Int, height: Int)) -> Bool {
-        if cache == nil || cacheContext != cgl {
-            var created: CVOpenGLTextureCache?
-            guard let pf = CGLGetPixelFormat(cgl),
-                  CVOpenGLTextureCacheCreate(nil, nil, cgl, pf, nil, &created) == kCVReturnSuccess else { return false }
-            cache = created
-            cacheContext = cgl
+        init(width: Int, height: Int) {
+            size = Size(width: width, height: height)
         }
-        if fbo == 0 { glGenFramebuffers(1, &fbo) }
-        if pool == nil || poolSize != size {
+
+        mutating func resize(width: Int, height: Int) {
+            guard !torn else { return }
+            size = Size(width: width, height: height)
+        }
+
+        mutating func record(_ result: Result) {
+            guard !torn else { return }
+            _ = pressure.admit(ready: result == .enqueued)
+        }
+
+        mutating func retire() -> Bool {
+            guard !torn else { return false }
+            torn = true
+            size = nil
+            return true
+        }
+    }
+
+    struct Pool {
+        static let limit = 3
+        let size: Size
+        private let pool: CVPixelBufferPool
+        private let allocationAttributes = [kCVPixelBufferPoolAllocationThresholdKey: Pool.limit] as CFDictionary
+
+        init?(size: Size) {
             let attributes: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferWidthKey: size.width,
@@ -157,12 +106,166 @@ final class PiPFrameSink: @unchecked Sendable {
                 kCVPixelBufferOpenGLCompatibilityKey: true
             ]
             var created: CVPixelBufferPool?
-            let poolAttributes = [kCVPixelBufferPoolMinimumBufferCountKey: 3] as CFDictionary
-            guard CVPixelBufferPoolCreate(nil, poolAttributes, attributes as CFDictionary, &created) == kCVReturnSuccess
-            else { return false }
+            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &created) == kCVReturnSuccess,
+                  let created else { return nil }
             pool = created
-            poolSize = size
-            format = nil
+            self.size = size
+        }
+
+        func releaseUnused() {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+        }
+
+        static func failure(_ status: CVReturn) -> Result {
+            status == kCVReturnWouldExceedAllocationThreshold ? .busy : .unavailable
+        }
+
+        func withBuffer(_ body: (CVPixelBuffer) -> Result) -> Result {
+            var buffer: CVPixelBuffer?
+            let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, allocationAttributes, &buffer)
+            guard status == kCVReturnSuccess else { return Self.failure(status) }
+            guard let buffer, CVPixelBufferGetWidth(buffer) == size.width,
+                  CVPixelBufferGetHeight(buffer) == size.height,
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return .unavailable }
+            return body(buffer)
+        }
+    }
+
+    let displayLayer = AVSampleBufferDisplayLayer()
+    private let lock = NSLock()
+    private var state: State
+    private var pool: Pool?
+    private var cache: CVOpenGLTextureCache?
+    private var cacheContext: CGLContextObj?
+    private var fbo: GLuint = 0
+    private var format: CMVideoFormatDescription?
+
+    init(width: Int, height: Int) {
+        state = State(width: width, height: height)
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = CGColor(gray: 0, alpha: 1)
+    }
+
+    func resize(width: Int, height: Int) {
+        lock.withLock { state.resize(width: width, height: height) }
+    }
+
+    var stats: PiPBackPressure { lock.withLock { state.pressure } }
+
+    @discardableResult
+    func render(cgl: CGLContextObj, draw: (_ fbo: GLuint, _ width: Int, _ height: Int) -> Void) -> Bool {
+        renderStatus(cgl: cgl, draw: draw) == .enqueued
+    }
+
+    /// Busy is transient and always precedes drawing. A late failure can
+    /// still follow a successful GL pass, so callers track whether draw ran.
+    func renderStatus(cgl: CGLContextObj, draw: (_ fbo: GLuint, _ width: Int, _ height: Int) -> Void) -> Result {
+        guard let size = lock.withLock({ state.size }) else { return .unavailable }
+        let result = submit(cgl: cgl, size: size, draw: draw)
+        lock.withLock { state.record(result) }
+        return result
+    }
+
+    static func refusal(failed: Bool, ready: Bool) -> Result? {
+        if failed { return .unavailable }
+        return ready ? nil : .busy
+    }
+
+    private func submit(cgl: CGLContextObj, size: Size, draw: (GLuint, Int, Int) -> Void) -> Result {
+        guard CGLGetCurrentContext() == cgl, cacheContext == nil || cacheContext == cgl else { return .unavailable }
+        let renderer = displayLayer.sampleBufferRenderer
+        if let reason = Self.refusal(failed: renderer.status == .failed, ready: renderer.isReadyForMoreMediaData) {
+            if reason == .unavailable { renderer.flush() }
+            return reason
+        }
+        guard prepare(cgl: cgl, size: size), let pool, let cache else { return .unavailable }
+        return pool.withBuffer { buffer in
+            let rendered = renderBuffer(buffer, size: size, cache: cache, draw: draw)
+            CVOpenGLTextureCacheFlush(cache, 0)
+            guard rendered, let sample = makeSample(buffer) else { return .unavailable }
+            renderer.enqueue(sample)
+            return renderer.status == .failed ? .unavailable : .enqueued
+        }
+    }
+
+    private func renderBuffer(_ buffer: CVPixelBuffer, size: Size, cache: CVOpenGLTextureCache,
+                              draw: (GLuint, Int, Int) -> Void) -> Bool {
+        var texture: CVOpenGLTexture?
+        guard CVOpenGLTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, &texture) == kCVReturnSuccess,
+              let texture else { return false }
+        let target = CVOpenGLTextureGetTarget(texture)
+        let name = CVOpenGLTextureGetName(texture)
+        guard target != 0, name != 0 else { return false }
+
+        var previousDraw = GLint(0), previousRead = GLint(0)
+        var viewport = [GLint](repeating: 0, count: 4)
+        glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &previousDraw)
+        glGetIntegerv(GLenum(GL_READ_FRAMEBUFFER_BINDING), &previousRead)
+        glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
+        glBindFramebuffer(GLenum(GL_FRAMEBUFFER), fbo)
+        glFramebufferTexture2D(GLenum(GL_FRAMEBUFFER), GLenum(GL_COLOR_ATTACHMENT0), target, name, 0)
+        defer {
+            // The video renderer may have rebound an intermediate FBO.
+            glBindFramebuffer(GLenum(GL_FRAMEBUFFER), fbo)
+            glFramebufferTexture2D(GLenum(GL_FRAMEBUFFER), GLenum(GL_COLOR_ATTACHMENT0), target, 0, 0)
+            glBindFramebuffer(GLenum(GL_DRAW_FRAMEBUFFER), GLuint(bitPattern: previousDraw))
+            glBindFramebuffer(GLenum(GL_READ_FRAMEBUFFER), GLuint(bitPattern: previousRead))
+            glViewport(viewport[0], viewport[1], viewport[2], viewport[3])
+            glFlush()
+            withExtendedLifetime(texture) {}
+        }
+        guard glCheckFramebufferStatus(GLenum(GL_FRAMEBUFFER)) == GLenum(GL_FRAMEBUFFER_COMPLETE) else { return false }
+        glViewport(0, 0, GLsizei(size.width), GLsizei(size.height))
+        draw(fbo, size.width, size.height)
+        return true
+    }
+
+    /// Called by the serial draw/retirement path. Never delete a framebuffer
+    /// name in another context, even if a later renderer uses the same name.
+    func teardown(cgl: CGLContextObj?) {
+        guard lock.withLock({ state.retire() }) else { return }
+        if let cgl, cacheContext == cgl, CGLGetCurrentContext() == cgl {
+            if fbo != 0 { glDeleteFramebuffers(1, &fbo) }
+            if let cache { CVOpenGLTextureCacheFlush(cache, 0) }
+        }
+        fbo = 0
+        cache = nil
+        cacheContext = nil
+        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        releasePool()
+    }
+
+    private func releasePool() {
+        format = nil
+        pool?.releaseUnused()
+        pool = nil
+    }
+
+    private func prepare(cgl: CGLContextObj, size: Size) -> Bool {
+        if cache == nil {
+            var created: CVOpenGLTextureCache?
+            guard let pf = CGLGetPixelFormat(cgl),
+                  CVOpenGLTextureCacheCreate(nil, nil, cgl, pf, nil, &created) == kCVReturnSuccess,
+                  let created else { return false }
+            cache = created
+            cacheContext = cgl
+        }
+        if fbo == 0 {
+            glGenFramebuffers(1, &fbo)
+            guard fbo != 0 else { return false }
+        }
+        if pool?.size != size {
+            if pool != nil {
+                // Discard queued old-size frames and recycle idle surfaces
+                // before allocating the new pool. Keep the displayed image.
+                displayLayer.sampleBufferRenderer.flush()
+                releasePool()
+            }
+            var limit = GLint(0)
+            glGetIntegerv(GLenum(GL_MAX_RECTANGLE_TEXTURE_SIZE), &limit)
+            guard limit > 0, size.width <= limit, size.height <= limit,
+                  let created = Pool(size: size) else { return false }
+            pool = created
         }
         return true
     }

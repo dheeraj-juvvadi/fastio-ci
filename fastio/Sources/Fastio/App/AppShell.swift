@@ -164,7 +164,7 @@ struct AppShell: View {
     }
 
     private var rail: some View {
-        Rail(selection: $tab) { avatarButton }
+        Rail(selection: Binding(get: { tab }, set: displayTab)) { avatarButton }
             .environment(\.artContext, artTabs[tab] ?? false)
     }
 
@@ -370,8 +370,16 @@ struct AppShell: View {
 
     private func select(_ destination: AppTab) {
         withAnimation(Motion.animation(Motion.page, reduceMotion: reduceMotion)) {
-            tab = destination
+            displayTab(destination)
         }
+    }
+
+    /// Insert a first visit in the same update as the selection. Otherwise
+    /// the outgoing tab vanishes before the incoming one even exists.
+    private func displayTab(_ destination: AppTab) {
+        guard tab != destination else { return }
+        if !visitedTabs.contains(destination) { visitedTabs.insert(destination) }
+        tab = destination
     }
 
     // MARK: Content
@@ -382,7 +390,9 @@ struct AppShell: View {
                 if visitedTabs.contains(item) {
                     screen(for: item)
                         .shellViewport()
-                        .onPreferenceChange(ArtContextPreferenceKey.self) { artTabs[item] = $0 }
+                        .onPreferenceChange(ArtContextPreferenceKey.self) { value in
+                            if artTabs[item] != value { artTabs[item] = value }
+                        }
                         .transformPreference(AmbientArtKey.self) { if tab != item { $0 = nil } }
                         .opacity(tab == item ? 1 : 0)
                         .offset(y: tab == item || reduceMotion ? 0 : 8)
@@ -393,17 +403,28 @@ struct AppShell: View {
                 }
             }
         }
-        .onChange(of: tab) { _, newTab in visitedTabs.insert(newTab) }
     }
 
-    @ViewBuilder
     private func screen(for item: AppTab) -> some View {
+        ShellScreen(item: item, liveTVSelected: item == .liveTV && tab == .liveTV,
+                    snapshotRecommendations: item == .home ? snapshotRecommendations : nil).equatable()
+    }
+}
+
+/// Keep input changes to the rail and player out of unrelated tab bodies.
+/// Each screen still observes its own model and its active environment.
+private struct ShellScreen: View, Equatable {
+    let item: AppTab
+    let liveTVSelected: Bool
+    let snapshotRecommendations: RecsPage?
+
+    var body: some View {
         switch item {
         case .home: HomeScreen(snapshotRecommendations: snapshotRecommendations)
         case .search: SearchScreen().environment(\.customPosterSurface, .search)
         case .movies: DiscoverScreen(initialType: "movie")
         case .series: DiscoverScreen(initialType: "series")
-        case .liveTV: LiveTVScreen(isSelected: tab == .liveTV)
+        case .liveTV: LiveTVScreen(isSelected: liveTVSelected)
         case .library: LibraryScreen()
         case .downloads: DownloadsScreen()
         case .party: PartyScreen()
