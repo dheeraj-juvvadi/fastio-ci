@@ -274,22 +274,9 @@ private struct VisibleLiveTV: View {
     var body: some View {
         let _ = probe?.evaluated(stage.rawValue)
         let interval = clock.activeInterval(hasGuide: !store.guide.schedules.isEmpty, cadence: probe?.guideInterval ?? 60)
-        // Neither the title nor the menus depend on the listing viewport.
-        // Keep their identity as the picture and guide acquire that space.
-        VStack(alignment: .leading, spacing: 16) {
-            header
-            if stage >= .hero, store.selected != nil {
-                LiveTVListings(store: store, playback: playback, filters: filters, clock: clock,
-                               stage: stage, probe: probe, problem: $problem)
-                    .transition(.identity)
-            } else if stage >= .header, store.selected == nil {
-                LiveTVEmptySource()
-                Spacer(minLength: 0)
-            } else { Spacer(minLength: 0) }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(.horizontal, 36).padding(.top, 54).padding(.bottom, 20)
-        .foregroundStyle(Theme.ink).background(Theme.canvas)
+        // Keep the lifecycle modifiers on one concrete view, independent of
+        // the layout types for the source controls, status and listings.
+        page
         .task {
             for next in LiveTVStage.allCases.dropFirst() {
                 await nextLayoutTurn()
@@ -336,40 +323,88 @@ private struct VisibleLiveTV: View {
         }
     }
 
-    // MARK: Header
+    private var page: LiveTVPage {
+        guard stage >= .header else { return LiveTVPage() }
+        let source = store.selected
+        let loading = store.loading
+        let awaitingLineup = store.awaitingLineup
+        let label = source.map { source in
+            guard !awaitingLineup, let summary = store.summary else { return source.kind.rawValue }
+            return source.kind.rawValue + " · " + summary.label
+        }
+        let controls = LiveTVSourceControls(store: store, sources: store.document.sources, selected: source,
+                                            loading: loading, showEditorButton: stage >= .controls, problem: $problem,
+                                            refresh: { revision = UUID() },
+                                            saved: { playback.stop(); revision = UUID() })
+        let status: LiveTVSourceStatus?
+        if source != nil, loading || awaitingLineup || store.error != nil || store.guideLoading || store.guideError != nil {
+            status = LiveTVSourceStatus(loading: loading || awaitingLineup, error: store.error,
+                                        guideLoading: store.guideLoading, guideError: store.guideError,
+                                        retry: { revision = UUID() },
+                                        retryGuide: {
+                                            guard !store.guideLoading else { return }
+                                            guideTask?.cancel()
+                                            guideTask = Task { await store.loadGuide() }
+                                        })
+        } else { status = nil }
+        let header = LiveTVSourceHeader(label: label, controls: controls, status: status)
+        guard stage >= .hero, source != nil else { return LiveTVPage(header: header) }
+        return LiveTVPage(header: header, listings: LiveTVListings(
+            store: store, playback: playback, filters: filters, clock: clock,
+            stage: stage, probe: probe, problem: $problem
+        ))
+    }
+}
 
-    private var header: some View {
+private struct LiveTVPage: View {
+    var header: LiveTVSourceHeader?
+    var listings: LiveTVListings?
+
+    // Both are fixed semantic colours, independent of the user's accent.
+    private static let ink = Theme.ink
+    private static let canvas = Theme.canvas
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            LiveTVHeading(source: header)
+            if let listings {
+                listings.transition(.identity)
+            } else if let header, header.controls.selected == nil {
+                LiveTVEmptySource()
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(EdgeInsets(top: 54, leading: 36, bottom: 20, trailing: 36))
+        .foregroundStyle(Self.ink).background(Self.canvas)
+    }
+}
+
+/// Keep the title in place as the header appears. The initial single title
+/// needs no spacer because the page already anchors its content top-leading.
+private struct LiveTVHeading: View {
+    let source: LiveTVSourceHeader?
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 14) {
                 Text(verbatim: NSLocalizedString("Live TV", comment: "Live TV page heading")).font(FFont.page).fixedSize()
-                if stage >= .header, let source = store.selected {
-                    LiveTVSourceMetadata(label: sourceLine(source))
-                } else { Spacer(minLength: 12) }
-                if stage >= .header {
-                    LiveTVSourceControls(store: store, sources: store.document.sources, selected: store.selected,
-                                         loading: store.loading, showEditorButton: stage >= .controls, problem: $problem,
-                                         refresh: { revision = UUID() },
-                                         saved: { playback.stop(); revision = UUID() })
-                }
+                if let source { source }
             }.frame(minHeight: 32)
-            if stage >= .header, store.selected != nil,
-               store.loading || store.awaitingLineup || store.error != nil || store.guideLoading || store.guideError != nil {
-                LiveTVSourceStatus(loading: store.loading || store.awaitingLineup, error: store.error,
-                                   guideLoading: store.guideLoading, guideError: store.guideError,
-                                   retry: { revision = UUID() },
-                                   retryGuide: {
-                                       guard !store.guideLoading else { return }
-                                       guideTask?.cancel()
-                                       guideTask = Task { await store.loadGuide() }
-                                   })
-                    .transition(.identity)
-            }
+            if let status = source?.status { status.transition(.identity) }
         }
     }
+}
 
-    private func sourceLine(_ source: IPTVSource) -> String {
-        guard let summary = store.summary, !store.awaitingLineup else { return source.kind.rawValue }
-        return source.kind.rawValue + " · " + summary.label
+private struct LiveTVSourceHeader: View {
+    let label: String?
+    let controls: LiveTVSourceControls
+    let status: LiveTVSourceStatus?
+
+    var body: some View {
+        if let label { LiveTVSourceMetadata(label: label) }
+        else { Spacer(minLength: 12) }
+        controls
     }
 }
 

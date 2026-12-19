@@ -73,6 +73,13 @@ struct IPTVChannel: Identifiable, Equatable, Sendable {
     private let address: Address
     var url: URL { address.url }
 
+    /// Only the exact bytes already checked against the strict URL decoder.
+    /// Like the URL itself, for in-process use only. Never log or persist.
+    var validatedArchiveSpelling: String? {
+        guard case .validated(let text) = address else { return nil }
+        return text
+    }
+
     init(id: String, name: String, group: String, guideID: String, url: URL, compactAddress: Bool = false) {
         self.id = id
         self.name = name

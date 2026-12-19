@@ -59,13 +59,13 @@ struct SettingsScreen: View {
         Group {
             if Self.needsWorkspace(mounted: mountsBrowseContent, selected: tabVisible, area: area, chapter: chapter,
                                    searchOpen: searchOpen, showingChanges: showingChanges) {
+                let edits = changed
                 GeometryReader { geometry in
                     let compact = geometry.size.width < 1100
                     let width = geometry.size.width - (compact ? 48 : 68)
                     let gap: CGFloat = compact ? 28 : 56
                     let columns = width >= 780
                     let rowWidth = columns ? min(640, width * (compact ? 0.65 : 0.54)) : width
-                    let edits = changed
                     VStack(alignment: .leading, spacing: 0) {
                         header(compact: compact)
                         if !searchOpen && !showingChanges && area != .overview { chapterBar(edits) }

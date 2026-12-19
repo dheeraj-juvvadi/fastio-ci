@@ -303,6 +303,13 @@ struct HomeHeroSkeletonView: View {
     }
 }
 
+private extension HeroMetrics {
+    static func columnWidth(in width: CGFloat) -> CGFloat {
+        guard width > 0 else { return 0 }
+        return min(max(width - 96, 0), copyWidth)
+    }
+}
+
 struct HomeHeroSection: View {
     let entries: [HomeHeroEntry]
     var height: CGFloat = 495
@@ -352,11 +359,6 @@ struct HomeHeroSection: View {
     }
     private var currentEntry: HomeHeroEntry? { entries.isEmpty ? nil : entries[currentIndex] }
 
-    private var contentWidth: CGFloat {
-        guard width > 0 else { return 0 }
-        return min(max(width - 96, 0), HeroMetrics.copyWidth)
-    }
-
     /// The carousel moves on its own only when nobody is using it.
     private var autoplaying: Bool {
         mounted && !reduceMotion && scenePhase == .active && screenIsActive && visible && !hovering
@@ -386,6 +388,18 @@ struct HomeHeroSection: View {
     private struct Tick: Hashable { let index: Int; let running: Bool; let count: Int }
 
     var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            if recommendation, selection == nil, entries.count == 1, let item = entries.first?.item {
+                RecommendationHero(item: item, height: height, open: onOpenDetails)
+            } else {
+                // Keep the carousel's generic tree out of the single-card
+                // layout. Its state and selection still belong to this view.
+                AnyView(carousel)
+            }
+        }
+    }
+
+    private var carousel: some View {
         ZStack(alignment: .bottomLeading) {
             if entries.isEmpty {
                 Theme.raised
@@ -555,7 +569,7 @@ struct HomeHeroSection: View {
                         .padding(.top, 22)
                 }
             }
-            .frame(width: contentWidth, alignment: .leading)
+            .frame(width: HeroMetrics.columnWidth(in: width), alignment: .leading)
             .padding(.leading, HeroMetrics.leading)
             .padding(.bottom, HeroMetrics.bottom)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
@@ -642,6 +656,43 @@ struct HomeHeroSection: View {
         .padding(.trailing, width < 1200 ? 27 : 43)
         .padding(.bottom, HeroMetrics.bottom + 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+    }
+}
+
+/// The parent ForYouFeature owns visibility, focus and selection. A single
+/// recommendation needs no timer, player subscription or width feedback.
+private struct RecommendationHero: View {
+    let item: MediaItem
+    let height: CGFloat
+    let open: ((MediaItem) -> Void)?
+    @Environment(\.railWidth) private var railWidth
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            ArtBackdrop(url: (item.background ?? item.poster).flatMap(URL.init(string:)),
+                        height: height, diskOnly: true)
+                .contentShape(Rectangle())
+                .onTapGesture { open?(item) }
+                .mask(alignment: .bottomTrailing) {
+                    Rectangle().padding(.leading, -(railWidth + 64)).padding(.top, -CGFloat(HomeHeroFade.overscan))
+                }
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                TitleLogo(title: item.name, logo: item.logo, box: HeroMetrics.logo(width: width, height: height),
+                          diskOnly: true)
+                    .riseOnAppear(0)
+                    .frame(width: HeroMetrics.columnWidth(in: width), alignment: .leading)
+                    .padding(.leading, HeroMetrics.leading)
+                    .padding(.bottom, HeroMetrics.bottom)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .id(item.id)
+                    .transition(.asymmetric(insertion: .identity,
+                                            removal: .opacity.animation(.easeOut(duration: 0.18))))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .artContext()
     }
 }
 

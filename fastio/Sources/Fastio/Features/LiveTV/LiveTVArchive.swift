@@ -37,6 +37,14 @@ struct LiveTVArchive: Sendable, CustomStringConvertible, CustomDebugStringConver
             try writer.string(channel.name)
             try writer.string(channel.group)
             try writer.string(channel.guideID)
+            // Compact channels have already round-tripped these immutable
+            // bytes through the same strict URL decoder at import. Reading
+            // channel.url instead would parse every stream twice on departure.
+            if let spelling = channel.validatedArchiveSpelling {
+                try writer.number(UInt8(0))
+                try writer.string(spelling)
+                continue
+            }
             let url = channel.url
             let base = url.baseURL?.absoluteString
             let spelling = url.relativeString
@@ -156,43 +164,62 @@ struct LiveTVArchive: Sendable, CustomStringConvertible, CustomDebugStringConver
     /// Independent LZFSE frames bound both cancellation latency and scratch
     /// memory. Incompressible blocks stay raw and are identified by length.
     private struct Writer {
-        private var pending: [UInt8] = []
+        private var pending = [UInt8](repeating: 0, count: blockSize)
+        private var filled = 0
         private var encoded = [UInt8](repeating: 0, count: blockSize)
+        private var scratch: [UInt8] = []
         private var plainBytes = 0
         private(set) var storedBytes = 0
         private(set) var blocks: [Block] = []
 
-        init() { pending.reserveCapacity(blockSize) }
-
         mutating func number<T: FixedWidthInteger>(_ value: T) throws {
-            if pending.count + MemoryLayout<T>.size > blockSize { try flush() }
-            withUnsafeBytes(of: value.littleEndian) { pending.append(contentsOf: $0) }
+            let count = MemoryLayout<T>.size
+            if count > blockSize - filled { try flush() }
+            pending.withUnsafeMutableBytes { $0.storeBytes(of: value.littleEndian, toByteOffset: filled, as: T.self) }
+            filled += count
         }
 
         mutating func string(_ value: String) throws {
-            let count = value.utf8.count
+            let bytes = value.utf8
+            let count = bytes.count
             guard count <= blockSize - 4 else { throw IPTVError.tooLarge }
-            if pending.count + 4 + count > blockSize { try flush() }
-            try number(UInt32(count))
-            pending.append(contentsOf: value.utf8)
+            if count + 4 > blockSize - filled { try flush() }
+            // The prefix and payload always fit together. Copy the UTF-8
+            // view directly, including non-contiguous and empty strings.
+            let start = filled + 4
+            let end = start + count
+            pending.withUnsafeMutableBytes { block in
+                block.storeBytes(of: UInt32(count).littleEndian, toByteOffset: filled, as: UInt32.self)
+                if count > 0 {
+                    UnsafeMutableRawBufferPointer(rebasing: block[start..<end]).copyBytes(from: bytes)
+                }
+            }
+            filled = end
         }
 
         mutating func flush() throws {
-            guard !pending.isEmpty else { return }
+            guard filled > 0 else { return }
             try Task.checkCancellation()
-            guard pending.count <= maxPlainBytes - plainBytes else { throw IPTVError.tooLarge }
+            guard filled <= maxPlainBytes - plainBytes else { throw IPTVError.tooLarge }
+            if scratch.isEmpty {
+                scratch = [UInt8](repeating: 0, count: compression_encode_scratch_buffer_size(COMPRESSION_LZFSE))
+            }
+            let length = filled
             let size = pending.withUnsafeBufferPointer { source in
                 encoded.withUnsafeMutableBufferPointer { output in
-                    compression_encode_buffer(output.baseAddress!, source.count, source.baseAddress!,
-                                              source.count, nil, COMPRESSION_LZFSE)
+                    scratch.withUnsafeMutableBytes { workspace in
+                        compression_encode_buffer(output.baseAddress!, length, source.baseAddress!,
+                                                  length, workspace.baseAddress, COMPRESSION_LZFSE)
+                    }
                 }
             }
-            let payload = size > 0 && size < pending.count ? Data(encoded.prefix(size)) : Data(pending)
+            // Never copy unused capacity or the previous frame's tail.
+            let payload = size > 0 && size < length ? Data(encoded.prefix(size)) : Data(pending.prefix(length))
             guard payload.count <= maxStoredBytes - storedBytes else { throw IPTVError.tooLarge }
-            blocks.append(Block(length: pending.count, bytes: payload))
+            blocks.append(Block(length: length, bytes: payload))
             storedBytes += payload.count
-            plainBytes += pending.count
-            pending.removeAll(keepingCapacity: true)
+            plainBytes += length
+            filled = 0
         }
     }
 

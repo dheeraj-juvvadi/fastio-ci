@@ -241,6 +241,9 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     private var guideReady = false
     private var packing: Task<Void, Never>?
     private var archive: LiveTVArchive?
+    // A small archive can serve subsequent departures without re-encoding
+    // 30,000 channels. It belongs to one exact index and guide revision.
+    private var reusableArchive: LiveTVArchive?
     var selected: IPTVSource? { document.sources.first { $0.id == document.selected } }
     var favoriteIDs: Set<String> { document.selected.flatMap { document.favorites[$0] } ?? [] }
     /// Selecting a source clears the old index before SwiftUI starts its
@@ -372,9 +375,9 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         invalidateLoads(pending: false)
     }
 
-    /// A quick return keeps the original index and scroll filters. Once a
-    /// large guide has been inactive for a while, keep its exact contents in
-    /// memory in a compressed form. Stream addresses never go to a file.
+    /// Start the one-off conversion as the tab leaves, while the guide is
+    /// still hot. Keep the live index for quick returns. At the end of the
+    /// grace period only the reference swap and off-main retirement remain.
     @discardableResult
     func retireLargeLineup(after delay: Duration = .seconds(12),
                            releaseRows: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
@@ -382,18 +385,20 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
               !loading, !guideLoading, error == nil, guideError == nil,
               guideURL == nil || guideReady, channels.count >= 5_000 else { return nil }
         let run = generation
+        let deadline = ContinuousClock.now.advanced(by: delay)
+        let identity = channelIndex.id
         packing = Task { [weak self] in
             defer { if !Task.isCancelled { self?.packing = nil } }
-            do { try await Task.sleep(for: delay) } catch { return }
-            guard let self, self.valid(run), self.loaded == source, !self.loading, !self.guideLoading else { return }
-            let identity = self.channelIndex.id
-            let job = Task.detached(priority: .utility) { [index = self.channelIndex, guide = self.guide] in
-                try LiveTVArchive.pack(index: index, guide: guide)
+            guard self?.valid(run) == true, self?.loaded == source, self?.channelIndex.id == identity,
+                  let result = await self?.archiveForDeparture(), self?.valid(run) == true else { return }
+            if result.byteCount <= 2 * 1024 * 1024 { self?.reusableArchive = result }
+            if ContinuousClock.now < deadline {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             }
-            let result = await withTaskCancellationHandler { try? await job.value } onCancel: { job.cancel() }
-            guard let result, self.valid(run), self.loaded == source, self.channelIndex.id == identity,
+            guard let self, self.valid(run), self.loaded == source, self.channelIndex.id == identity,
                   !self.loading, !self.guideLoading else { return }
             self.archive = result
+            self.reusableArchive = nil
             releaseRows()
             self.channelIndex = .empty
             if !self.guide.schedules.isEmpty { self.guide = .init() }
@@ -404,6 +409,15 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
             }.value
         }
         return packing
+    }
+
+    private func archiveForDeparture() async -> LiveTVArchive? {
+        if let reusableArchive { return reusableArchive }
+        guard !Task.isCancelled, !loading, !guideLoading else { return nil }
+        let job = Task.detached(priority: .utility) { [index = channelIndex, guide] in
+            try LiveTVArchive.pack(index: index, guide: guide)
+        }
+        return await withTaskCancellationHandler { try? await job.value } onCancel: { job.cancel() }
     }
 
     private func cancelPacking() {
@@ -422,6 +436,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         guard valid(run), document.selected == source, loaded == source else { return false }
         archive = nil
         if let result {
+            if value.byteCount <= 2 * 1024 * 1024 { reusableArchive = value }
             channelIndex = result.index
             if !result.guide.schedules.isEmpty { guide = result.guide }
         } else {
@@ -445,6 +460,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         // Starting its task should not redraw the empty guide a second time.
         invalidateLoads(pending: document.selected != nil)
         archive = nil
+        reusableArchive = nil
         loaded = nil
         guideURL = nil
         guideReady = false
@@ -472,6 +488,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         generation = run
         loaded = nil
         update(\.loading, to: true)
+        reusableArchive = nil
         update(\.error, to: nil)
         update(\.guideLoading, to: false)
         update(\.guideError, to: nil)
@@ -522,7 +539,10 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
             }
             let (parsed, summary) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             if valid(run) {
-                if let parsed { guide = parsed }
+                if let parsed {
+                    reusableArchive = nil
+                    guide = parsed
+                }
                 guideReady = true
                 update(\.summary, to: summary)
             }
@@ -537,6 +557,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
                         loading: Bool = false) {
         cancelLoads()
         archive = nil
+        reusableArchive = nil
         self.loading = loading
         document = sources
         channelIndex = index

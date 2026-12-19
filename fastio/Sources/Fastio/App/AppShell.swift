@@ -118,7 +118,7 @@ extension View {
 
 // MARK: - Shell
 
-/// Only changes to the selected avatar or profile affect the app chrome.
+/// Selected profile and tab-specific artwork state for the app chrome.
 /// Keep the action in the environment stable when the player, keyboard focus
 /// or rail changes. The lifetime of the subject is local to this window.
 @MainActor
@@ -129,10 +129,17 @@ private final class ShellProfile: ObservableObject {
     }
 
     @Published private var selected: Selection
+    @Published private var artTabs: [AppTab: Bool] = [:]
     var activeProfileID: UUID? { selected.id }
     var activeProfile: Profile? { selected.profile }
     let requests: PassthroughSubject<AppTab, Never>
     let action: SelectAppTabAction
+
+    func hasArt(_ tab: AppTab) -> Bool { artTabs[tab] ?? false }
+
+    func setArt(_ value: Bool, for tab: AppTab) {
+        if hasArt(tab) != value { artTabs[tab] = value }
+    }
 
     init() {
         let settings = Settings.shared
@@ -176,7 +183,6 @@ struct AppShell: View {
     @State private var visitedTabs: Set<AppTab> = [.home]
     /// Pauses hero/shimmer animation while the window is not key (A11).
     @State private var windowIsKey = true
-    @State private var artTabs: [AppTab: Bool] = [:]
 
     private var usesTopBar: Bool { appearance.settings.navBarStyle == NavBarStyle.topBar.rawValue }
     private var railWidth: CGFloat { railIsVisible && !usesTopBar ? RailMetrics.width : 0 }
@@ -195,7 +201,7 @@ struct AppShell: View {
 
     private var rail: some View {
         Rail(selection: Binding(get: { tab }, set: displayTab)) { avatarButton }
-            .environment(\.artContext, artTabs[tab] ?? false)
+            .environment(\.artContext, settings.hasArt(tab))
     }
 
     private var avatarButton: some View {
@@ -416,30 +422,64 @@ struct AppShell: View {
     // MARK: Content
 
     private var content: some View {
-        ZStack {
+        let selected = tab
+        let visited = visitedTabs
+        let keyboard = windowIsKey
+        let still = reduceMotion
+        let profile = settings
+        let snapshot = snapshotRecommendations
+        return ZStack {
             ForEach(AppTab.allCases) { item in
-                if visitedTabs.contains(item) {
-                    screen(for: item)
-                        .shellViewport()
-                        .onPreferenceChange(ArtContextPreferenceKey.self) { value in
-                            if artTabs[item] != value { artTabs[item] = value }
-                        }
-                        .transformPreference(AmbientArtKey.self) { if tab != item { $0 = nil } }
-                        .opacity(tab == item ? 1 : 0)
-                        .offset(y: tab == item || reduceMotion ? 0 : 8)
-                        .allowsHitTesting(tab == item)
-                        .accessibilityHidden(tab != item)
-                        .environment(\.artworkIsVisible, tab == item)
-                        .environment(\.screenIsActive, tab == item && windowIsKey)
-                        .modifier(BrowseContentLifetime(selected: tab == item))
+                if visited.contains(item) {
+                    ShellPane(screen: ShellScreen(item: item, liveTVSelected: item == .liveTV && selected == item,
+                                                  snapshotRecommendations: item == .home ? snapshot : nil),
+                              visibility: ShellPaneVisibility(selected: selected == item, keyboard: keyboard,
+                                                              reduceMotion: still),
+                              profile: profile).equatable()
                 }
             }
         }
     }
+}
 
-    private func screen(for item: AppTab) -> some View {
-        ShellScreen(item: item, liveTVSelected: item == .liveTV && tab == .liveTV,
-                    snapshotRecommendations: item == .home ? snapshotRecommendations : nil).equatable()
+/// Changes to keyboard focus concern only the visible page. Likewise, a
+/// switch between two other pages leaves every input of this pane identical.
+struct ShellPaneVisibility: Equatable {
+    let selected: Bool
+    let active: Bool
+    let offset: CGFloat
+
+    init(selected: Bool, keyboard: Bool, reduceMotion: Bool) {
+        self.selected = selected
+        active = selected && keyboard
+        offset = selected || reduceMotion ? 0 : 8
+    }
+}
+
+private struct ShellPane: View, Equatable {
+    let screen: ShellScreen
+    let visibility: ShellPaneVisibility
+    let profile: ShellProfile
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.visibility == rhs.visibility && lhs.profile === rhs.profile && lhs.screen == rhs.screen
+    }
+
+    var body: some View {
+        let selected = visibility.selected
+        screen.equatable()
+            .shellViewport()
+            .onPreferenceChange(ArtContextPreferenceKey.self) { [profile, item = screen.item] value in
+                profile.setArt(value, for: item)
+            }
+            .transformPreference(AmbientArtKey.self) { if !selected { $0 = nil } }
+            .opacity(selected ? 1 : 0)
+            .offset(y: visibility.offset)
+            .allowsHitTesting(selected)
+            .accessibilityHidden(!selected)
+            .environment(\.artworkIsVisible, selected)
+            .environment(\.screenIsActive, visibility.active)
+            .modifier(BrowseContentLifetime(selected: selected))
     }
 }
 
