@@ -388,7 +388,8 @@ private struct LiveTVHeading: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 14) {
-                Text(verbatim: NSLocalizedString("Live TV", comment: "Live TV page heading")).font(FFont.page).fixedSize()
+                LiveTVHeaderText(title: NSLocalizedString("Live TV", comment: "Live TV page heading"),
+                                 style: .title).fixedSize()
                 if let source { source }
             }.frame(minHeight: 32)
             if let status = source?.status { status.transition(.identity) }
@@ -476,9 +477,7 @@ private struct LiveTVSourceMetadata: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            Text(verbatim: label)
-                .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.ink2)
-                .lineLimit(1).fixedSize()
+            LiveTVHeaderText(title: label, style: .metadata).fixedSize()
             Color.clear.frame(width: 0, height: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -83,7 +83,7 @@ struct DiscoverScreen: View {
 
     private var mayLoad: Bool { mountsBrowseContent && (tabVisible ?? true) }
 
-    var body: some View {
+    private var navigation: some View {
         NavigationStack(path: $path) {
             Group {
                 // A live query owns its scope, selection and presented sheets.
@@ -136,6 +136,12 @@ struct DiscoverScreen: View {
             .sheet(item: $playItem) { item in
                 DetailSheetPage { NavigationStack { DetailScreen(item: item, autoPlay: true) } }
             }
+        }
+    }
+
+    var body: some View {
+        BrowseScrollHost(mounted: mountsBrowseContent, path: path, presenting: playItem != nil || !trimmed.isEmpty) {
+            navigation
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
         .onReceive(AppNavigator.shared.$requestedQuery) { requested in

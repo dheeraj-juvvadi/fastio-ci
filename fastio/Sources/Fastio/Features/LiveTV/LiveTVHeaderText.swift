@@ -1,0 +1,54 @@
+import AppKit
+import SwiftUI
+
+/// The guide's title and source summary each occupy a single intrinsic line.
+/// Share the AppKit text path used by the adjacent channel and source controls.
+struct LiveTVHeaderText: NSViewRepresentable {
+    enum Style { case title, metadata }
+    let title: String
+    let style: Style
+
+    func makeNSView(context: Context) -> Line { Line(frame: .zero) }
+    func updateNSView(_ line: Line, context: Context) { line.update(title, style: style) }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Line, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
+    final class Line: NSView {
+        private static let heading: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 30, weight: .bold), .foregroundColor: NSColor(Theme.ink)
+        ]
+        private static let summary: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor(Theme.ink2)
+        ]
+        private var style: Style?
+        private var label = NSAttributedString(string: "")
+        private var size: NSSize = .zero
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setAccessibilityElement(true)
+            setAccessibilityRole(.staticText)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+        override var intrinsicContentSize: NSSize { size }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func update(_ text: String, style: Style) {
+            guard self.style != style || label.string != text else { return }
+            self.style = style
+            label = NSAttributedString(string: text, attributes: style == .title ? Self.heading : Self.summary)
+            setAccessibilityValue(text)
+            let measured = label.size()
+            let next = NSSize(width: ceil(measured.width), height: ceil(measured.height))
+            if size != next {
+                size = next
+                if superview != nil { invalidateIntrinsicContentSize() }
+            }
+            needsDisplay = true
+        }
+
+        override func draw(_ dirtyRect: NSRect) { label.draw(at: .zero) }
+    }
+}

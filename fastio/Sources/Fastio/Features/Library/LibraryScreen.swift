@@ -99,13 +99,18 @@ private struct LibraryPosterMenus {
     let collections: [UserCollection]
 }
 
-/// Keep destinations on a stable navigation root. The inactive branch keeps
-/// the viewport but neither builds the scroll tree nor retains its contents.
+/// Keep the viewport but do not construct or retain a retired subtree.
 struct BrowseScrollHost<Content: View>: View {
     private let content: Content?
 
     init(mounted: Bool, @ViewBuilder content: () -> Content) {
         self.content = mounted ? content() : nil
+    }
+
+    /// A stack at its root can be recreated from its screen's retained state.
+    /// Never detach a pushed detail, a live search or a presentation owner.
+    init(mounted: Bool, path: NavigationPath, presenting: Bool, @ViewBuilder content: () -> Content) {
+        self.init(mounted: mounted || !path.isEmpty || presenting, content: content)
     }
 
     var body: some View {
@@ -294,9 +299,15 @@ struct LibraryScreen: View {
         }
     }
 
+    private var presenting: Bool {
+        editingDefinition != nil || showingCollectionTransfer || showingProviderLists ||
+            showingNewCollection || showingTracking || showingServers || showingSourceFilters ||
+            streamRequest != nil || pendingDeleteID != nil || showingRename
+    }
+
     private var libraryNavigationStack: some View {
-        NavigationStack(path: $path) {
-            libraryRoot
+        BrowseScrollHost(mounted: mountsBrowseContent, path: path, presenting: presenting) {
+            NavigationStack(path: $path) { libraryRoot }
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
         .task(id: canRefreshLibrary ? remoteTaskID : nil) {

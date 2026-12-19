@@ -27,12 +27,14 @@ struct StatsScreen: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            BrowseScrollHost(mounted: mountsBrowseContent) { statsScroll }
-                .background(Theme.canvas)
-                .artContext(false)
-                .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
-                .navigationDestination(for: TasteMode.self) { TasteDestination(initial: $0) }
+        BrowseScrollHost(mounted: mountsBrowseContent, path: path, presenting: sourceRequest != nil) {
+            NavigationStack(path: $path) {
+                BrowseScrollHost(mounted: mountsBrowseContent) { statsScroll }
+                    .background(Theme.canvas)
+                    .artContext(false)
+                    .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
+                    .navigationDestination(for: TasteMode.self) { TasteDestination(initial: $0) }
+            }
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
         .onChange(of: period) { _, _ in selected = nil }

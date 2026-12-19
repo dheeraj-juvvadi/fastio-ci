@@ -353,6 +353,8 @@ actor ImagePipeline {
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
             return nil
         }
+        if let image = NativeSizeArtwork.decode(source, maxPixel: maxPixel) { return CGImageBox(image) }
+        guard !Task.isCancelled else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
