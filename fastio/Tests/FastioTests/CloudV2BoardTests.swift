@@ -189,7 +189,7 @@ final class CloudV2BoardTests: XCTestCase {
         tagged.activity.tags = ["THE RIVER"]
         var missingTags = F.item(5, "The.River.S04", files: [F.file(6, "The.River.S04E01.mp4")])
         missingTags.activity.tags = nil
-        let marks = [1, 2].map { ep in
+        let marks = [1, 2].map { (ep: Int) in
             WatchedItem(id: "river:\(ep)", itemID: "tt4444444", type: "series", name: "The River",
                         season: 2, episode: ep, markedAt: F.now.addingTimeInterval(-30 * 86400))
         }

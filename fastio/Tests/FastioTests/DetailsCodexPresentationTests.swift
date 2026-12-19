@@ -200,7 +200,7 @@ final class DetailsCodexPresentationTests: XCTestCase {
     func testPreviousAndWatchedPrefixStayAlignedForGaps() {
         let videos = (1...5).map { Video(id: "tt0903747:1:\($0)") }
         let item = MediaItem(id: "tt0903747", type: .series, name: "Breaking Bad", videos: videos)
-        let history = [1, 2, 4].map { episode in
+        let history = [1, 2, 4].map { (episode: Int) in
             WatchHistoryEntry(id: "tt0903747:1:\(episode)", itemID: item.id, mediaType: "series", title: item.name,
                               season: 1, episode: episode, watched: true)
         }

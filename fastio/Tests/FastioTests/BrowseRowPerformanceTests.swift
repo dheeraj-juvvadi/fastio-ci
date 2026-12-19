@@ -21,7 +21,9 @@ struct BrowseRowPerformanceTests {
                 return inspected.isMultiple(of: 2)
             }
             #expect(inspected == limit * 2)
-            #expect(preview.map(\.id) == (0..<limit).map { String($0 * 2 + 1) })
+            let expectedIDs: [String] = (0..<limit).map { index in String(index * 2 + 1) }
+            let actualIDs = preview.map(\.id)
+            #expect(actualIDs == expectedIDs)
         }
         let empty = BrowseRowItems.preview(items, limit: 0) { _ in
             Issue.record("A zero-length shelf should not inspect any item")
