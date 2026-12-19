@@ -72,6 +72,19 @@ struct LiveTVGuideCell: Equatable, Sendable {
 
     func isCurrent(at now: Date) -> Bool { programme.start <= now && now < programme.stop }
 
+    /// With a fixed window the programme changes colour at its start and
+    /// stop. Only a playing channel also needs the progress stripe repainted.
+    func changesAppearance(from previous: Date, to now: Date, playing: Bool,
+                           window: LiveTVGuideWindow, timeline: CGFloat) -> Bool {
+        let live = isCurrent(at: now)
+        if live != isCurrent(at: previous) || (programme.stop <= now) != (programme.stop <= previous) {
+            return true
+        }
+        guard playing && live else { return false }
+        return progressWidth(nowX: window.x(previous, width: timeline)) !=
+            progressWidth(nowX: window.x(now, width: timeline))
+    }
+
     /// Leave 2 pt on either side of a programme, even at the window edges.
     var frame: CGRect { CGRect(x: x + 2, y: 4, width: max(0, width - 4), height: 36) }
 

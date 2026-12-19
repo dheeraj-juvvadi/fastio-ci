@@ -131,8 +131,7 @@ struct SettingsScreen: View {
             if !Task.isCancelled { undoVisible = false }
         }
         .sheet(isPresented: $showingProfileSwitcher) {
-            ProfileSwitcherSheet { open(.profiles) }
-                .environment(\.settingsLedger, nil)
+            AnyView(ProfileSwitcherSheet { open(.profiles) }.environment(\.settingsLedger, nil))
         }
         .onExitCommand {
             if searchOpen { closeSearch() }
@@ -188,58 +187,53 @@ struct SettingsScreen: View {
             scrobbleControls: true)
     }
 
-    private func header(compact: Bool) -> some View {
-        Group {
-            if searchOpen {
-                HStack(spacing: 12) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(SettingsLedgerStyle.secondary)
-                    TextField("Search settings", text: $query)
-                        .textFieldStyle(.plain).font(.system(size: 24, weight: .medium))
-                        .focused($searchFocused)
-                        .onSubmit { submitSearch() }
-                        .onKeyPress(.upArrow) { moveSearch(-1) }
-                        .onKeyPress(.downArrow) { moveSearch(1) }
-                        .onChange(of: query) { _, _ in searchSelection = 0 }
-                    Button("Done") { closeSearch() }.buttonStyle(.bordered)
-                    keycap("esc")
-                }
-                .frame(height: 104)
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    if !compact {
-                        ZStack {
-                            areaSwitcher
-                            HStack {
-                                pageTitle
-                                Spacer(minLength: 0)
-                                searchButton(compact: false)
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 16) {
-                            pageTitle
-                            Spacer(minLength: 0)
-                            areaSwitcher
-                            Spacer(minLength: 0)
-                            searchButton(compact: true)
-                        }
-                    }
-                    HStack {
-                        pageTitle
-                        Spacer(minLength: 0)
-                        Menu(area.title) {
-                            ForEach(SettingsArea.allCases) { item in
-                                Button(item.title) { navigate(item, nil) }
-                                    .keyboardShortcut(screenIsActive ? KeyboardShortcut(item.shortcut, modifiers: .option) : nil)
-                            }
-                        }
-                        searchButton(compact: true)
-                    }
-                }
-                .padding(.top, 8)
-                .frame(height: 104)
-            }
+    // Only the narrow window needs a fallback menu. Avoid resolving a
+    // second set of keyboard commands alongside the full-width switcher.
+    private func header(compact: Bool) -> AnyView {
+        if searchOpen {
+            return AnyView(HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass").foregroundStyle(SettingsLedgerStyle.secondary)
+                TextField("Search settings", text: $query)
+                    .textFieldStyle(.plain).font(.system(size: 24, weight: .medium))
+                    .focused($searchFocused)
+                    .onSubmit { submitSearch() }
+                    .onKeyPress(.upArrow) { moveSearch(-1) }
+                    .onKeyPress(.downArrow) { moveSearch(1) }
+                    .onChange(of: query) { _, _ in searchSelection = 0 }
+                Button("Done") { closeSearch() }.buttonStyle(.bordered)
+                keycap("esc")
+            }.frame(height: 104))
         }
+        if !compact {
+            return AnyView(ZStack {
+                areaSwitcher
+                HStack {
+                    pageTitle
+                    Spacer(minLength: 0)
+                    searchButton(compact: false)
+                }
+            }.padding(.top, 8).frame(height: 104))
+        }
+        return AnyView(ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) {
+                pageTitle
+                Spacer(minLength: 0)
+                areaSwitcher
+                Spacer(minLength: 0)
+                searchButton(compact: true)
+            }
+            HStack {
+                pageTitle
+                Spacer(minLength: 0)
+                Menu(area.title) {
+                    ForEach(SettingsArea.allCases) { item in
+                        Button(item.title) { navigate(item, nil) }
+                            .keyboardShortcut(screenIsActive ? KeyboardShortcut(item.shortcut, modifiers: .option) : nil)
+                    }
+                }
+                searchButton(compact: true)
+            }
+        }.padding(.top, 8).frame(height: 104))
     }
 
     private var pageTitle: some View {

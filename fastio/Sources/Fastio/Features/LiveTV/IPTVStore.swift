@@ -375,17 +375,27 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         invalidateLoads(pending: false)
     }
 
-    /// Start the one-off conversion as the tab leaves, while the guide is
-    /// still hot. Keep the live index for quick returns. At the end of the
-    /// grace period only the reference swap and off-main retirement remain.
+    /// Briefly retain the interactive index for an immediate switch back.
+    /// Large lineups have the most to reclaim and already have a local
+    /// archive for reopening without a provider round trip.
+    static func indexGracePeriod(channelCount: Int) -> Duration {
+        switch channelCount {
+        case 20_000...: .milliseconds(750)
+        case 10_000...: .seconds(2)
+        default: .seconds(4)
+        }
+    }
+
+    /// Start the conversion while the guide is still hot. Release the index
+    /// only after both the grace period and a successful archive.
     @discardableResult
-    func retireLargeLineup(after delay: Duration = .seconds(12),
+    func retireLargeLineup(after delay: Duration? = nil,
                            releaseRows: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
         guard packing == nil, archive == nil, let source = loaded, source == document.selected,
               !loading, !guideLoading, error == nil, guideError == nil,
               guideURL == nil || guideReady, channels.count >= 5_000 else { return nil }
         let run = generation
-        let deadline = ContinuousClock.now.advanced(by: delay)
+        let deadline = ContinuousClock.now.advanced(by: delay ?? Self.indexGracePeriod(channelCount: channels.count))
         let identity = channelIndex.id
         packing = Task { [weak self] in
             defer { if !Task.isCancelled { self?.packing = nil } }

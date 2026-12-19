@@ -32,19 +32,19 @@ struct IntegrationsSettingsScreen: View {
                     if ledger == nil, width > 0, width != standaloneWidth { standaloneWidth = width }
                 }
         }
-        .sheet(isPresented: $showingStremio) { StremioImportSheet() }
-        .sheet(isPresented: $showingTMDB) { TMDBKeySheet() }
+        .sheet(isPresented: $showingStremio) { AnyView(StremioImportSheet()) }
+        .sheet(isPresented: $showingTMDB) { AnyView(TMDBKeySheet()) }
         .sheet(isPresented: $localImport) {
-            IntegrationsMoctalePanel(profile: settings.activeProfileID, close: { localImport = false })
-                .frame(width: 500, height: 520)
+            AnyView(IntegrationsMoctalePanel(profile: settings.activeProfileID, close: { localImport = false })
+                .frame(width: 500, height: 520))
         }
         .sheet(isPresented: $showingTracking) {
-            TrackingSettingsView(onBack: { showingTracking = false })
+            AnyView(TrackingSettingsView(onBack: { showingTracking = false })
                 .environment(\.settingsLedger, nil)
                 .environment(\.settingsEmbeddedPage, false)
                 .environment(\.settingsInlinePage, false)
                 .environment(\.settingsRowTarget, trackingTarget)
-                .frame(width: 620, height: 600)
+                .frame(width: 620, height: 600))
         }
         .onChange(of: settings.activeProfileID) { _, _ in
             if localImport { localImport = false }

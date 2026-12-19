@@ -1,6 +1,28 @@
 import Foundation
 import Combine
 
+/// One outstanding mutation at a time. Count the time spent waiting for
+/// its reply toward the next coalescing window.
+struct PartySaveWindow {
+    private static let interval: Duration = .milliseconds(1_500)
+    private(set) var deadline: ContinuousClock.Instant?
+    private var inFlightSince: ContinuousClock.Instant?
+
+    mutating func request(at now: ContinuousClock.Instant) {
+        guard deadline == nil else { return }
+        deadline = (inFlightSince ?? now).advanced(by: Self.interval)
+    }
+
+    mutating func sending(at now: ContinuousClock.Instant) {
+        deadline = nil
+        inFlightSince = now
+    }
+
+    mutating func finished() {
+        inFlightSince = nil
+    }
+}
+
 @MainActor
 final class PartyStore: ObservableObject {
     let chat = PartyChatStore()
@@ -26,7 +48,7 @@ final class PartyStore: ObservableObject {
     private var lastHeartbeat: Int64 = 0
     private var guestValidation: Task<Void, Never>?
     private var persistTask: Task<Void, Never>?
-    private var needsPersist = false
+    private var saveWindow = PartySaveWindow()
     private let localClock: () -> Int64
     private(set) var connectionRevision = 0
     private var generation = 0
@@ -195,7 +217,7 @@ final class PartyStore: ObservableObject {
         presence.reset(); sentPresence = nil; sentPresenceAt = 0
         guestValidation?.cancel(); guestValidation = nil
         channelVersion += 1
-        persistTask?.cancel(); persistTask = nil; needsPersist = false
+        persistTask?.cancel(); persistTask = nil; saveWindow = PartySaveWindow()
         realtime?.close(); realtime = nil; liveConnected = false
     }
 
@@ -277,7 +299,7 @@ final class PartyStore: ObservableObject {
             return
         }
         guard epoch == generation, version == channelVersion, persist else { return }
-        needsPersist = true
+        saveWindow.request(at: .now)
         guard persistTask == nil else { return }
         // Coalesce rapid changes, but never cancel a mutation already in flight:
         // URLSession cancellation is not evidence that the server did not save it.
@@ -286,17 +308,21 @@ final class PartyStore: ObservableObject {
             defer {
                 if self.generation == epoch, self.channelVersion == version { self.persistTask = nil }
             }
-            while self.needsPersist {
-                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            while let deadline = self.saveWindow.deadline {
+                if deadline > .now {
+                    do { try await Task.sleep(until: deadline, tolerance: .milliseconds(15), clock: .continuous) }
+                    catch { return }
+                }
                 while self.busy, !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                 }
                 guard !Task.isCancelled, self.generation == epoch, self.channelVersion == version,
                       self.isHost, let playback = self.room?.playback, playback.member_id == self.memberID,
                       let value = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(playback)) else { return }
-                self.needsPersist = false
+                self.saveWindow.sending(at: .now)
                 await self.perform("watch_party_update", params: self.roomParams.merging(["p_playback": value]) { _, b in b })
                 guard !Task.isCancelled, self.generation == epoch, self.channelVersion == version else { return }
+                self.saveWindow.finished()
             }
         }
     }

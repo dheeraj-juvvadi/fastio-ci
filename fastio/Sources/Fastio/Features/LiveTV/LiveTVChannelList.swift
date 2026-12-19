@@ -49,6 +49,8 @@ struct LiveTVChannelList: NSViewRepresentable {
         private var visible: [Int: RowView] = [:]
         private var times: [Date: (text: String, width: CGFloat)] = [:]
         private var titles: [String: CGSize] = [:]
+        private var locale = Locale.current
+        private var zone = TimeZone.current
         private var updating = false
         private(set) var selectedSlot: Int?
         private var attachedSlots = 0..<0
@@ -125,7 +127,14 @@ struct LiveTVChannelList: NSViewRepresentable {
         func update(_ next: LiveTVChannelList) {
             let changedSource = model?.rows.index !== next.rows.index
             let reset = changedSource || model?.resetKey != next.resetKey || model?.isFiltering == true
-            if model?.now != next.now || model?.window != next.window { times.removeAll(keepingCapacity: true) }
+            // Labels describe absolute start times, including across a
+            // half-hour rollover. A new clock reading does not change them.
+            if locale != .current || zone != .current {
+                locale = .current
+                zone = .current
+                times.removeAll(keepingCapacity: true)
+                for row in visible.values { row.needsDisplay = true }
+            }
             model = next
             if reset {
                 select(nil)
@@ -337,6 +346,16 @@ struct LiveTVChannelList: NSViewRepresentable {
             current = cells.first { $0.isCurrent(at: model.now) }?.programme
             if schedule != nil { model.probe?.refreshed() }
         }
+
+        func needsRedraw(after previous: Self?) -> Bool {
+            guard let previous, previous.position == position, previous.schedule === schedule,
+                  previous.column == column, previous.timeline == timeline,
+                  previous.hasGuide == hasGuide, previous.window == window,
+                  previous.favorite == favorite, previous.playing == playing else { return true }
+            return cells.contains {
+                $0.changesAppearance(from: previous.now, to: now, playing: playing, window: window, timeline: timeline)
+            }
+        }
     }
 
     /// Independent VoiceOver targets for the row's two actions. The row owns
@@ -435,8 +454,9 @@ struct LiveTVChannelList: NSViewRepresentable {
             if configure || row?.current != next.current {
                 play.setAccessibilityValue(next.current.map { "On now, " + $0.title } ?? "")
             }
+            let redraw = next.needsRedraw(after: row)
             row = next
-            needsDisplay = true
+            if redraw { needsDisplay = true }
         }
 
         override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }

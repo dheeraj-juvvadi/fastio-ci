@@ -83,4 +83,10 @@ struct LiveTVInactiveLineupTests {
         #expect(store.retireLargeLineup(after: .zero) {} == nil)
         #expect(store.channels.count == 4)
     }
+
+    @Test func largeLineupsRetainOnlyAShortReturnWindow() {
+        #expect(IPTVStore.indexGracePeriod(channelCount: 5_000) == .seconds(4))
+        #expect(IPTVStore.indexGracePeriod(channelCount: 10_000) == .seconds(2))
+        #expect(IPTVStore.indexGracePeriod(channelCount: 30_000) == .milliseconds(750))
+    }
 }
