@@ -45,7 +45,10 @@ struct EpisodeAutomationPreferences: Codable, Equatable, Sendable {
         follows[key] = season
     }
 
-    mutating func unfollowAll() { follows.removeAll() }
+    mutating func removeUnavailable(keeping shows: [EpisodeAutomationShow]) {
+        let keys = Set(shows.compactMap { DownloadItem.identity(for: $0.id) })
+        follows = follows.filter { keys.contains($0.key) }
+    }
 
     var valid: Bool {
         follows.allSatisfy { key, season in
@@ -83,6 +86,7 @@ struct EpisodeAutomationShow: Identifiable, Equatable, Sendable {
     let seasons: [Int]
     let scope: Int?
     let next: Video?
+    let downloaded: [Video]
     var filter: EpisodeAutomationRSS? { scope.flatMap { EpisodeAutomationRSS(name: name, season: $0) } }
 }
 
@@ -95,6 +99,7 @@ enum EpisodeAutomationPlanner {
         var titles: [String: (String, MediaType)] = [:]
         var seasons: [String: Set<Int>] = [:]
         var seen = Set<EpisodeAutomationKey>()
+        var downloaded = Set<EpisodeAutomationKey>()
         var finished = Set<String>()
         func add(_ id: String, _ type: String?, _ name: String, season: Int? = nil) {
             guard EpisodeAutomationKey.isSeries(id, type: type), !name.isEmpty else { return }
@@ -117,10 +122,22 @@ enum EpisodeAutomationPlanner {
                 seen.insert(key)
             }
         }
+        // Imported watch histories can be sparse. A viewer already at S3E8
+        // should not be sent back to an absent S1E1. A deliberately selected
+        // earlier season has its own independent progress.
+        var through: [String: [Int: Int]] = [:]
+        for key in seen {
+            let prior = through[key.show]?[key.season] ?? 0
+            through[key.show, default: [:]][key.season] = max(prior, key.episode)
+        }
         for item in downloads {
             guard let key = EpisodeAutomationKey(item) else { continue }
             add(key.show, item.mediaType, item.title, season: key.season)
             seen.insert(key)
+            if preferences.betterCopies, item.state == .completed, item.bytesReceived > 0,
+               let height = EpisodeAutomationSource.resolution(item.subtitle), height < 2160 {
+                downloaded.insert(key)
+            }
         }
         var result: [EpisodeAutomationShow] = []
         for (id, original) in titles {
@@ -131,24 +148,30 @@ enum EpisodeAutomationPlanner {
             }
             var choices = seasons[id] ?? []
             if let scope, scope > 0 { choices.insert(scope) }
+            let latestSeason = scope == 0 ? through[id]?.keys.max() : scope
+            let latestNumber = latestSeason.flatMap { through[id]?[$0] } ?? 0
             var next: Video?
+            var saved: [Video] = []
+            var included = Set<String>()
             for video in metadata?.videos ?? [] {
                 guard !video.id.isEmpty,
                       let key = EpisodeAutomationKey(id: id, type: original.1.rawValue,
                                                      season: video.season, episode: video.episode) else { continue }
-                choices.insert(key.season)
-                guard let scope, scope == 0 || scope == key.season, !seen.contains(key), !finished.contains(id),
-                      let date = LibraryReleaseDates.parse(video.released, calendar: calendar), date <= now else { continue }
                 let parsed = Video.parseID(video.id)
                 if let season = parsed.season, let episode = parsed.episode,
                    season != key.season || episode != key.episode { continue }
+                choices.insert(key.season)
+                if downloaded.contains(key), included.insert(video.id).inserted { saved.append(video) }
+                guard let scope, scope == 0 || scope == key.season, !seen.contains(key), !finished.contains(id),
+                      (key.season, key.episode) > (latestSeason ?? 0, latestNumber),
+                      let date = LibraryReleaseDates.parse(video.released, calendar: calendar), date <= now else { continue }
                 if let current = next, (current.season ?? 0, current.episode ?? 0) <= (key.season, key.episode) {
                     continue
                 }
                 next = video
             }
             result.append(.init(id: id, name: metadata?.name ?? original.0, type: metadata?.type ?? original.1,
-                                seasons: choices.sorted(), scope: scope, next: next))
+                                seasons: choices.sorted(), scope: scope, next: next, downloaded: saved))
         }
         return result.sorted {
             if ($0.scope == nil) != ($1.scope == nil) { return $0.scope != nil }

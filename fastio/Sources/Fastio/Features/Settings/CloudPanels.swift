@@ -41,7 +41,8 @@ struct CloudDoctor: View {
                 CloudFact(label: kind.provider.title, value: "\(kind.title) unavailable", symbol: "exclamationmark.triangle")
             }
             CloudFact(label: board.failures.isEmpty ? "Stored" : "Known",
-                      value: ["\(board.stored) items", board.storedSize.map(DownloadFormat.bytes)].compactMap { $0 }.joined(separator: " · "))
+                      value: [board.stored == 1 ? "1 item" : "\(board.stored) items", board.storedSize.map(DownloadFormat.bytes)]
+                        .compactMap { $0 }.joined(separator: " · "))
             if model.torbox {
                 if board.extras.transfersFailed {
                     CloudFact(label: "Transfers", value: "Unavailable", symbol: "exclamationmark.triangle")

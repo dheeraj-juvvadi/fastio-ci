@@ -31,7 +31,7 @@ final class EpisodeAutomationPlanTests: XCTestCase {
     func testHistoryOffersSeriesWithoutAutoFollowingMoviesOrEmptyRows() {
         var media = CloudProfileMedia()
         media.history = [
-            .init(id: "a", itemID: "alpha", mediaType: "tv", title: "Harbour", watched: true, season: 3, episode: 2),
+            .init(id: "a", itemID: "alpha", mediaType: "tv", title: "Harbour", season: 3, episode: 2, watched: true),
             .init(id: "b", itemID: "other", mediaType: "movie", title: "Film", watched: true),
             .init(id: "c", itemID: "blank", mediaType: "series", title: "Unstarted", season: 1, episode: 1)
         ]
@@ -117,5 +117,40 @@ final class EpisodeAutomationPlanTests: XCTestCase {
         XCTAssertNil(value.scope(for: "another"))
         value.follow(showID, season: nil)
         XCTAssertTrue(value.follows.isEmpty)
+    }
+
+    func testSparseHistoryDoesNotBackfillEarlierSeasonsUnlessSelected() throws {
+        var media = profile([video(1, 1), video(3, 1), video(3, 7), video(3, 9)])
+        media.history = [.init(id: "third", itemID: showID, mediaType: "series", title: "The Harbour",
+                               season: 3, episode: 8, watched: true)]
+        XCTAssertEqual(try plan(media, season: 0).next, video(3, 9))
+        XCTAssertEqual(try plan(media, season: 1).next, video(1, 1))
+    }
+
+    func testCheckSourcesUsesOnlyRealSavedEpisodeIDsAfterOptIn() throws {
+        let media = profile([video(2, 1), video(2, 3), video(2, 3), video(2, 4)])
+        let finished = EpisodeAutomationFixture.download()
+        var inProgress = EpisodeAutomationFixture.download(state: .queued)
+        inProgress.episode = 4
+        var unknown = EpisodeAutomationFixture.download()
+        unknown.episode = 19
+        var prefs = EpisodeAutomationPreferences()
+        let hidden = EpisodeAutomationPlanner.shows(media, downloads: [finished], preferences: prefs, now: now)
+        XCTAssertEqual(hidden.first?.downloaded, [])
+        prefs.betterCopies = true
+        let list = EpisodeAutomationPlanner.shows(media, downloads: [finished, inProgress, unknown],
+                                                  preferences: prefs, now: now)
+        XCTAssertEqual(list.first?.downloaded, [video(2, 3)])
+        XCTAssertNil(list.first?.scope)
+    }
+
+    func testRemovingUnavailableRulesLeavesTheRemainingShowUntouched() throws {
+        var prefs = EpisodeAutomationPreferences()
+        prefs.follow(showID, season: 2)
+        prefs.follow("no-longer-saved", season: 0)
+        let row = try plan(profile([video(2, 1)]), season: 2)
+        prefs.removeUnavailable(keeping: [row])
+        XCTAssertEqual(prefs.scope(for: showID), 2)
+        XCTAssertNil(prefs.scope(for: "no-longer-saved"))
     }
 }

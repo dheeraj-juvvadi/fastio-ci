@@ -58,7 +58,8 @@ struct EpisodeAutomationSource: Equatable, Sendable {
               stream.availability == .cached, stream.siloSelection == nil,
               let name = stream.behaviorHints?.filename,
               DebridFilePicker.isVideo(name), Self.matches(name, key: key),
-              let height = Self.resolution(stream.hintText), selection.includesForAutoplay(row),
+              let height = Self.resolution(name), Self.resolution(stream.hintText) == height,
+              selection.includesForAutoplay(row),
               stream.behaviorHints?.videoSize.map({ $0 > 0 }) ?? true else { return nil }
         self.key = key
         self.hash = hash
@@ -75,9 +76,43 @@ struct EpisodeAutomationCopy: Identifiable, Equatable, Sendable {
     let from: Int
     let source: EpisodeAutomationSource
     var detail: String { "\(id.code) · \(from)p → \(source.quality)p" }
+
+    /// Only annotate the new queue row. Retaining the catalogue key makes
+    /// future reviews compare against this copy too. Never duplicate the
+    /// original source URL, headers, partial file, playback state or locator.
+    func applyMetadata(to item: inout DownloadItem, downloads: [DownloadItem]) -> Bool {
+        guard item.id != original, item.state == .queued, item.bytesReceived == 0,
+              item.cloudFile?.kind == .torrent, item.cloudAccount?.isEmpty == false,
+              item.infoHash?.lowercased() == source.hash, item.sourceURL.isEmpty, item.requestHeaders.isEmpty,
+              let saved = downloads.first(where: { $0.id == original }), saved.state == .completed,
+              saved.fileName != item.fileName, EpisodeAutomationKey(saved) == id,
+              EpisodeAutomationSource.resolution(saved.subtitle) == from, source.quality > from,
+              !downloads.contains(where: { $0.state == .queued || $0.state == .downloading }) else { return false }
+        item.episodeUpgradeOf = saved.id
+        item.title = saved.title
+        item.subtitle = "\(id.code) · \(source.quality)p"
+        item.itemID = saved.itemID
+        item.mediaType = saved.mediaType
+        item.season = saved.season
+        item.episode = saved.episode
+        item.poster = saved.poster
+        return true
+    }
 }
 
 enum EpisodeAutomationQueue {
+    /// Re-evaluate both FIFO lanes every time the offline pump runs. A
+    /// cooldown, retry, playback pause or explicit resume may otherwise put
+    /// a previously approved copy ahead of a newer ordinary download.
+    static func nextQueued(in items: [DownloadItem]) -> DownloadItem? {
+        var firstCopy: DownloadItem?
+        for item in items where item.state == .queued {
+            if item.episodeUpgradeOf == nil { return item }
+            if firstCopy == nil { firstCopy = item }
+        }
+        return firstCopy
+    }
+
     /// Queue at most one improvement per episode. Highest resolution wins.
     /// A larger file, an unknown baseline or another encode at the same
     /// resolution can never make a copy eligible.
@@ -86,17 +121,26 @@ enum EpisodeAutomationQueue {
         guard enabled, !sources.isEmpty else { return [] }
         var completed: [EpisodeAutomationKey: (id: UUID, title: String, height: Int)] = [:]
         var blocked = Set<EpisodeAutomationKey>()
+        struct Member: Hashable {
+            let hash: String
+            let season: Int
+            let episode: Int
+        }
         var unassigned = Set<String>()
-        var existing: [EpisodeAutomationKey: Set<String>] = [:]
+        var existing = Set<Member>()
         for item in downloads {
             let hash = EpisodeAutomationSource.normalizedHash(item.infoHash)
             guard let key = EpisodeAutomationKey(item) else {
-                // The legacy cloud download path stores a hash and file id,
-                // but no catalogue id. Avoid re-offering this file on reload.
-                if let hash { unassigned.insert(hash) }
+                // Legacy Cloud rows have no catalogue identity. A standalone
+                // file tag identifies the member, not every episode in a pack.
+                if let hash {
+                    if let tag = DebridFilePicker.episodeTag(in: item.fileName), !tag.combined {
+                        existing.insert(Member(hash: hash, season: tag.season, episode: tag.episode))
+                    } else { unassigned.insert(hash) }
+                }
                 continue
             }
-            if let hash { existing[key, default: []].insert(hash) }
+            if let hash { existing.insert(Member(hash: hash, season: key.season, episode: key.episode)) }
             guard item.state == .completed, item.bytesReceived > 0,
                   item.bytesTotal.map({ $0 == item.bytesReceived }) ?? true,
                   let quality = EpisodeAutomationSource.resolution(item.subtitle) else {
@@ -110,7 +154,8 @@ enum EpisodeAutomationQueue {
         for source in sources {
             let key = source.key
             guard let old = completed[key], !blocked.contains(key),
-                  !unassigned.contains(source.hash), existing[key]?.contains(source.hash) != true,
+                  !unassigned.contains(source.hash),
+                  !existing.contains(Member(hash: source.hash, season: key.season, episode: key.episode)),
                   (0..<CacheKind.checkCached.ttl).contains(now.timeIntervalSince(source.checkedAt)),
                   source.quality > old.height else { continue }
             if let other = best[key]?.source {
@@ -142,8 +187,8 @@ enum EpisodeAutomationQueue {
             return .local
         }
         guard (0..<120).contains(now.timeIntervalSince(board.sampledAt)),
-              let capacity = board.slots.capacity, capacity > 0, board.extras.plan != nil,
-              board.extras.plan?.expiry.map({ $0 > now }) ?? true,
+              let capacity = board.slots.capacity, capacity > 0, let account = board.extras.plan,
+              let plan = account.plan, [1, 2, 3].contains(plan), account.expiry.map({ $0 > now }) ?? true,
               !board.slots.incomplete, board.extras.queueFailures.isEmpty, !board.extras.transfersFailed else {
             return .refresh
         }
@@ -178,6 +223,7 @@ enum EpisodeAutomationQueue {
                       EpisodeAutomationSource.matches(file.path ?? file.name, key: copy.id),
                       !file.infected, !file.isSample else { continue }
                 guard match == nil, copy.source.bytes.map({ $0 == size }) ?? true,
+                      EpisodeAutomationSource.matches(file.name, key: copy.id),
                       EpisodeAutomationSource.resolution(file.name) == copy.source.quality else { return nil }
                 match = File(jobID: job.id, fileID: file.id, bytes: size)
             }

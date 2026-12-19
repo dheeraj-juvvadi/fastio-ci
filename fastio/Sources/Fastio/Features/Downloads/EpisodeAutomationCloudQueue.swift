@@ -96,6 +96,10 @@ struct EpisodeAutomationCloudQueue: View {
     @MainActor private func check(_ copy: EpisodeAutomationCopy, approved: Approval? = nil) {
         guard checking == nil, let owner = currentOwner(), model.busy == nil, !model.loading,
               model.review == nil, model.confirmation == nil, approved == nil || approved?.owner == owner else { return }
+        if let until = model.cooldownUntil, until > Date() {
+            model.show("TorBox asked to wait. Review the copy after the cooldown.")
+            return
+        }
         let manager = DownloadManager.shared
         guard manager.profileID == owner.profile else { return }
         let board = model.board
@@ -108,6 +112,7 @@ struct EpisodeAutomationCloudQueue: View {
                 downloads: items, activeID: active, playing: playing, now: Date())
             guard !Task.isCancelled, currentOwner() == owner, manager.profileID == owner.profile else { return }
             guard model.board.sampledAt == board.sampledAt, !model.loading, model.busy == nil,
+                  model.cooldownUntil.map({ $0 <= Date() }) ?? true,
                   model.review == nil, model.confirmation == nil else {
                 model.show("Cloud changed. Review this copy again.")
                 return
@@ -135,7 +140,11 @@ struct EpisodeAutomationCloudQueue: View {
                     }
                     // Existing cloud downloads resolve a known locator only.
                     // The hash-only enqueue path can create a torrent.
-                    model.download(job, files: [member])
+                    guard let account = owner.account, account == model.scope.account(for: .torbox),
+                          job.item.hash?.lowercased() == copy.source.hash, job.item.canPlay(member) else { return }
+                    let added = manager.enqueueLibraryFiles(job.item, selected: [member.id], account: account,
+                                                           episodeCopy: copy)
+                    model.show(added == 1 ? "Added a separate copy to Downloads." : "No copy added. Review Downloads again.")
                     revision = UUID()
                 } else {
                     model.pick(job.id, reveal: true)

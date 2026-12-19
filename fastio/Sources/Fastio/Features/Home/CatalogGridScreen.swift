@@ -1,5 +1,51 @@
 import SwiftUI
 
+/// Keep the last offset for interrupted gestures as well as normal stops,
+/// without publishing frames to SwiftUI.
+@MainActor
+final class BrowseRowScrollMemory {
+    private var latest: CGFloat?
+    private var restored = false
+
+    nonisolated static func offset(_ y: CGFloat, top: CGFloat, bottom: CGFloat,
+                                   height: CGFloat, viewport: CGFloat) -> CGFloat {
+        max(0, min(y + top, height + top + bottom - viewport))
+    }
+
+    func observe(_ offset: CGFloat) {
+        guard offset.isFinite else { return }
+        latest = max(0, offset)
+    }
+
+    func save(to loader: CatalogGridLoader) {
+        if let latest { loader.scrollOffset = latest }
+        latest = nil
+        restored = false
+    }
+
+    func restore(from loader: CatalogGridLoader) -> CGFloat? {
+        guard !restored else { return nil }
+        restored = true
+        guard loader.scrollOffset > 0 else { return nil }
+        latest = loader.scrollOffset
+        return latest
+    }
+}
+
+extension HomeCatalogSection {
+    /// Resolve the current manifest for this exact grid, including transport
+    /// and required-extra changes. Avoid building every other shelf and title.
+    func current(in addons: [InstalledAddon]) -> HomeCatalogSection? {
+        guard let source = addons.first(where: { $0.enabled && $0.id == addon.id }),
+              id == "\(source.id.uuidString)/\(catalog.type)/\(catalog.id)",
+              catalog.type == "movie" || catalog.type == "series",
+              let updated = source.manifest?.catalogs.first(where: {
+                  $0.type == catalog.type && $0.id == catalog.id && source.isCatalogEnabled($0) && $0.canDiscover
+              }) else { return nil }
+        return HomeCatalogSection(id: id, title: title, addon: source, catalog: updated)
+    }
+}
+
 // MARK: - Grid screen
 //
 // "See all" destination: adaptive poster grid with skip-based pagination,
@@ -12,19 +58,16 @@ struct CatalogGridScreen: View {
 
     @ObservedObject var loader: CatalogGridLoader = CatalogGridLoader()
     @State private var scroll = ScrollPosition()
-    @State private var observedOffset: CGFloat?
+    @State private var scrollMemory = BrowseRowScrollMemory()
     @ObservedObject private var settings = Settings.shared
     @FocusState private var focusedCard: String?
     @Environment(\.dismiss) private var dismiss
-    @State private var width: CGFloat = 0
+    @Environment(\.artworkIsVisible) private var tabVisible
+    @Environment(\.screenIsActive) private var screenActive
+    @State private var compact = true
     @State private var gridWidth: CGFloat = 0
 
-    private var currentSection: HomeCatalogSection? {
-        HomeCatalogSection.sections(from: settings).first { $0.id == section.id }
-    }
-
     private var posterWidth: CGFloat { settings.posters.width }
-    private var visibleItems: [MediaItem] { loader.items.filter { settings.home.permits($0) } }
     private var columnCount: Int { max(1, Int((gridWidth + 18) / (posterWidth + 18))) }
     private var cardWidth: CGFloat {
         guard gridWidth > 0 else { return posterWidth }
@@ -35,40 +78,51 @@ struct CatalogGridScreen: View {
     }
 
     var body: some View {
+        let visible = tabVisible ?? screenActive
+        let currentSection = visible ? section.current(in: settings.addons) : nil
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
                 header
                 if loader.failed && loader.items.isEmpty {
-                    errorState
+                    errorState(currentSection)
                 } else if loader.items.isEmpty {
                     if loader.loading { shimmerGrid } else { emptyState }
                 } else {
-                    if visibleItems.isEmpty { emptyState } else { grid }
-                    footer
+                    let home = settings.home
+                    let now = Date()
+                    let items = home.hideUnreleased ? loader.items.filter { home.permits($0, now: now) } : loader.items
+                    if items.isEmpty { emptyState } else { grid(items) }
+                    // Keep the same scroll extent at the bottom during a tab switch.
+                    footer(visible ? currentSection : section)
+                        .disabled(!visible)
                 }
             }
             .padding(.leading, 24)
-            .padding(.trailing, width + 76 < 1280 ? 32 : 48)
+            .padding(.trailing, compact ? 32 : 48)
             .padding(.top, 36)
             .padding(.bottom, 44)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onGeometryChange(for: Bool.self) { $0.size.width + 76 < 1280 } action: { if compact != $0 { compact = $0 } }
         .scrollPosition($scroll)
-        .onScrollGeometryChange(for: CGFloat.self) { geometry in
-            max(0, geometry.contentOffset.y + geometry.contentInsets.top)
-        } action: { _, offset in observedOffset = offset }
-        .onDisappear {
-            if let observedOffset { loader.scrollOffset = observedOffset }
+        .onScrollGeometryChange(for: CGFloat?.self) { geometry in
+            guard visible else { return nil }
+            return BrowseRowScrollMemory.offset(geometry.contentOffset.y, top: geometry.contentInsets.top,
+                                                bottom: geometry.contentInsets.bottom, height: geometry.contentSize.height,
+                                                viewport: geometry.containerSize.height)
+        } action: { _, offset in
+            if let offset { scrollMemory.observe(offset) }
         }
+        .onDisappear { scrollMemory.save(to: loader) }
         .background(Theme.canvas)
         .artContext(false)
         .pushedScreenChrome()
         .onExitCommand { dismiss() }
-        .task(id: currentSection?.requestIdentity) {
+        .task(id: BrowseRowRequest(visible: visible, section: currentSection)) {
+            guard visible, !Task.isCancelled else { return }
             if let currentSection {
                 await loader.loadFirst(section: currentSection)
-                if !Task.isCancelled && loader.scrollOffset > 0 {
-                    scroll.scrollTo(y: loader.scrollOffset)
+                if !Task.isCancelled, let offset = scrollMemory.restore(from: loader) {
+                    scroll.scrollTo(y: offset)
                 }
             }
             else { loader.clear() }
@@ -82,38 +136,41 @@ struct CatalogGridScreen: View {
         }
     }
 
-    private var grid: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
-            ForEach(visibleItems) { item in
+    private func grid(_ items: [MediaItem]) -> some View {
+        let width = cardWidth
+        let columnsPerRow = columnCount
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
+            ForEach(items.enumerated(), id: \.element.id) { index, item in
                 HomePosterCard(
-                    item: item, width: cardWidth,
+                    item: item, width: width,
                     detailLine: homeFormatRelease(item.releaseInfo, year: item.year),
                     onOpenDetails: onOpenDetails, onPlay: onPlay,
                     rowFocus: $focusedCard, focusID: item.id
                 )
-                .onMoveCommand { direction in moveFocus(from: item, direction: direction) }
+                .onMoveCommand { direction in
+                    moveFocus(from: index, direction: direction, columns: columnsPerRow, items: items)
+                }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if gridWidth != $0 { gridWidth = $0 } }
     }
 
-    private func moveFocus(from item: MediaItem, direction: MoveCommandDirection) {
-        let items = visibleItems
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        let next: Int
+    private func moveFocus(from index: Int, direction: MoveCommandDirection, columns: Int, items: [MediaItem]) {
+        guard screenActive else { return }
+        let step: Int
         switch direction {
-        case .left: next = index - 1
-        case .right: next = index + 1
-        case .up: next = index - columnCount
-        case .down: next = index + columnCount
+        case .left: step = -1
+        case .right: step = 1
+        case .up: step = -columns
+        case .down: step = columns
         @unknown default: return
         }
-        guard items.indices.contains(next) else { return }
+        guard let next = BrowseRowItems.target(from: index, by: step, count: items.count) else { return }
         focusedCard = items[next].id
     }
 
     @ViewBuilder
-    private var footer: some View {
+    private func footer(_ currentSection: HomeCatalogSection?) -> some View {
         if let currentSection, currentSection.supportsSkip || !loader.reachedEnd {
             VStack(spacing: 10) {
                 if loader.loading {
@@ -156,7 +213,7 @@ struct CatalogGridScreen: View {
                 }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if gridWidth != $0 { gridWidth = $0 } }
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Loading catalog")
@@ -169,7 +226,7 @@ struct CatalogGridScreen: View {
             .padding(.vertical, 40)
     }
 
-    private var errorState: some View {
+    private func errorState(_ currentSection: HomeCatalogSection?) -> some View {
         DiscoverEmptyCard(title: "Couldn't load this catalog.",
                           message: "Try again to load titles from \(section.addon.name).",
                           actionLabel: "Retry",

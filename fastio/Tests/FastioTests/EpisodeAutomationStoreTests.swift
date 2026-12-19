@@ -4,9 +4,14 @@ import XCTest
 private actor EpisodeAutomationFacts {
     private var entries: [String: CachedEntry] = [:]
     private(set) var reads = 0
+    private var nextRead: (@Sendable () async -> Void)?
+    func beforeNextRead(_ action: @escaping @Sendable () async -> Void) { nextRead = action }
     func write(_ value: CachedEntry?, for hash: String) { entries[hash] = value }
-    func read(_ hash: String) -> CachedEntry? {
+    func read(_ hash: String) async -> CachedEntry? {
         reads += 1
+        let action = nextRead
+        nextRead = nil
+        await action?()
         return entries[hash]
     }
 }
@@ -200,5 +205,35 @@ final class EpisodeAutomationStoreTests: XCTestCase {
         let stale = await store.review(copy, scope: F.scope(), board: board, downloads: [saved],
                                        activeID: nil, playing: false, now: F.now)
         XCTAssertEqual(stale, .stale)
+    }
+
+    func testOlderCacheLookupCannotOverwriteNewerSettledDiscovery() async throws {
+        try await enable()
+        let memory = try XCTUnwrap(store)
+        await facts.beforeNextRead {
+            _ = await memory.observe(key: F.key, rows: [], verified: [:], scope: F.scope(), now: F.now)
+        }
+        let published = await receive()
+        let result = await copies()
+        XCTAssertFalse(published)
+        XCTAssertTrue(result.isEmpty)
+    }
+
+    func testOptOutDuringFinalEvidenceReadInvalidatesApproval() async throws {
+        try await enable()
+        await receive()
+        let saved = F.download()
+        let pending = await copies(downloads: [saved])
+        let choice = try XCTUnwrap(pending.first)
+        let memory = try XCTUnwrap(store)
+        let on = try await memory.preferences(F.profile)
+        await facts.beforeNextRead {
+            try? await memory.save(.init(), replacing: on, profile: F.profile)
+        }
+        let review = await memory.review(choice, scope: F.scope(), board: F.board([F.cloud()]),
+                                         downloads: [saved], activeID: nil, playing: false, now: F.now)
+        XCTAssertEqual(review, .stale)
+        let after = try await memory.preferences(F.profile)
+        XCTAssertFalse(after.betterCopies)
     }
 }

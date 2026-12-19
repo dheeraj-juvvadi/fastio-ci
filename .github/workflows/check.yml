@@ -85,14 +85,32 @@ jobs:
           ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=size=160x90:duration=12:rate=12' \
             -an -c:v libx264 -threads 1 -pix_fmt yuv420p -movflags +faststart "$movie"
           echo "FASTIO_NATIVE_AV_FIXTURE=$movie" >> "$GITHUB_ENV"
-      - name: Run the macOS tests
+      - name: Run the changed Mac suites first
+        id: features
+        timeout-minutes: 12
+        env:
+          NSUnbufferedIO: 'YES'
         run: |
           set -euo pipefail
-          swift test --package-path fastio --skip-build -j 3 2>&1 | tee "$RUNNER_TEMP/fastio-test.log"
+          focus='BrowseRowPerformance|CloudV2|DetailsCodex|EpisodeAutomation|ForYouSpotlight|ForYouAvailability|GalleryTrack|HomeHeroStyle|HomeSettingsIntegration|LibraryPosterWall|LiveTVStartup|ProfilePicker|RecsCodex|ScrobbleCodex|SeekAudio|SpotlightBridgeIntegration'
+          echo "FOCUS=$focus" >> "$GITHUB_ENV"
+          swift test --package-path fastio --skip-build -j 3 --filter "$focus" 2>&1 | tee "$RUNNER_TEMP/fastio-focus.log"
+      - name: Run the remaining macOS tests
+        if: always() && !cancelled() && steps.features.outcome != 'skipped'
+        timeout-minutes: 20
+        env:
+          NSUnbufferedIO: 'YES'
+        run: |
+          set -euo pipefail
+          swift test --package-path fastio --skip-build -j 3 --skip "$FOCUS" 2>&1 | tee "$RUNNER_TEMP/fastio-test.log"
       - name: Summarize test results
         if: always()
         run: |
-          if [[ -f "$RUNNER_TEMP/fastio-test.log" ]]; then
-            grep -E 'Executed [0-9]+ tests?,|Test run with [0-9]+ tests?' "$RUNNER_TEMP/fastio-test.log" \
-              | tail -3 >> "$GITHUB_STEP_SUMMARY" || true
-          fi
+          for suite in focus test; do
+            file="$RUNNER_TEMP/fastio-$suite.log"
+            if [[ -f "$file" ]]; then
+              echo "### $suite" >> "$GITHUB_STEP_SUMMARY"
+              grep -E 'Executed [0-9]+ tests?,|Test run with [0-9]+ tests?' "$file" \
+                | tail -3 >> "$GITHUB_STEP_SUMMARY" || true
+            fi
+          done

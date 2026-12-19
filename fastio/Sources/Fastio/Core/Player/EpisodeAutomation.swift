@@ -169,12 +169,12 @@ enum EpisodeAutomationReview: Equatable, Sendable {
 
     /// One handoff from StreamsLoader after its final cache-enriched publish.
     /// Snapshot and isolated harnesses never touch application services here.
-    static func observe(target: DetailSourceTarget, rows: [ScoredStream], verified: [String: Bool] = [:],
+    static func observe(target: DetailSourceTarget, rows: [ScoredStream], verified: [String: Bool],
                         settings: Settings) {
-        guard !SnapshotHarness.isActive, !IsolatedRun.isActive, settings === Settings.shared,
+        guard !SnapshotHarness.isActive, !IsolatedRun.isActive,
               let key = EpisodeAutomationKey(id: target.title, type: target.type.rawValue,
                                              season: target.season, episode: target.episode),
-              let video = target.videoID, !video.isEmpty,
+              let video = target.videoID, !video.isEmpty, settings === Settings.shared,
               let scope = EpisodeAutomationScope.current(settings), scope.profile == target.profile,
               scope.account != nil else { return }
         let parsed = Video.parseID(video)

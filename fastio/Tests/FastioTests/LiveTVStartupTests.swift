@@ -6,10 +6,11 @@ import XCTest
 
 struct LiveTVRulerLayoutTests {
     @Test(arguments: [CGFloat(436), 1_044])
-    func `the 9.12 pm clock keeps clear of adjacent half hour labels`(width: CGFloat) {
+    func `the PM clock keeps clear of adjacent half hour labels`(width: CGFloat) {
         let nowX = (width * 42 / 180).rounded()
         var layout = LiveTVRulerLayout(width: width, nowX: nowX, nowWidth: 48)
-        #expect(layout.now == (nowX - 24)...(nowX + 24))
+        let expected = (nowX - 24)...(nowX + 24)
+        #expect(layout.now == expected)
         let visible = (0..<6).filter { slot in
             layout.placeTick(at: CGFloat(slot) * width / 6, labelWidth: slot < 3 ? 48 : 55)
         }
@@ -20,8 +21,8 @@ struct LiveTVRulerLayoutTests {
         var compact = LiveTVRulerLayout(width: 1_044, nowX: 244, nowWidth: 34)
         let fits = compact.placeTick(at: 174, labelWidth: 34)
         #expect(fits)
-        #expect(LiveTVRulerLayout(width: 360, nowX: 5, nowWidth: 50).now == 0...50)
-        #expect(LiveTVRulerLayout(width: 360, nowX: 358, nowWidth: 50).now == 310...360)
+        #expect(LiveTVRulerLayout(width: 360, nowX: 5, nowWidth: 50).now == (0...50))
+        #expect(LiveTVRulerLayout(width: 360, nowX: 358, nowWidth: 50).now == (310...360))
         var shifted = LiveTVRulerLayout(width: 300, nowX: nil, nowWidth: 0)
         let visible = (0..<6).filter { slot in
             shifted.placeTick(at: CGFloat(slot) * 50, labelWidth: 54)
@@ -31,11 +32,11 @@ struct LiveTVRulerLayoutTests {
 }
 
 struct LiveTVProgrammeStripTests {
-    @Test func `the current underline ends at the ruler and stays inside a clipped programme`() {
+    @Test func `the current underline ends at the ruler and stays inside a clipped programme`() throws {
         let start = Date(timeIntervalSinceReferenceDate: 0)
         let window = LiveTVGuideWindow(start: start)
         let programme = IPTVProgramme(title: "Dune", start: start.addingTimeInterval(-1800), stop: start.addingTimeInterval(7800))
-        let cell = window.cells([programme], width: 900)[0]
+        let cell = try #require(window.cells([programme], width: 900).first)
         #expect(cell.frame == CGRect(x: 2, y: 4, width: 646, height: 36))
         let nowX = window.x(start.addingTimeInterval(2523), width: 900)
         #expect(cell.frame.minX + cell.progressWidth(nowX: nowX) == nowX.rounded())

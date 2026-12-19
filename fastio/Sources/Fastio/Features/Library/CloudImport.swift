@@ -15,7 +15,7 @@ struct CloudImport: Identifiable, Sendable {
         case torrentLink = "Choose the .torrent file itself or paste its magnet."
         case unreadable = "Couldn’t read this file. Choose it again."
         case malformed = "The file contents don’t match its extension."
-        case large = "Choose files up to 8 MB each, 16 MB in total."
+        case large = "Choose files up to 8 MiB each, 16 MiB in total."
         case tooMany = "Review up to 12 items at a time."
         case duplicate = "This item is already on the list."
         case privateLink = "Remove credentials or private addresses from the link."
@@ -40,6 +40,18 @@ struct CloudImport: Identifiable, Sendable {
         case .nzb: return "NZB file"
         case .nzbLink: return "NZB link"
         case .web: return "Web download"
+        }
+    }
+
+    /// Distinguish same-host links in a batch, without exposing the query,
+    /// credentials, or private parent directories in the confirmation list.
+    var previewTitle: String {
+        switch payload {
+        case .nzbLink(let raw), .web(let raw):
+            guard let url = URL(string: raw), !url.pathExtension.isEmpty,
+                  !url.lastPathComponent.isEmpty else { return title }
+            return title + " · " + DownloadFormat.sanitized(url.lastPathComponent)
+        default: return title
         }
     }
 

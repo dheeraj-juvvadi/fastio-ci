@@ -5,15 +5,15 @@ import XCTest
 
 final class SeekAudioTests: XCTestCase {
     private let proxy = URL(string: "http://127.0.0.1:49151/stream")!
-    private let hash = String(repeating: "a", count: 40)
+    private let fixtureHash = String(repeating: "a", count: 40)
 
     func testOnlyVerifiedSourcesAndInteriorWindowsQualify() throws {
         let external = try XCTUnwrap(URL(string: "https://fixture.invalid/stream"))
         XCTAssertNil(SeekAudioInput(url: external, cacheKey: nil))
-        for key in ["-/-/99999", "\(hash)/-/-", "\(hash)/-/-5", "https://fixture.invalid/path"] {
+        for key in ["-/-/99999", "\(fixtureHash)/-/-", "\(fixtureHash)/-/-5", "https://fixture.invalid/path"] {
             XCTAssertNil(SeekAudioInput(url: external, cacheKey: key))
         }
-        let source = try XCTUnwrap(SeekAudioInput(url: external, cacheKey: "\(hash)/2/99999"))
+        let source = try XCTUnwrap(SeekAudioInput(url: external, cacheKey: "\(fixtureHash)/2/99999"))
         XCTAssertNil(source.file)
         func window(_ from: Double, _ to: Double, track: String = "2") -> SeekAudioWindow? {
             SeekAudioWindow(from: from, to: to, duration: 600, input: source, audio: track)
@@ -105,7 +105,7 @@ final class SeekAudioTests: XCTestCase {
     func testEveryReadUsesResidentBytesAndNeverRetriesAMiss() async throws {
         let fixture = try self.fixture()
         let proxy = self.proxy
-        let key = "\(hash)/1/\(fixture.count)"
+        let key = "\(fixtureHash)/1/\(fixture.count)"
         let input = try XCTUnwrap(SeekAudioInput(url: proxy, cacheKey: key))
         let access = SeekAudioCacheAccess(status: { observed in
             observed == key ? (49151, 20) : nil
@@ -159,7 +159,7 @@ final class SeekAudioTests: XCTestCase {
     }
 
     func testMissingOrMismatchedDaemonCannotStartOrReadBytes() async throws {
-        let key = "\(hash)/2/12345"
+        let key = "\(fixtureHash)/2/12345"
         let input = try XCTUnwrap(SeekAudioInput(url: proxy, cacheKey: key))
         let daemon = NvpDaemonClient.shared
         let pid = await daemon.testProcessPID()

@@ -27,6 +27,8 @@ struct DownloadItem: Codable, Identifiable, Equatable, Sendable {
     /// Lets a reselected identical link resume without persisting its token.
     var cloudAccount: String?
     var cloudFile: LibraryCloudLocator?
+    /// Only a user-approved separate upgrade carries the original download's ID.
+    var episodeUpgradeOf: UUID?
     var canResolveAgain: Bool { infoHash != nil || cloudFile != nil }
     var mintedAccount: String?
     var sourceIdentity: String?
@@ -57,7 +59,7 @@ struct DownloadItem: Codable, Identifiable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, subtitle, poster, itemID, mediaType, season, episode
-        case cloudFile
+        case cloudFile, episodeUpgradeOf
         case fileName, infoHash, fileIdx, sizeBytes, torrentID, fileID, sourceIdentity, cloudAccount, mintedAccount
         case bytesReceived, bytesTotal, state, error, createdAt, updatedAt
     }
@@ -106,6 +108,7 @@ struct DownloadItem: Codable, Identifiable, Equatable, Sendable {
         sourceURL = ""
         mintedAccount = try c.decodeIfPresent(String.self, forKey: .mintedAccount)
         cloudFile = try c.decodeIfPresent(LibraryCloudLocator.self, forKey: .cloudFile)
+        episodeUpgradeOf = try c.decodeIfPresent(UUID.self, forKey: .episodeUpgradeOf)
         cloudAccount = try c.decodeIfPresent(String.self, forKey: .cloudAccount)
         sourceIdentity = try c.decodeIfPresent(String.self, forKey: .sourceIdentity)
         itemID = try c.decodeIfPresent(String.self, forKey: .itemID)
@@ -144,6 +147,7 @@ struct DownloadItem: Codable, Identifiable, Equatable, Sendable {
         try c.encode(fileName, forKey: .fileName)
         try c.encodeIfPresent(mintedAccount, forKey: .mintedAccount)
         try c.encodeIfPresent(cloudFile, forKey: .cloudFile)
+        try c.encodeIfPresent(episodeUpgradeOf, forKey: .episodeUpgradeOf)
         try c.encodeIfPresent(cloudAccount, forKey: .cloudAccount)
         try c.encodeIfPresent(sourceIdentity, forKey: .sourceIdentity)
         try c.encodeIfPresent(infoHash, forKey: .infoHash)

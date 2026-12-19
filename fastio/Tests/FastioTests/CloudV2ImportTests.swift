@@ -24,6 +24,7 @@ final class CloudV2ImportTests: XCTestCase {
         """)
         XCTAssertEqual(batch.entries.map(\.label), ["Magnet", "NZB link", "Web download"])
         XCTAssertEqual(batch.entries.map(\.title), ["Harbour 2023", "files.example", "files.example"])
+        XCTAssertEqual(batch.entries.map(\.previewTitle), ["Harbour 2023", "files.example · pack.nzb", "files.example · movie.mp4"])
         XCTAssertTrue(batch.issues.contains(.duplicate))
         XCTAssertTrue(batch.issues.contains(.invalid))
         XCTAssertFalse(batch.entries.contains { $0.id.contains("private") || $0.title.contains("private") })

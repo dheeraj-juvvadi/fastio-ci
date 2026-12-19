@@ -3,11 +3,11 @@ import SwiftUI
 @testable import Fastio
 
 final class LibraryPosterWallTests: XCTestCase {
-    private let movie = LibraryItem(id: "tmdb:693134", type: "movie", name: "Dune: Part Two",
+    private let movie = Fastio.LibraryItem(id: "tmdb:693134", type: "movie", name: "Dune: Part Two",
                                     releaseInfo: "2024-03-01", genres: ["Science Fiction"], listKeys: ["saved"])
-    private let show = LibraryItem(id: "tmdb:95396", type: "series", name: "Severance")
+    private let show = Fastio.LibraryItem(id: "tmdb:95396", type: "series", name: "Severance")
 
-    private func progress(_ item: LibraryItem, minutes: Double = 72, duration: Double = 167) -> WatchHistoryEntry {
+    private func progress(_ item: Fastio.LibraryItem, minutes: Double = 72, duration: Double = 167) -> WatchHistoryEntry {
         WatchHistoryEntry(id: item.id, itemID: item.id, mediaType: item.type, title: item.name,
                           positionSeconds: minutes * 60, durationSeconds: duration * 60)
     }
@@ -58,7 +58,7 @@ final class LibraryPosterWallTests: XCTestCase {
         entry.remoteProgressPercent = 23
         let remote = LibraryPlaybackIndex(entries: [entry])
         XCTAssertEqual(remote.caption(for: movie.mediaItem, metadata: nil, saved: false), "23%")
-        let other = LibraryItem(id: movie.id, type: "series", name: "Different title")
+        let other = Fastio.LibraryItem(id: movie.id, type: "series", name: "Different title")
         XCTAssertNil(index.resume(other.mediaItem))
         XCTAssertEqual(index.caption(for: other.mediaItem, metadata: nil, saved: true), "Watchlist")
     }
@@ -117,7 +117,7 @@ final class LibraryPosterWallTests: XCTestCase {
     }
 
     func testProgressDoesNotDisappearAfterTwentyTitlesOrReturnAfterDismissal() {
-        let movies = (0..<34).map { LibraryItem(id: "tt\($0)", type: "movie", name: "Title \($0)") }
+        let movies = (0..<34).map { Fastio.LibraryItem(id: "tt\($0)", type: "movie", name: "Title \($0)") }
         let entries = movies.map { progress($0) }
         var preferences = HomePreferences()
         preferences.dismissedEntries[entries[0].id] = entries[0].updatedAt

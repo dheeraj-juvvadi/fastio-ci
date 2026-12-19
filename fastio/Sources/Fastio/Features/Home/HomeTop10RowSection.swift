@@ -19,7 +19,7 @@ struct HomeTop10RowSection: View {
             HomeHorizontalRow(id: identity,
                               itemIDs: items.prefix(10).map { "\(identity)/\($0.id)" },
                               sectionPadding: sectionPadding, spacing: 22, rowFocus: rowFocus) { focus in
-                    ForEach(Array(items.prefix(10).enumerated()), id: \.element.id) { offset, item in
+                    ForEach(items.prefix(10).enumerated(), id: \.element.id) { offset, item in
                         Top10Item(rank: offset + 1, item: item, onOpenDetails: onOpenDetails,
                                   onPlay: onPlay, rowFocus: focus, focusID: "\(identity)/\(item.id)")
                             .id("\(identity)/\(item.id)")
@@ -110,7 +110,7 @@ private struct Top10Item: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .focused(rowFocus, equals: focusID)
-        .onHover { hovering = $0 }
+        .onHover { if hovering != $0 { hovering = $0 } }
         .onKeyPress(.return) { onOpenDetails?(item); return .handled }
         .onKeyPress(.space) { (onPlay ?? onOpenDetails)?(item); return .handled }
         .contextMenu {
@@ -131,17 +131,21 @@ private struct Top10Item: View {
 private struct Top10Numeral: NSViewRepresentable {
     let rank: Int
 
-    static func measure(_ rank: Int) -> CGSize {
-        let text = "\(rank)" as NSString
-        return text.size(withAttributes: [.font: font, .kern: -9.28])
+    // These ten labels use a fixed font and kerning at every window size.
+    private static let sizes: [CGSize] = (1...10).map { rank in
+        ("\(rank)" as NSString).size(withAttributes: [.font: font, .kern: -9.28])
     }
 
-    private static var font: NSFont {
+    static func measure(_ rank: Int) -> CGSize {
+        sizes[rank - 1]
+    }
+
+    private static let font: NSFont = {
         let base = NSFont(name: JBSWeight.bold.postScriptName, size: 232)
             ?? .systemFont(ofSize: 232, weight: .bold)
         let size = 225 * 0.75 / max(base.capHeight, 1) * base.pointSize
         return NSFont(name: base.fontName, size: size) ?? .systemFont(ofSize: size, weight: .bold)
-    }
+    }()
 
     func makeNSView(context: Context) -> NumeralView {
         let view = NumeralView()
@@ -150,6 +154,7 @@ private struct Top10Numeral: NSViewRepresentable {
     }
 
     func updateNSView(_ view: NumeralView, context: Context) {
+        guard view.rank != rank else { return }
         view.rank = rank
         view.needsDisplay = true
     }

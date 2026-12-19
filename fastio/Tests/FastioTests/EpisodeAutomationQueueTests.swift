@@ -105,6 +105,9 @@ final class EpisodeAutomationQueueTests: XCTestCase {
         var missing = F.row()
         missing.stream.behaviorHints?.filename = nil
         XCTAssertNil(F.source(missing))
+        var displayOnly = F.row(filename: "Harbour.S02E03.mkv")
+        displayOnly.stream.name = "2160p"
+        XCTAssertNil(F.source(displayOnly))
     }
 
     func testCurrentProfileSourceRestrictionsApplyToReview() {
@@ -183,5 +186,96 @@ final class EpisodeAutomationQueueTests: XCTestCase {
         cloudFile.season = nil
         cloudFile.episode = nil
         XCTAssertTrue(copies([source], [F.download(), cloudFile]).isEmpty)
+    }
+
+    func testSavingOneMemberDoesNotSuppressAnotherEpisodeInTheSamePack() throws {
+        let source = try XCTUnwrap(F.source())
+        var legacy = F.download(hash: F.candidateHash)
+        legacy.itemID = nil
+        legacy.season = nil
+        legacy.episode = nil
+        legacy.fileName = "The.Harbour.S02E04.1080p.mkv"
+        XCTAssertEqual(copies([source], [F.download(), legacy]).count, 1)
+        legacy.fileName = "The.Harbour.S02E03.1080p.mkv"
+        XCTAssertTrue(copies([source], [F.download(), legacy]).isEmpty)
+        legacy.fileName = "Unknown.mkv"
+        XCTAssertTrue(copies([source], [F.download(), legacy]).isEmpty)
+    }
+
+    func testConfirmedSeparateFileKeepsLocatorAndBecomesTheNextQualityBaseline() throws {
+        let hd = try XCTUnwrap(F.source())
+        let high = try XCTUnwrap(F.source(F.row(hash: String(repeating: "d", count: 40), filename: "Harbour.S02E03.2160p.mkv")))
+        var original = F.download()
+        original.sourceURL = "https://invalid.test/do-not-transfer"
+        original.requestHeaders = ["X-Fixture": "private"]
+        let before = original
+        let queue = copies([hd, high], [original])
+        let copy = try XCTUnwrap(queue.first)
+        var file = DownloadItem(title: "provider", fileName: "Harbour.S02E03.2160p.mkv", infoHash: high.hash)
+        let locator = LibraryCloudLocator(kind: .torrent, item: "21", file: "8")
+        file.cloudFile = locator
+        file.cloudAccount = "local-test"
+        XCTAssertTrue(copy.applyMetadata(to: &file, downloads: [original]))
+        XCTAssertEqual(original, before)
+        XCTAssertNotEqual(original.id, file.id)
+        XCTAssertNotEqual(original.fileName, file.fileName)
+        XCTAssertEqual(EpisodeAutomationKey(file), F.key)
+        XCTAssertEqual(file.cloudFile, locator)
+        XCTAssertEqual(file.episodeUpgradeOf, original.id)
+        XCTAssertEqual(file.subtitle, "S02E03 · 2160p")
+        XCTAssertEqual(file.sourceURL, "")
+        XCTAssertTrue(file.requestHeaders.isEmpty)
+        XCTAssertTrue(copies([hd, high], [original, file]).isEmpty)
+        file.state = .completed
+        file.bytesReceived = 2000
+        file.bytesTotal = 2000
+        XCTAssertTrue(copies([hd], [original, file]).isEmpty)
+    }
+
+    func testHandoffRejectsStaleOriginalCollisionWrongHashOrInterveningDownload() throws {
+        let source = try XCTUnwrap(F.source())
+        let original = F.download()
+        let proposal = try XCTUnwrap(copies([source], [original]).first)
+        var file = DownloadItem(title: "provider", fileName: F.name, infoHash: source.hash)
+        file.cloudFile = LibraryCloudLocator(kind: .torrent, item: "11", file: "8")
+        file.cloudAccount = "local-test"
+        XCTAssertFalse(proposal.applyMetadata(to: &file, downloads: []))
+        XCTAssertFalse(proposal.applyMetadata(to: &file, downloads: [original, F.download(state: .queued)]))
+        file.infoHash = F.originalHash
+        XCTAssertFalse(proposal.applyMetadata(to: &file, downloads: [original]))
+        file.infoHash = source.hash
+        file.fileName = original.fileName
+        XCTAssertFalse(proposal.applyMetadata(to: &file, downloads: [original]))
+        XCTAssertNil(file.itemID)
+    }
+
+    func testRegularDownloadsAlwaysOvertakeQueuedCopiesAndBothLanesKeepFIFOOrder() {
+        var upgrade = F.download(state: .queued)
+        upgrade.episodeUpgradeOf = UUID()
+        var secondCopy = F.download(state: .queued)
+        secondCopy.episodeUpgradeOf = UUID()
+        var ordinary = F.download(state: .queued)
+        let second = F.download(state: .queued)
+        // An ordinary download of an already-owned cloud file is still ordinary.
+        ordinary.cloudFile = LibraryCloudLocator(kind: .torrent, item: "12", file: "1")
+        let items = [F.download(), upgrade, ordinary, secondCopy, second]
+        XCTAssertEqual(EpisodeAutomationQueue.nextQueued(in: items)?.id, ordinary.id)
+        ordinary.state = .paused
+        XCTAssertEqual(EpisodeAutomationQueue.nextQueued(in: [upgrade, ordinary, second])?.id, second.id)
+        XCTAssertEqual(EpisodeAutomationQueue.nextQueued(in: [ordinary, upgrade, secondCopy])?.id, upgrade.id)
+        XCTAssertNil(EpisodeAutomationQueue.nextQueued(in: [ordinary, F.download(), F.download(state: .failed)]))
+    }
+
+    func testPrioritySurvivesPersistenceAndMissingLegacyMarkerDecodesAsNormal() throws {
+        var copy = F.download(state: .queued)
+        copy.episodeUpgradeOf = UUID()
+        let normal = F.download(state: .queued)
+        let legacy = try JSONEncoder().encode(normal)
+        XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains("episodeUpgradeOf"))
+        XCTAssertNil(try JSONDecoder().decode(DownloadItem.self, from: legacy).episodeUpgradeOf)
+        let payload = try JSONEncoder().encode([copy, normal])
+        let restored = try JSONDecoder().decode([DownloadItem].self, from: payload)
+        XCTAssertEqual(restored.first?.episodeUpgradeOf, copy.episodeUpgradeOf)
+        XCTAssertEqual(EpisodeAutomationQueue.nextQueued(in: restored)?.id, normal.id)
     }
 }

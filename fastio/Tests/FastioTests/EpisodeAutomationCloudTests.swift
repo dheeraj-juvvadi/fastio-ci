@@ -3,7 +3,7 @@ import XCTest
 
 final class EpisodeAutomationCloudTests: XCTestCase {
     private typealias F = EpisodeAutomationFixture
-    private func copy() throws -> EpisodeAutomationCopy {
+    private func fixtureCopy() throws -> EpisodeAutomationCopy {
         let source = try XCTUnwrap(F.source())
         return try XCTUnwrap(EpisodeAutomationQueue.copies(downloads: [F.download()], sources: [source],
                                                           enabled: true, now: F.now).first)
@@ -26,6 +26,7 @@ final class EpisodeAutomationCloudTests: XCTestCase {
         XCTAssertEqual(hold(board, offset: 120), .refresh)
         XCTAssertEqual(hold(board, offset: -1), .refresh)
         XCTAssertEqual(hold(F.board(plan: nil)), .refresh)
+        XCTAssertEqual(hold(F.board(plan: 0)), .refresh)
         XCTAssertEqual(hold(F.board(failures: [.web])), .refresh)
     }
 
@@ -62,7 +63,7 @@ final class EpisodeAutomationCloudTests: XCTestCase {
     func testMatchingReadyProviderFileUsesItsIDAndLeavesProviderCountsUntouched() throws {
         let cloud = F.cloud()
         let board = F.board([cloud])
-        let file = try XCTUnwrap(EpisodeAutomationQueue.ownedFile(try copy(), board: board, now: F.now))
+        let file = try XCTUnwrap(EpisodeAutomationQueue.ownedFile(try fixtureCopy(), board: board, now: F.now))
         XCTAssertEqual(file.jobID, cloud.id)
         XCTAssertEqual(file.fileID, "id:9") // The addon's index is 72.
         XCTAssertEqual(file.bytes, 2000)
@@ -72,7 +73,7 @@ final class EpisodeAutomationCloudTests: XCTestCase {
     }
 
     func testAbsentUnaddressableWrongOrAmbiguousCloudFileNeverFallsBackToMagnet() throws {
-        let target = try copy()
+        let target = try fixtureCopy()
         XCTAssertNil(EpisodeAutomationQueue.ownedFile(target, board: F.board(), now: F.now))
         let invalid = [
             F.cloud(id: "0"), F.cloud(fileID: "-1"), F.cloud(fileID: "opaque"),
@@ -88,7 +89,7 @@ final class EpisodeAutomationCloudTests: XCTestCase {
     }
 
     func testAirlockedInfectedEvictedExpiredAndWrongHashAreNeverHandedOff() throws {
-        let target = try copy()
+        let target = try fixtureCopy()
         func match(_ item: LibraryCloudItem) -> EpisodeAutomationQueue.File? {
             EpisodeAutomationQueue.ownedFile(target, board: F.board([item]), now: F.now)
         }
@@ -110,5 +111,14 @@ final class EpisodeAutomationCloudTests: XCTestCase {
         let infectedItem = LibraryCloudItem(kind: .torrent, providerID: "23", name: item.name, status: "cached",
                                     ready: true, files: [infected], hash: F.candidateHash)
         XCTAssertNil(match(infectedItem))
+    }
+
+    func testConflictingFilePathAndNameCannotIdentifyTheEpisode() throws {
+        let target = try fixtureCopy()
+        let member = LibraryCloudFile(providerID: "9", name: "Harbour.S02E04.1080p.mkv", size: 2000,
+                                      mime: "video/x-matroska", path: "Season 02/Harbour.S02E03.1080p.mkv")
+        let cloud = LibraryCloudItem(kind: .torrent, providerID: "23", name: "Harbour", status: "cached",
+                                     ready: true, files: [member], hash: F.candidateHash)
+        XCTAssertNil(EpisodeAutomationQueue.ownedFile(target, board: F.board([cloud]), now: F.now))
     }
 }

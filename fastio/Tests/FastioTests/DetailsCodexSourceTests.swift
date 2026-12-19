@@ -74,8 +74,9 @@ final class DetailsCodexSourceTests: XCTestCase {
 
     func testLargeBatchCapAndAllSourcesHaveNoDuplicateBestRow() {
         let files = (0..<157).map { row($0, "Dune.Part.Two.2024.2160p.BDRemux.HEVC.\($0).mkv") }
-        var query = request()
-        query.displaySelection.resultLimit = 100
+        var preferences = StreamSelectionSettings()
+        preferences.resultLimit = 100
+        var query = request(preferences)
         let limited = DetailSourceProjection(files, query: query)
         XCTAssertEqual(limited.total, 100)
         XCTAssertEqual(limited.hidden, 57)

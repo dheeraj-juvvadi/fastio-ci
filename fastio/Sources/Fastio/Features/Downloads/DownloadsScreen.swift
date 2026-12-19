@@ -145,7 +145,11 @@ struct DownloadsScreen: View {
     }
 
     private var inProgress: [DownloadItem] {
-        manager.items.filter { $0.state != .completed }.sorted { $0.createdAt > $1.createdAt }
+        manager.items.filter { $0.state != .completed }.sorted {
+            let left = $0.state == .queued && $0.episodeUpgradeOf != nil
+            let right = $1.state == .queued && $1.episodeUpgradeOf != nil
+            return left == right ? $0.createdAt > $1.createdAt : !left
+        }
     }
 
     private var completed: [DownloadItem] {
@@ -584,7 +588,9 @@ private extension DownloadRow {
 
     var progressCaption: String {
         switch item.state {
-        case .queued: return item.error ?? "Queued · waiting for the current download"
+        case .queued:
+            if let error = item.error { return error }
+            return item.episodeUpgradeOf == nil ? "Queued · waiting for the current download" : "Queued · after regular downloads"
         case .paused: return "Paused · \(DownloadFormat.bytes(receivedBytes)) saved"
         case .failed: return "Failed · Retry"
         case .completed: return "On this Mac"

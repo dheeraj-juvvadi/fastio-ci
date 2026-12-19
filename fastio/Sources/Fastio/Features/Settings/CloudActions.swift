@@ -97,8 +97,9 @@ extension CloudWorkspace {
             return .init(job: job, command: .tag(group.name))
         }
         guard !changes.isEmpty else { return }
+        let count = changes.count == 1 ? "one TorBox download" : "\(changes.count) TorBox downloads"
         confirmation = CloudConfirmation(
-            title: "Tag by show?", detail: "Add “\(group.name)” to \(changes.count) TorBox download(s). Existing tags will be kept.",
+            title: "Tag by show?", detail: "Add “\(group.name)” to \(count). Existing tags will be kept.",
             action: "Apply tag", destructive: false, changes: changes)
     }
 
@@ -111,9 +112,10 @@ extension CloudWorkspace {
         }
         guard changes.count == ids.count else { return }
         let names = changes.map { "• " + $0.job.item.name }.joined(separator: "\n")
+        let title = changes.count == 1 ? "Remove watched download?" : "Remove \(changes.count) watched downloads?"
         confirmation = CloudConfirmation(
-            title: "Remove \(changes.count) watched download(s)?",
-            detail: "These downloads and all their files will be permanently removed from TorBox.\n\n\(names)",
+            title: title,
+            detail: "TorBox will permanently remove every file in the selection.\n\n\(names)",
             action: "Remove from TorBox", destructive: true, changes: changes, cleanup: true)
     }
 

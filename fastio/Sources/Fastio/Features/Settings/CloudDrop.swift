@@ -105,7 +105,8 @@ struct CloudDropReview: View {
             HStack {
                 Text("Add to TorBox").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Text("\(batch.entries.count) items").font(CloudStyle.small).foregroundStyle(CloudStyle.secondary)
+                Text(batch.entries.count == 1 ? "1 item" : "\(batch.entries.count) items")
+                    .font(CloudStyle.small).foregroundStyle(CloudStyle.secondary)
                 CloudButton(title: "", icon: "xmark", style: .quiet, small: true) { model.dismissReview() }
                     .accessibilityLabel("Cancel add")
             }
@@ -185,14 +186,14 @@ struct CloudDropReview: View {
     private func row(_ entry: CloudImport) -> some View {
         HStack(spacing: 8) {
             Image(systemName: entry.byteCount > 0 ? "doc" : "link").foregroundStyle(CloudStyle.secondary)
-            Text(entry.title).lineLimit(1).truncationMode(.middle)
+            Text(entry.previewTitle).lineLimit(1).truncationMode(.middle).help(entry.previewTitle)
             Spacer(minLength: 4)
             Text(entry.label).font(CloudStyle.small).foregroundStyle(CloudStyle.secondary)
             CloudButton(title: "", icon: "minus.circle", style: .quiet, small: true) {
                 var next = batch
                 next.remove(entry.id)
                 model.review = next
-            }.disabled(model.busy != nil).accessibilityLabel("Remove \(entry.title) from review")
+            }.disabled(model.busy != nil).accessibilityLabel("Remove \(entry.previewTitle) from review")
         }
         .frame(height: 36)
         .overlay(alignment: .top) { CloudStyle.hairline.frame(height: 1) }

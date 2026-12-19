@@ -149,7 +149,8 @@ final class DownloadManager: ObservableObject {
 
     /// Cloud jobs keep stable provider IDs. Each active job obtains its own current URL.
     @discardableResult
-    func enqueueLibraryFiles(_ cloud: LibraryCloudItem, selected: Set<String>, account: String) -> Int {
+    func enqueueLibraryFiles(_ cloud: LibraryCloudItem, selected: Set<String>, account: String,
+                             episodeCopy: EpisodeAutomationCopy? = nil) -> Int {
         synchronizeProfile()
         guard !account.isEmpty else { return 0 }
         var added = 0
@@ -171,6 +172,7 @@ final class DownloadManager: ObservableObject {
                                     fileIdx: legacyFile, sizeBytes: file.size, torrentID: legacyFile == nil ? nil : cloud.providerID, fileID: legacyFile)
             item.cloudFile = locator
             item.cloudAccount = account
+            if let episodeCopy, !episodeCopy.applyMetadata(to: &item, downloads: items) { continue }
             items.append(item)
             added += 1
         }
@@ -392,7 +394,7 @@ final class DownloadManager: ObservableObject {
     private func pump() {
         guard !PlayerBridge.shared.isRunning else { return }
         guard activeID == nil, runner == nil else { return }
-        guard let item = items.first(where: { $0.state == .queued }) else { return }
+        guard let item = EpisodeAutomationQueue.nextQueued(in: items) else { return }
         let remaining = MediaCooldown.remaining(in: slotDirectory, key: "download-queue")
         if remaining > 0 {
             if retryTask == nil {

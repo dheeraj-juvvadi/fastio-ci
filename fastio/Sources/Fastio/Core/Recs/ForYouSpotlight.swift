@@ -65,6 +65,7 @@ struct ForYouSpotlight: Sendable {
                 existing.logo = existing.logo ?? item.logo
                 existing.poster = existing.poster ?? item.poster
                 existing.background = existing.background ?? item.background
+                if existing.videos?.isEmpty != false { existing.videos = item.videos }
                 items[id] = existing
             } else {
                 items[id] = item
@@ -85,7 +86,7 @@ struct ForYouSpotlight: Sendable {
             }
         }
         for (key, item) in series.prefix(48) where order.count < 32 {
-            guard item.id.utf8.count <= 64, key == item.id, item.type == .series || item.type == .tv else { continue }
+            guard item.id.utf8.count <= 64, key == item.id else { continue }
             add(item)
         }
         for row in library.prefix(96) {
@@ -137,7 +138,8 @@ struct ForYouSpotlight: Sendable {
                                  identities: ForYouSpotlightIdentity, details: ForYouSpotlightCache.Details?,
                                  now: Date) -> [SpotlightEpisode] {
         // Addons use both newest-first and oldest-first ordering.
-        let sample = Array(videos.prefix(32)) + videos.dropFirst(32).suffix(32)
+        var sample = Array(videos.prefix(32))
+        sample.append(contentsOf: videos.dropFirst(32).suffix(32))
         var unique = [String: SpotlightEpisode]()
         var ambiguous = Set<String>()
         for video in sample {

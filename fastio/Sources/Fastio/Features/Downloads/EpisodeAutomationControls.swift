@@ -38,9 +38,16 @@ private struct EpisodeAutomationForm: View {
     @State private var saving = false
     @State private var message: String?
     @State private var choosing = false
-    @State private var selected: EpisodeAutomationShow?
+    @State private var selected: SourcePage?
+    @State private var downloaded: [EpisodeAutomationShow] = []
     @State private var cloud = false
     @State private var revision = UUID()
+
+    private struct SourcePage: Identifiable {
+        let show: EpisodeAutomationShow
+        let video: Video?
+        var id: String { show.id }
+    }
 
     private struct Refresh: Equatable {
         let active: Bool
@@ -71,7 +78,15 @@ private struct EpisodeAutomationForm: View {
         .onReceive(NotificationCenter.default.publisher(for: EpisodeAutomation.changed)) { note in
             if active, note.object as? UUID == profile { revision = UUID() }
         }
+        .onReceive(WatchHistory.shared.$entries.dropFirst()) { _ in
+            // A pending profile load publishes its history once it settles.
+            if active, !ready { revision = UUID() }
+        }
         .onChange(of: debrid.settings) { _, _ in
+            if !copies.isEmpty { copies = [] }
+            if active { revision = UUID() }
+        }
+        .onChange(of: settings.streamSelection) { _, _ in
             if !copies.isEmpty { copies = [] }
             if active { revision = UUID() }
         }
@@ -81,18 +96,21 @@ private struct EpisodeAutomationForm: View {
             choosing = false
             ready = false
         }
-        .sheet(item: $selected) { show in
+        .sheet(item: $selected, onDismiss: { revision = UUID() }) { page in
+            let show = page.show
             DetailSheetPage {
                 NavigationStack {
                     DetailScreen(item: MediaItem(id: show.id, type: show.type, name: show.name),
-                                 sources: show.next.map { DetailSourceRequest(video: $0, startOver: false) })
+                                 sources: page.video.map { DetailSourceRequest(video: $0, startOver: false) })
                 }
             }
             .environment(\.settingsInlinePage, false)
             .environment(\.settingsEmbeddedPage, false)
             .environment(\.settingsRowTarget, nil)
         }
-        .sheet(isPresented: $cloud) { DebridCloudScreen().environment(\.screenIsActive, true) }
+        .sheet(isPresented: $cloud, onDismiss: { revision = UUID() }) {
+            DebridCloudScreen()
+        }
     }
 
     @ViewBuilder private var controls: some View {
@@ -113,18 +131,32 @@ private struct EpisodeAutomationForm: View {
                                   next.betterCopies = value
                                   save(next)
                               }), enabled: !saving && (preferences.betterCopies || torbox))
+            if torbox && preferences.betterCopies && !downloaded.isEmpty {
+                SettingsStaticRow(title: "Check a download", subtitle: "Open the episode’s sources.") {
+                    Menu("Sources") {
+                        ForEach(downloaded) { show in
+                            Menu(show.name) {
+                                ForEach(show.downloaded) { video in
+                                    Button(video.label) { selected = SourcePage(show: show, video: video) }
+                                }
+                            }
+                        }
+                    }
+                    .fixedSize().accessibilityLabel("Check sources for a downloaded episode")
+                }
+            }
         }
         VStack(alignment: .leading, spacing: 4) {
             Text("TorBox RSS setup is unavailable here. It requires Pro and a feed URL.")
             if shows.isEmpty { Text("Save a series or watch an episode to follow it here.") }
             if !torbox { Text("Connect TorBox to check for better copies.") }
             else if preferences.betterCopies && copies.isEmpty {
-                Text("No better copies found in recently checked episode sources.")
+                Text("No higher resolution confirmed in recently checked sources.")
             }
             if preferences.follows.count > followed.count {
-                Button("Stop following all shows, including unavailable titles") {
+                Button("Unfollow unavailable shows") {
                     var next = preferences
-                    next.unfollowAll()
+                    next.removeUnavailable(keeping: followed)
                     save(next)
                 }.disabled(saving)
             }
@@ -161,7 +193,7 @@ private struct EpisodeAutomationForm: View {
 
     private func showActions(_ show: EpisodeAutomationShow) -> some View {
         HStack(spacing: 8) {
-            Button(show.next == nil ? "Details" : "Sources") { selected = show }
+            Button(show.next == nil ? "Details" : "Sources") { selected = SourcePage(show: show, video: show.next) }
                 .accessibilityLabel(show.next == nil ? "Details for \(show.name)" : "Sources for \(show.name) \(show.next?.label ?? "")")
             Menu {
                 EpisodeAutomationSeasons(show: show) { setFollow(show, season: $0) }
@@ -182,6 +214,7 @@ private struct EpisodeAutomationForm: View {
             }
             .fixedSize().disabled(saving)
             .accessibilityLabel("Follow options for \(show.name)")
+            .accessibilityValue(show.scope == 0 ? "All seasons" : "Season \(show.scope ?? 0)")
         }
     }
 
@@ -255,6 +288,7 @@ private struct EpisodeAutomationForm: View {
             if shows != list {
                 shows = list
                 followed = Array(list.prefix { $0.scope != nil })
+                downloaded = list.filter { !$0.downloaded.isEmpty }
             }
             if copies != queued { copies = queued }
             if !ready { ready = true; message = nil }
@@ -270,9 +304,17 @@ private struct EpisodeAutomationSeasons: View {
     let show: EpisodeAutomationShow
     let choose: (Int) -> Void
     var body: some View {
-        Button("All seasons") { choose(0) }
+        option(0, label: "All seasons")
         ForEach(show.seasons, id: \.self) { season in
-            Button("Season \(season)") { choose(season) }
+            option(season, label: "Season \(season)")
+        }
+    }
+
+    @ViewBuilder private func option(_ value: Int, label: String) -> some View {
+        if show.scope == value {
+            Button(label, systemImage: "checkmark") { choose(value) }.accessibilityAddTraits(.isSelected)
+        } else {
+            Button(label) { choose(value) }
         }
     }
 }
