@@ -15,6 +15,8 @@ const SAMPLE_LIMIT: usize = 6 * 1024 * 1024;
 const MIN_RESERVE: f64 = 8.0;
 const PAUSE_RESERVE: f64 = 4.0;
 const FALLING_RESERVE: f64 = 6.0;
+const HOVER_START: f64 = 5.0;
+const HOVER_STOP: f64 = 3.5;
 const MIN_PLAYER_RESERVE: f64 = 0.75;
 // Deadline, not a delay. Return on the first complete packet even when
 // the 4K frame needs an extra round trip. Leaving the timeline cancels it.
@@ -133,6 +135,7 @@ struct PreviewPressure {
     source: (u64, u64),
     sample: Option<(u64, f64, f64)>, // report time, player seconds, contiguous helper seconds
     held: bool,
+    hover_ready: bool,
 }
 
 impl PreviewPressure {
@@ -144,22 +147,31 @@ impl PreviewPressure {
                 && !report.paused && !report.seeking)) { return; }
         if report.paused || report.seeking {
             self.sample = None;
+            self.hover_ready = false;
             return;
         }
         let Some(player) = report.ahead.filter(|s| s.is_finite() && *s >= 0.0) else {
             self.sample = None;
             self.held = true;
+            self.hover_ready = false;
             return;
         };
         let helper = if helper.is_finite() { helper.max(0.0) } else { 0.0 };
         let reserve = player.max(helper);
-        let falling = self.sample.is_some_and(|(at, before, lead)| {
+        let change = self.sample.and_then(|(at, before, lead)| {
             // Moving already buffered packets from the helper to mpv isn't
             // a loss. Compare the changes, but require one independently
             // sufficient reserve for admission and recovery.
             (1..=5_000).contains(&report.observed_ms.saturating_sub(at))
-                && (before - player) + (lead - helper) >= 0.25
+                .then_some((player - before) + (helper - lead))
         });
+        let falling = change.is_some_and(|delta| delta <= -0.25);
+        // A pointer-selected frame can recover before speculative work.
+        // Only a new heartbeat may demonstrate growth or clear a decline.
+        self.hover_ready = player >= MIN_PLAYER_RESERVE && !falling
+            && (reserve >= HOVER_START
+                || reserve >= PAUSE_RESERVE && change.is_some_and(|delta| delta > 0.0)
+                || reserve >= HOVER_STOP && self.hover_ready && change.is_some());
         self.held = if self.held {
             reserve < MIN_RESERVE || player < 1.0
         } else {
@@ -167,6 +179,13 @@ impl PreviewPressure {
                 || falling && reserve < FALLING_RESERVE
         };
         self.sample = Some((report.observed_ms, player, helper));
+    }
+
+    // Keep the 4/6/8 s latch for preparation and priming. Apply the same
+    // interactive decision at admission and on every in-flight watchdog poll.
+    fn for_remote(mut self, interactive: bool) -> Self {
+        if interactive && self.sample.is_some() { self.held = !self.hover_ready; }
+        self
     }
 
     fn permits(self, report: Option<PlayerReserve>, now: u64, epoch: u64, interactive: bool,
@@ -512,7 +531,7 @@ fn preview_permitted(report: Option<PlayerReserve>, now: u64, epoch: u64, intera
     match report {
         Some(r) if r.epoch == epoch && now.saturating_sub(r.observed_ms) <= 5_000 =>
             frame_seen && (r.permits_preview(now, epoch)
-                || (interactive && !r.seeking && r.ahead.is_some_and(|s| s >= PAUSE_RESERVE))),
+                || (interactive && !r.seeking && r.ahead.is_some_and(|s| s >= HOVER_STOP))),
         _ => interactive && served > 0,
     }
 }
@@ -897,7 +916,7 @@ impl Shared {
         let mut state = self.scene_preview.lock().expect("preview state");
         if self.epoch.load(Ordering::Acquire) == report.epoch && self.inner.link.version() == version {
             state.pressure.observe(report, version, helper);
-            let held = state.pressure.held && !report.paused && !report.seeking;
+            let held = state.pressure.for_remote(true).held && !report.paused && !report.seeking;
             drop(state);
             crate::origin::policy_for(self.scope).note_playback_pressure(held);
         }
@@ -921,7 +940,7 @@ impl Shared {
             }
         }
         // A brief preview_progress hint must never override a falling reserve.
-        let sufficient = pressure.permits(report, now, epoch, interactive, frame_seen,
+        let sufficient = pressure.for_remote(interactive).permits(report, now, epoch, interactive, frame_seen,
             self.served.load(Ordering::Relaxed));
         let urgent = self.urgent.lock().expect("urgent").off;
         sufficient && !self.inner.stop.load(Ordering::Acquire)
@@ -1113,6 +1132,50 @@ mod tests {
 
     fn playing(at: u64, ahead: f64) -> PlayerReserve {
         PlayerReserve { epoch: 1, observed_ms: at, ahead: Some(ahead), paused: false, seeking: false }
+    }
+
+    #[test]
+    fn playing_hover_recovers_at_five_seconds_or_four_when_growing_without_priming() {
+        for (before, after, ready) in [(2.0, 5.209, true), (5.0, 5.0, true), (4.99, 4.99, false),
+                                      (3.4, 4.0, true), (3.4, 3.999, false)] {
+            let mut pressure = PreviewPressure::default();
+            pressure.observe(playing(0, before), 1, 0.0);
+            let report = playing(1000, after);
+            pressure.observe(report, 1, 0.0);
+            for poll in [1000, 1015, 1200] {
+                assert_eq!(pressure.for_remote(true).permits(Some(report), poll, 1, true, true, 1),
+                    ready, "{before} -> {after}");
+                assert!(!pressure.for_remote(false).permits(Some(report), poll, 1, false, true, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn remote_hover_stops_on_a_decline_or_below_three_and_a_half_seconds() {
+        let mut pressure = PreviewPressure::default();
+        for (i, (ahead, ready)) in [(9.458, true), (8.9, false), (5.209, false), (5.209, true),
+            (3.7, false), (4.0, true), (3.8, true), (3.6, true), (3.5, true), (3.499, false)]
+            .into_iter().enumerate() {
+            let report = playing(i as u64 * 500, ahead);
+            pressure.observe(report, 1, 0.0);
+            assert_eq!(pressure.for_remote(true).permits(Some(report), report.observed_ms,
+                1, true, true, 1), ready, "heartbeat {i}");
+        }
+    }
+
+    #[test]
+    fn interactive_recovery_requires_current_independent_headroom() {
+        let mut pressure = PreviewPressure::default();
+        let report = playing(100, 1.0);
+        pressure.observe(report, 1, 5.209);
+        let hover = pressure.for_remote(true);
+        assert!(hover.permits(Some(report), 100, 1, true, true, 1));
+        assert!(!hover.permits(Some(report), 3101, 1, true, true, 1));
+        assert!(!hover.permits(Some(report), 100, 1, true, false, 1));
+        let lower = playing(1100, 1.0);
+        pressure.observe(lower, 1, 4.8);
+        pressure.observe(lower, 1, 12.0);
+        assert!(!pressure.for_remote(true).permits(Some(lower), 1100, 1, true, true, 1));
     }
 
     #[test]

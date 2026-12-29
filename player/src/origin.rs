@@ -13,6 +13,7 @@ const MINUTE: u64 = 60_000;
 const WINDOW: u64 = MINUTE + 2_000;
 const THROTTLE_DEFAULT_S: u64 = 300;
 const THROTTLE_MIN_S: u64 = 30;
+const MEDIA_WINDOW: u64 = 5_000;
 #[cfg(test)]
 const BLOCK_MS: u64 = 30 * MINUTE;
 
@@ -45,6 +46,7 @@ pub(crate) fn playback_scope(snapshot: impl FnOnce()) -> Option<u64> {
 struct Demand {
     generation: u64,
     seek_fence: u64,
+    seek_until: u64,
 }
 
 type Demands = HashMap<u64, Demand>;
@@ -67,6 +69,7 @@ struct Node {
     connections: VecDeque<u64>,
     blocked_until: u64,
     throttle_until: u64,
+    pressure_seen: bool,
     reason: Option<&'static str>,
     used: u64,
     warned: u8,
@@ -207,6 +210,11 @@ struct WaitGuard<'a> {
     timed: Option<u64>,
 }
 
+pub(crate) fn cancelled_before_send() -> ureq::Error {
+    metrics::origin_withdrawn();
+    ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled-before-send"))
+}
+
 impl WaitGuard<'_> {
     fn check(&self, demand: &Demands, background: bool, cancelled: &impl Fn() -> bool)
         -> Result<(), ureq::Error> {
@@ -218,7 +226,7 @@ impl WaitGuard<'_> {
             // including metadata pre-admitted outside metrics::request_since.
             let promoted = background && matches!(crate::transport::Priority::current(),
                 crate::transport::Priority::Warm(flag) if flag.load(Ordering::Acquire));
-            if stale || !promoted { metrics::origin_withdrawn(); }
+            if stale || !promoted { return Err(cancelled_before_send()); }
             return Err(ureq::Error::ConnectionFailed);
         }
         Ok(())
@@ -306,8 +314,15 @@ pub fn retry_after(headers: &ureq::http::HeaderMap) -> Option<u64> {
 pub(crate) fn observe_provider_response(response: &ureq::http::Response<ureq::Body>) {
     use ureq::ResponseExt;
     let status = response.status().as_u16();
-    if status != 429 && !(status == 503 && response.headers().contains_key("retry-after")) { return; }
+    let retry = response.headers().contains_key("retry-after");
+    if !matches!(status, 429 | 503) && !retry { return; }
     let uri = response.get_uri();
+    // A bare 503 or Retry-After on another status still revokes the extra
+    // seek allowance. Preserve the cache's existing cooldown classification.
+    if status != 429 && !(status == 503 && retry) {
+        policy().note_pressure(key(uri));
+        return;
+    }
     let seconds = retry_after(response.headers());
     policy().throttle(key(uri), seconds);
     if let Some(host) = uri.host() {
@@ -467,10 +482,22 @@ pub fn is_torbox_media_host(host: &str) -> bool {
 }
 
 fn media_burst_delay(times: &VecDeque<u64>, now: u64) -> u64 {
-    // Keep foreground Range/connect attempts paced during a held key. The
-    // fourth most recent start must age out before another one is admitted.
-    if times.len() < 4 { return 0; }
-    times[times.len() - 4].saturating_add(5000).saturating_sub(now)
+    burst_delay(times, now, 4)
+}
+
+fn burst_delay(times: &VecDeque<u64>, now: u64, limit: usize) -> u64 {
+    if times.len() < limit { return 0; }
+    times[times.len() - limit].saturating_add(MEDIA_WINDOW).saturating_sub(now)
+}
+
+// Check both clocks before queuing for a socket. Only the final, nonblocking
+// check at the first dial can spend a TCP start. A pooled GET skips both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    Request,
+    Connection,
+    CheckDial { request: bool },
+    TryDial { request: bool },
 }
 
 fn gate_record(gate: &mut Gate, now: u64, connection: bool) {
@@ -568,7 +595,9 @@ impl Policy {
         let latest = demand.entry(scope).or_default();
         if fence <= latest.seek_fence { return; }
         latest.seek_fence = fence;
-        self.seek_at.store(self.now().max(1), Ordering::Release);
+        let now = self.now();
+        latest.seek_until = now.saturating_add(MEDIA_WINDOW);
+        self.seek_at.store(now.max(1), Ordering::Release);
         self.changed.notify_all();
     }
 
@@ -871,7 +900,7 @@ impl Policy {
         let gate = file_gate(&mut files, file);
         if node.throttle_until > now || node.blocked_until > now { return false; }
         if interactive {
-            // Same per-host and per-file burst limits as an interactive seek.
+            // Preview and priming never borrow the playhead's extra starts.
             for times in [&mut node.connections, &mut gate.connections, &mut node.requests, &mut gate.requests] {
                 prune(times, now);
                 if media_burst_delay(times, now) > 0 { return false; }
@@ -899,13 +928,24 @@ impl Policy {
     pub fn acquire_with_pacing(&self, scope: u64, key: u64, file: u64, connection: bool,
         background: bool, pausable: bool, generation: u64, media_host: bool,
         cancelled: impl Fn() -> bool) -> Result<(), ureq::Error> {
+        let start = if connection { Start::Connection } else { Start::Request };
+        self.pace(scope, key, file, start, background, pausable, generation, media_host, cancelled)
+            .map(|_| ())
+    }
+
+    pub(crate) fn pace(&self, scope: u64, key: u64, file: u64, start: Start,
+        background: bool, pausable: bool, generation: u64, media_host: bool,
+        cancelled: impl Fn() -> bool) -> Result<bool, ureq::Error> {
         #[cfg(test)]
         if self.permissive {
-            let _ = (scope, key, file, connection, background, pausable);
-            return if cancelled() { Err(ureq::Error::ConnectionFailed) } else { Ok(()) };
+            return if cancelled() { Err(cancelled_before_send()) } else { Ok(true) };
         }
+        let connection = start != Start::Request;
+        let check_request = matches!(start, Start::CheckDial { request: true } | Start::TryDial { request: true });
+        let try_dial = matches!(start, Start::TryDial { .. });
         let mut waiter = self.wait_begin(scope, generation);
         let interactive_media = media_host && generation != 0 && !background;
+        let playhead = interactive_media && crate::transport::playhead_priority();
         let mut logged_wait = false;
         loop {
             let mut nodes = self.nodes.lock().expect("origin policy");
@@ -920,6 +960,7 @@ impl Policy {
             // sleeping it for 30 s was a visible stall.
             let yield_to_demand = background && self.foreground_waiting(scope, generation);
             if yield_to_demand || (background && pausable && self.background_paused()) {
+                if try_dial { return Ok(false); }
                 waiter.clear();
                 drop(nodes);
                 drop(files);
@@ -940,23 +981,33 @@ impl Policy {
                 let reserved = if connection && background {
                     self.reserved_delay(node, gate, file, now)
                 } else { 0 };
-                let budget = if interactive_media {
-                    // A user moving playback on an existing media link does
-                    // not mint a link. Limit simultaneous sockets, foreground
-                    // bursts, and actual cooldowns. Recording all admissions
-                    // still keeps speculative work behind its stricter budget.
-                    let (host, file) = if connection {
-                        (&mut node.connections, &mut gate.connections)
-                    } else { (&mut node.requests, &mut gate.requests) };
-                    prune(host, now);
-                    prune(file, now);
-                    media_burst_delay(host, now).max(media_burst_delay(file, now))
+                let (tcp, http) = if interactive_media {
+                    // A committed seek opens one short burst on this scope.
+                    // Keep the same host and file histories across seeks, and
+                    // retain strict pacing even after a cooldown has expired.
+                    let clean_seek = playhead && !node.pressure_seen && node.blocked_until == 0
+                        && demand.get(&scope).is_some_and(|d| d.seek_until > now);
+                    let burst = |times: &mut VecDeque<u64>| {
+                        prune(times, now);
+                        if clean_seek { burst_delay(times, now, 8) } else { media_burst_delay(times, now) }
+                    };
+                    let tcp = if connection { burst(&mut node.connections).max(burst(&mut gate.connections)) } else { 0 };
+                    let http = if !connection || check_request {
+                        burst(&mut node.requests).max(burst(&mut gate.requests))
+                    } else { 0 };
+                    (tcp, http)
                 } else {
-                    delay(node, now, connection, background && !connection)
-                        .max(gate_delay(gate, now, connection, background && !connection))
-                        .max(reserved)
+                    let tcp = if connection {
+                        delay(node, now, true, false).max(gate_delay(gate, now, true, false)).max(reserved)
+                    } else { 0 };
+                    let http = if !connection || check_request {
+                        delay(node, now, false, background).max(gate_delay(gate, now, false, background))
+                    } else { 0 };
+                    (tcp, http)
                 };
+                let budget = tcp.max(http);
                 let wait = cooling.max(budget);
+                if wait != 0 && try_dial { return Ok(false); }
                 if scope != 0 && (!background || !pausable) && wait != 0 {
                     waiter.report(TimedWait { scope,
                         budget_until: if budget > 0 { now.saturating_add(budget) } else { 0 },
@@ -969,10 +1020,11 @@ impl Policy {
                     // This is the admission point. Commits synchronize on
                     // demand. Recheck the token before changing either ledger.
                     waiter.check(&demand, background, &cancelled)?;
+                    if matches!(start, Start::CheckDial { .. }) { return Ok(true); }
                     if connection { node.connections.push_back(now); } else { node.requests.push_back(now); }
                     gate_record(gate, now, connection);
                     drop(demand);
-                    if interactive_media { return Ok(()); }
+                    if interactive_media { return Ok(true); }
                     let threshold = if connection { 5 } else { 9 };
                     let bit = if connection { 2 } else { 1 };
                     let count = if connection { node.connections.len() } else { node.requests.len() };
@@ -982,12 +1034,12 @@ impl Policy {
                             if connection { "tcp" } else { "request" }, if connection { 6 } else { 12 });
                     }
                     gate_warn(gate, connection, "file");
-                    return Ok(());
+                    return Ok(true);
                 }
                 // Cooldown and pacing deadlines can overlap. Attribute the
                 // overlap once to provider cooldown, then recompute the rest.
                 if cooling > 0 { (cooling, OriginWait::Cooldown) }
-                else if connection { (budget, OriginWait::TcpRate) }
+                else if tcp >= http { (budget, OriginWait::TcpRate) }
                 else { (budget, OriginWait::RequestRate) }
             };
             if !logged_wait {
@@ -996,7 +1048,8 @@ impl Policy {
                 drop(files);
                 drop(nodes);
                 eprintln!("nvp: origin-budget-wait gen={generation} wait_ms={wait} kind={} priority={}",
-                    if connection { "tcp" } else { "request" }, if background { "background" } else { "foreground" });
+                    if matches!(kind, OriginWait::TcpRate) { "tcp" } else { "request" },
+                    if background { "background" } else { "foreground" });
                 continue;
             }
             drop(files);
@@ -1085,12 +1138,20 @@ impl Policy {
             node.blocked_until <= now && node.throttle_until <= now)
     }
 
+    pub(crate) fn note_pressure(&self, key: u64) {
+        let mut nodes = self.nodes.lock().expect("origin policy");
+        if let Some(node) = Self::node(&mut nodes, key, self.now()) {
+            node.pressure_seen = true;
+        }
+    }
+
     pub fn throttle(&self, key: u64, retry_after_s: Option<u64>) {
         // A provider deadline is a lower bound, even if longer than an hour.
         let seconds = retry_after_s.unwrap_or(THROTTLE_DEFAULT_S).max(THROTTLE_MIN_S);
         let now = self.now();
         let mut nodes = self.nodes.lock().expect("origin policy");
         let Some(node) = Self::node(&mut nodes, key, now) else { return; };
+        node.pressure_seen = true;
         let until = now.saturating_add(seconds.saturating_mul(1000));
         if until > node.throttle_until {
             let newly_cooled = node.throttle_until <= now || until - node.throttle_until >= 1000;
@@ -1156,6 +1217,88 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         *policy.parking.lock().unwrap() = Some(tx);
         rx
+    }
+
+    #[test]
+    fn committed_clean_scrubs_share_eight_http_and_tcp_starts_without_resetting_either_clock() {
+        let p = real_test_policy();
+        let url = "https://fixture.apac.tb-cdn.pw/movie?mint=1";
+        let uri = url.parse().unwrap();
+        let (host, file) = (key(&uri), file_identity(url));
+        let media = is_torbox_media_host(uri.host().unwrap());
+        let dial = |generation| p.pace(42, host, file, Start::TryDial { request: true },
+            false, false, generation, media, || false).unwrap();
+        // Three opening starts followed by five seeks inside the first window.
+        // Subsequent playhead jumps arrive every 1 s, well past the old minute cap.
+        for i in 0..23u64 {
+            set_clock(&p, if i < 8 { i * 320 } else { 5_000 + (i - 8) * 1_000 });
+            if i >= 3 { p.commit_seek(42, new_seek_fence()); }
+            assert!(dial(i + 1), "dial {i}");
+            p.acquire_with_pacing(42, host, file, false, false, false, i + 1, media, || false).unwrap();
+            if i == 7 {
+                assert!(!dial(i + 1), "ninth start must still be paced");
+                assert!(!p.can_reopen_media(42, host, file));
+                assert!(!p.try_scene_preview(42, &uri, file, i + 1));
+            }
+        }
+        let nodes = p.nodes.lock().unwrap();
+        let files = p.files.lock().unwrap();
+        assert_eq!(nodes[0].connections.len(), 23);
+        assert_eq!(nodes[0].requests, nodes[0].connections);
+        assert_eq!(files[0].1.connections, nodes[0].connections);
+        assert_eq!(files[0].1.requests, nodes[0].requests);
+    }
+
+    #[test]
+    fn extra_starts_require_the_seeking_playhead_and_no_provider_pressure() {
+        for cooled in [true, false] {
+            let p = real_test_policy();
+            if cooled {
+                p.throttle(7, Some(30));
+                set_clock(&p, 30_000);
+            }
+            for _ in 0..4 {
+                p.acquire_with_pacing(42, 7, 9, false, false, false, 1, true, || false).unwrap();
+            }
+            let dial = |scope| p.pace(scope, 7, 9, Start::TryDial { request: true },
+                false, false, 1, true, || false).unwrap();
+            assert!(!dial(42));
+            p.commit_seek(42, new_seek_fence());
+            assert!(!dial(43));
+            assert!(!crate::transport::scoped_priority(1, || dial(42)));
+            assert!(!crate::transport::preview(true, || dial(42)));
+            assert!(!crate::transport::background(|| crate::transport::scoped_priority(2, || dial(42))));
+            let warm = crate::transport::Priority::warm();
+            warm.promote();
+            assert!(!warm.run(|| dial(42)));
+            assert_eq!(dial(42), !cooled);
+            p.note_pressure(7);
+            assert!(!dial(42));
+            assert_eq!(p.charged_connections(7), usize::from(!cooled));
+        }
+    }
+
+    #[test]
+    fn checking_both_start_clocks_and_losing_the_dial_race_spends_nothing() {
+        let p = real_test_policy();
+        let check = Start::CheckDial { request: true };
+        let dial = Start::TryDial { request: true };
+        assert!(p.pace(42, 7, 9, check, false, false, 1, true, || false).unwrap());
+        for start in [dial, Start::Request] {
+            let checks = AtomicU64::new(0);
+            let error = p.pace(42, 7, 9, start, false, false, 1, true,
+                || checks.fetch_add(1, Ordering::Relaxed) != 0).unwrap_err();
+            assert!(matches!(error, ureq::Error::Io(ref e)
+                if e.kind() == std::io::ErrorKind::Interrupted && e.to_string() == "cancelled-before-send"));
+        }
+        for _ in 0..4 {
+            p.acquire_with_pacing(42, 7, 9, false, false, false, 1, true, || false).unwrap();
+        }
+        assert!(!p.pace(42, 7, 9, dial, false, false, 1, true, || false).unwrap());
+        assert_eq!(p.charged_connections(7), 0);
+        let files = p.files.lock().unwrap();
+        assert!(files[0].1.connections.is_empty());
+        assert_eq!(files[0].1.requests.len(), 4);
     }
 
     fn assert_withdrawn(began: Instant, rx: mpsc::Receiver<(bool, Instant)>) {

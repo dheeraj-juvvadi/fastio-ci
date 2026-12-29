@@ -8,7 +8,8 @@ public enum DockIconStyle: String, CaseIterable, Codable, Identifiable, Sendable
     var title: String { self == .standard ? "App default" : rawValue.capitalized }
     private var background: [Color] {
         switch self {
-        case .standard, .midnight: [.init(hex: "373A44"), .init(hex: "13141B")]
+        case .standard: [.init(hex: "231813"), .init(hex: "0C0B0A")]
+        case .midnight: [.init(hex: "373A44"), .init(hex: "13141B")]
         case .amber: [.init(hex: "92673A"), .init(hex: "523119")]
         case .jade: [.init(hex: "417F73"), .init(hex: "1A443D")]
         }
@@ -42,9 +43,19 @@ public enum DockIconStyle: String, CaseIterable, Codable, Identifiable, Sendable
             } else {
                 plate.fill(LinearGradient(colors: background, startPoint: .topLeading, endPoint: .bottomTrailing))
                     .padding(20)
-                EmberGlyph()
-                    .fill(Theme.ink)
-                    .frame(width: 352, height: 352)
+                if self == .standard {
+                    // Source-only bundles omit the painted master. Keep Ember's
+                    // colours independent of the UI and its fork clear at 16 px.
+                    EmberGlyph()
+                        .fill(LinearGradient(colors: [Color(hex: "FF842E"), Color(hex: "F04A2F")],
+                                             startPoint: .topTrailing, endPoint: .bottomLeading))
+                        .frame(width: 384, height: 384)
+                        .offset(x: 20, y: -20)
+                } else {
+                    EmberGlyph()
+                        .fill(Theme.ink)
+                        .frame(width: 352, height: 352)
+                }
             }
         }.frame(width: 512, height: 512)
         let renderer = ImageRenderer(content: tile)

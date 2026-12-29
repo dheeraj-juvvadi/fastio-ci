@@ -281,7 +281,7 @@ struct ProfileLiveTV: View {
 private enum LiveTVStage: Int, CaseIterable, Comparable {
     // Each stage mounts one more small view type on its own run-loop turn,
     // so first-mount type and AppKit setup never lands in a single turn.
-    case title, header, controls, hero, strip, grid, firstRows, rows
+    case canvas = -1, title, header, controls, hero, strip, grid, firstRows, rows
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
@@ -297,20 +297,31 @@ private struct VisibleLiveTV: View {
     @State private var revision: UUID?
     @State private var loadedRevision: UUID?
     @State private var guideTask: Task<Void, Never>?
-    @State private var stage = LiveTVStage.title
+    @State private var stage = LiveTVStage.canvas
+    @State private var title: LiveTVPageTitle?
     private struct Request: Equatable { let selected: UUID?; let revision: UUID? }
 
     var body: some View {
         let _ = probe?.evaluated(stage.rawValue)
-        let interval = clock.activeInterval(hasGuide: store.usesGuideClock, cadence: probe?.guideInterval ?? 60)
+        // load() checks guide freshness on entry. The clock has no visible
+        // work until the first listings mount.
+        let interval = stage >= .grid
+            ? clock.activeInterval(hasGuide: store.usesGuideClock, cadence: probe?.guideInterval ?? 60) : nil
         // Keep the lifecycle modifiers on one concrete view, independent of
         // the layout types for the source controls, status and listings.
         page
         .task {
+            // Let SwiftUI finish mounting the page and its lifecycle tasks
+            // before attaching the first AppKit view, even on a warm return.
+            async let heading = LiveTVPageTitle.prepare()
             for next in LiveTVStage.allCases.dropFirst() {
                 await BrowseMount.afterLayout()
                 guard !Task.isCancelled else { return }
-                if next == .header {
+                if next == .title {
+                    let prepared = await heading
+                    guard !Task.isCancelled else { return }
+                    title = prepared
+                } else if next == .header {
                     playback.observeOtherPlayback(playbackActivity ?? PlayerBridge.shared.$state)
                 }
                 stage = next
@@ -357,7 +368,7 @@ private struct VisibleLiveTV: View {
     }
 
     private var page: LiveTVPage {
-        guard stage >= .header else { return LiveTVPage() }
+        guard stage >= .header else { return LiveTVPage(title: title) }
         let source = store.selected
         let loading = store.loading
         let awaitingLineup = store.awaitingLineup
@@ -384,8 +395,8 @@ private struct VisibleLiveTV: View {
         // Mount the picture with the add button, leaving the next turn for
         // AppKit's text editor. Neither the search field nor the guide waits
         // an extra turn, and the picture gets its final dimensions earlier.
-        guard stage >= .controls, source != nil else { return LiveTVPage(header: header) }
-        return LiveTVPage(header: header, listings: LiveTVListings(
+        guard stage >= .controls, source != nil else { return LiveTVPage(title: title, header: header) }
+        return LiveTVPage(title: title, header: header, listings: LiveTVListings(
             store: store, playback: playback, filters: filters, clock: clock,
             stage: stage, probe: probe, problem: $problem
         ))
@@ -393,6 +404,7 @@ private struct VisibleLiveTV: View {
 }
 
 private struct LiveTVPage: View {
+    let title: LiveTVPageTitle?
     var header: LiveTVSourceHeader?
     var listings: LiveTVListings?
 
@@ -402,7 +414,7 @@ private struct LiveTVPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            LiveTVHeading(source: header)
+            if let title { LiveTVHeading(title: title, source: header) }
             if let listings {
                 listings.transition(.identity)
             } else if let header, header.controls.selected == nil {
@@ -419,13 +431,13 @@ private struct LiveTVPage: View {
 /// Keep the title in place as the header appears. The initial single title
 /// needs no spacer because the page already anchors its content top-leading.
 private struct LiveTVHeading: View {
+    let title: LiveTVPageTitle
     let source: LiveTVSourceHeader?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 14) {
-                LiveTVHeaderText(title: NSLocalizedString("Live TV", comment: "Live TV page heading"),
-                                 style: .title).fixedSize()
+                LiveTVHeaderText(title: title.text, style: .title, measuredSize: title.size).fixedSize()
                 if let source { source }
             }.frame(minHeight: 32)
             if let status = source?.status { status.transition(.identity) }

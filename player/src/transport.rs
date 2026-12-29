@@ -247,6 +247,13 @@ pub(crate) fn priority() -> u8 {
     PRIORITY.with(|p| p.borrow().level())
 }
 
+// A head can inherit playback pacing and a warm can be promoted. Neither
+// makes a speculative operation a user-directed seek.
+pub(crate) fn playhead_priority() -> bool {
+    matches!(Priority::current(), Priority::Fixed(2))
+        && !SPECULATIVE.with(std::cell::Cell::get) && !PREVIEW.with(std::cell::Cell::get)
+}
+
 pub fn scoped_priority<T>(level: u8, operation: impl FnOnce() -> T) -> T {
     Priority::for_request(level).run(operation)
 }
@@ -481,10 +488,23 @@ fn obsolete(policy: &crate::origin::Policy) -> bool {
     cancelled() || (generation != 0 && policy.is_superseded(scope(), generation))
 }
 
+fn before_send_error(policy: &crate::origin::Policy, error: impl Into<ureq::Error>) -> ureq::Error {
+    if obsolete(policy) { crate::origin::cancelled_before_send() } else { error.into() }
+}
+
+fn respect_backoff(policy: &crate::origin::Policy, host: &str, node: u64) -> Result<(), ureq::Error> {
+    // A cooldown observed by a sibling download also ends clean seek pacing.
+    if crate::transfer_slots::cooling_down(host) { policy.note_pressure(node); }
+    crate::transfer_slots::respect_backoff(host, || obsolete(policy))
+        .map_err(|error| before_send_error(policy, error))
+}
+
 struct Target<'a> {
     proxy: Option<&'a ureq::Proxy>,
     addresses: Vec<SocketAddr>,
     node: u64,
+    // None only when the caller already paid for both starts.
+    dial_file: Option<u64>,
 }
 
 // Keep the resolver's first choice. If that family is unreachable the
@@ -502,12 +522,13 @@ fn ordered_addresses<'a>(addresses: impl IntoIterator<Item = &'a SocketAddr>) ->
     candidates
 }
 
-// Charge once per logical connection. DNS, provider cooldowns and rate
-// waits must not occupy a socket reservation or evict an active reader.
+// DNS, provider cooldowns and rate waits must not occupy a socket
+// reservation or evict an active reader.
 fn prepare_connection<'a>(policy: &crate::origin::Policy, details: &'a ConnectionDetails)
     -> Result<Target<'a>, ureq::Error> {
     let host = details.uri.host().unwrap_or("");
-    crate::transfer_slots::respect_backoff(host, || obsolete(policy))?;
+    let node = crate::origin::key(details.uri);
+    respect_backoff(policy, host, node)?;
     let proxy = details.config.proxy().filter(|proxy| {
         matches!(proxy.protocol(), ureq::ProxyProtocol::Socks5 | ureq::ProxyProtocol::Socks5h)
             && !proxy.is_no_proxy(details.uri)
@@ -516,17 +537,19 @@ fn prepare_connection<'a>(policy: &crate::origin::Policy, details: &'a Connectio
         Some(proxy) => ordered_addresses(&details.resolver.resolve(proxy.uri(), details.config, details.timeout)?),
         None => ordered_addresses(&details.addrs),
     };
-    if obsolete(policy) { return Err(ureq::Error::ConnectionFailed); }
-    let node = crate::origin::key(details.uri);
-    if !ADMIT_CONN.with(|admitted| admitted.replace(false)) {
-        Priority::current().admit(|level, changed| policy.acquire_with_pacing(scope(), node,
-            crate::origin::file_identity(&details.uri.to_string()), true,
+    if obsolete(policy) { return Err(crate::origin::cancelled_before_send()); }
+    let dial_file = if ADMIT_CONN.with(|admitted| admitted.replace(false)) {
+        if !policy.provider_ready(node) { return Err(ureq::Error::ConnectionFailed); }
+        None
+    } else {
+        let file = crate::origin::file_identity(&details.uri.to_string());
+        let start = crate::origin::Start::CheckDial { request: !ADMIT_REQ.with(std::cell::Cell::get) };
+        Priority::current().admit(|level, changed| policy.pace(scope(), node, file, start,
             level == 0, pausable(), generation(), crate::origin::is_torbox_media_host(host),
             || cancelled() || changed()))?;
-    } else if !policy.provider_ready(node) {
-        return Err(ureq::Error::ConnectionFailed);
-    }
-    Ok(Target { proxy, addresses, node })
+        Some(file)
+    };
+    Ok(Target { proxy, addresses, node, dial_file })
 }
 
 // Try distinct resolver answers serially under one TCP deadline and one
@@ -551,21 +574,49 @@ fn dial_addresses<T>(addresses: &[SocketAddr], deadline: Instant,
     Err(failure)
 }
 
+#[derive(Debug)]
+enum DialError {
+    Recheck,
+    Failed(ureq::Error),
+}
+
+impl From<ureq::Error> for DialError {
+    fn from(error: ureq::Error) -> Self { Self::Failed(error) }
+}
+
+impl From<io::Error> for DialError {
+    fn from(error: io::Error) -> Self { Self::Failed(error.into()) }
+}
+
 fn connect_with(policy: &Arc<crate::origin::Policy>, details: &ConnectionDetails, target: Target<'_>)
-    -> Result<(TcpStream, OriginLease), ureq::Error> {
-    let Target { proxy, addresses, node } = target;
-    if addresses.is_empty() { return Err(ureq::Error::ConnectionFailed); }
+    -> Result<(TcpStream, OriginLease), DialError> {
+    let Target { proxy, addresses, node, mut dial_file } = target;
+    if addresses.is_empty() { return Err(ureq::Error::ConnectionFailed.into()); }
     let permit = Priority::current().admit(|level, changed| policy.acquire_connection(scope(), node, level,
         generation(), || cancelled() || changed()))?;
-    let shared = crate::transfer_slots::acquire(Priority::for_socket(), || obsolete(policy))?;
-    if obsolete(policy) || !policy.provider_ready(node) { return Err(ureq::Error::ConnectionFailed); }
+    let shared = crate::transfer_slots::acquire(Priority::for_socket(), || obsolete(policy))
+        .map_err(|error| before_send_error(policy, error))?;
+    if obsolete(policy) { return Err(crate::origin::cancelled_before_send().into()); }
+    if !policy.provider_ready(node) { return Err(ureq::Error::ConnectionFailed.into()); }
     // Start the clock after admission, including any interrupted-slot grace.
     let timeout = Duration::from_secs(5).min(*details.timeout.after);
-    if timeout.is_zero() { return Err(ureq::Error::Timeout(details.timeout.reason)); }
-    let deadline = Instant::now() + timeout;
+    if timeout.is_zero() { return Err(ureq::Error::Timeout(details.timeout.reason).into()); }
     let host = details.uri.host().unwrap_or("?");
+    let deadline = Instant::now() + timeout;
     let result = dial_addresses(&addresses, deadline, |address, timeout| {
-        if obsolete(policy) { return Err(io::ErrorKind::Interrupted.into()); }
+        // Only a failed connect may try the next address. A lost admission
+        // ends the whole attempt before any SYN, without blocking the node.
+        if obsolete(policy) { return Ok(Err(DialError::Failed(crate::origin::cancelled_before_send()))); }
+        if let Some(file) = dial_file.take() {
+            let start = crate::origin::Start::TryDial { request: !ADMIT_REQ.with(std::cell::Cell::get) };
+            match Priority::current().admit(|level, changed| policy.pace(scope(), node, file, start,
+                level == 0, pausable(), generation(), crate::origin::is_torbox_media_host(host),
+                || cancelled() || changed())) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Err(DialError::Recheck)),
+                Err(error) => return Ok(Err(DialError::Failed(error))),
+            }
+        }
         let started = Instant::now();
         let result = TcpStream::connect_timeout(address, timeout);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -573,7 +624,7 @@ fn connect_with(policy: &Arc<crate::origin::Policy>, details: &ConnectionDetails
             Ok(_) => eprintln!("nvp: tcp-connect addr={address} host={host} ms={ms:.0} live={}", budget().live()),
             Err(error) => eprintln!("nvp: tcp-connect-failed addr={address} host={host} ms={ms:.0} err={error}"),
         }
-        result
+        result.map(Ok)
     });
     let mut stream = result.inspect_err(|error| {
         if !obsolete(policy) {
@@ -583,8 +634,8 @@ fn connect_with(policy: &Arc<crate::origin::Policy>, details: &ConnectionDetails
                 _ => {}
             }
         }
-    })?;
-    if obsolete(policy) { return Err(ureq::Error::ConnectionFailed); }
+    })??;
+    if obsolete(policy) { return Err(crate::origin::cancelled_before_send().into()); }
     configure_tcp(&stream)?;
     if let Some(proxy) = proxy {
         socks5(&mut stream, details.uri, proxy, deadline).map_err(|error| {
@@ -703,12 +754,22 @@ impl<In: Transport> Connector<In> for SocketConnector {
             return Ok(Some(Either::A(transport)));
         }
         let policy = crate::origin::policy_for(scope());
-        let target = prepare_connection(&policy, details)?;
-        let id = Priority::for_socket().admit(|level, changed|
-            self.budget.acquire_unless(level, generation(), || obsolete(&policy) || changed()))?;
-        let (stream, permit) = match connect_with(&policy, details, target) {
-            Ok(stream) => stream,
-            Err(error) => { self.budget.release(id); return Err(error); }
+        let (id, stream, permit) = loop {
+            let target = prepare_connection(&policy, details)
+                .map_err(|error| before_send_error(&policy, error))?;
+            let id = Priority::for_socket().admit(|level, changed|
+                self.budget.acquire_unless(level, generation(), || obsolete(&policy) || changed()))
+                .map_err(|error| before_send_error(&policy, error))?;
+            match connect_with(&policy, details, target) {
+                Ok((stream, permit)) => break (id, stream, permit),
+                // Another request spent the last start while we queued.
+                // Release every lease before returning to the pacing wait.
+                Err(DialError::Recheck) => self.budget.release(id),
+                Err(DialError::Failed(error)) => {
+                    self.budget.release(id);
+                    return Err(before_send_error(&policy, error));
+                }
+            }
         };
         let shutdown = match stream.try_clone() {
             Ok(shutdown) => shutdown,
@@ -847,13 +908,14 @@ impl<In: Transport> Transport for RequestTransport<In> {
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
         let output = &self.inner.buffers().output()[..amount];
         if output.starts_with(b"GET ") || output.starts_with(b"HEAD ") {
-            crate::transfer_slots::respect_backoff(&self.host, cancelled)?;
             let policy = crate::origin::policy_for(scope());
+            respect_backoff(&policy, &self.host, self.node)?;
+            if obsolete(&policy) { return Err(crate::origin::cancelled_before_send()); }
             if !take_request_admission() {
                 Priority::current().admit(|level, changed| policy.acquire_with_pacing(scope(), self.node,
                     self.file, false, level == 0, pausable(), generation(),
                     crate::origin::is_torbox_media_host(&self.host), || cancelled() || changed()))?;
-            } else if obsolete(&policy) || !policy.provider_ready(self.node) {
+            } else if !policy.provider_ready(self.node) {
                 return Err(ureq::Error::ConnectionFailed);
             }
             crate::metrics::issued();
@@ -875,6 +937,67 @@ mod tests {
     use super::*;
 
     fn socket_priority() -> u8 { Priority::for_socket().level() }
+
+    #[test]
+    fn a_seek_fenced_while_waiting_for_http_never_dials_or_loses_the_sentinel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let uri: ureq::http::Uri = format!("http://{address}/media").parse().unwrap();
+        let scope = 11_000_000 + u64::from(address.port());
+        let host = crate::origin::key(&uri);
+        let file = crate::origin::file_identity(&uri.to_string());
+        let policy = crate::origin::real_test_policy();
+        crate::origin::install_test_policy(scope, policy.clone());
+        for _ in 0..4 {
+            policy.acquire(scope, host, file, false, false, false, 1, || false).unwrap();
+        }
+        let budget = Arc::new(Budget::default());
+        let agent = ureq::Agent::with_parts(
+            ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(2))).build(),
+            SocketConnector { budget: budget.clone() }.chain(RequestConnector),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
+        let waiter = std::thread::spawn(move || {
+            scoped_scope(scope, || scoped_generation(1, || {
+                let request = agent.get(uri.to_string()).header("Range", "bytes=10-11");
+                crate::metrics::request(request, 10, 2).err()
+            }))
+        });
+        let until = Instant::now() + Duration::from_secs(2);
+        while policy.wait_remaining(scope, None).0.is_none() {
+            assert!(Instant::now() < until, "never reached the HTTP gate");
+            std::thread::yield_now();
+        }
+        policy.commit_seek(scope, crate::origin::new_seek_fence());
+        let error = waiter.join().unwrap().unwrap();
+        assert!(matches!(error, ureq::Error::Io(ref e)
+            if e.kind() == io::ErrorKind::Interrupted && e.to_string() == "cancelled-before-send"));
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(budget.peak(), 0);
+        assert_eq!(policy.held_connections(), 0);
+        assert_eq!(policy.charged_connections(host), 0);
+        assert_eq!(policy.wait_remaining(scope, None), (None, None));
+        crate::origin::remove_test_policy(scope);
+    }
+
+    #[test]
+    fn a_cancelled_preadmitted_get_preserves_the_terminal_error() {
+        let mut transport = RequestTransport {
+            inner: TlsInner { buffers: LazyBuffers::new(1024, 1024) },
+            host: "fixture.invalid".into(), node: 73, file: 41,
+        };
+        transport.buffers().output()[..4].copy_from_slice(b"GET ");
+        let timeout = NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::from_secs(1),
+            reason: ureq::Timeout::Connect,
+        };
+        let owner = Arc::new(Cancellation::default());
+        owner.cancel();
+        let result = owned(owner, || preadmitted(|| transport.transmit_output(4, timeout)));
+        assert!(matches!(result, Err(ureq::Error::Io(ref e))
+            if e.kind() == io::ErrorKind::Interrupted && e.to_string() == "cancelled-before-send"));
+    }
 
     #[test]
     fn read_ahead_cannot_evict_warm_seek_socket_or_take_last_live_slot() {

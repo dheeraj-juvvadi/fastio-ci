@@ -516,7 +516,7 @@ final class ResolvedPlaybackAndDiscoverySpeedTests: XCTestCase {
                 stream: .init(url: "https://media.invalid/\(index)"), rememberedAt: date,
                 linkAt: date, lastUsedAt: date)
         }
-        let entries = Dictionary(uniqueKeysWithValues: (0..<500).map { index in
+        let entries = Dictionary(uniqueKeysWithValues: (0..<DebridLinkCache.maxEntries).map { (index: Int) in
             ("account/\(index)", DebridLinkEntry(torrentID: "pack", fileID: index,
                 url: "https://media.invalid/\(index)", mintedAt: date, playbackKey: "film-\(index)"))
         })

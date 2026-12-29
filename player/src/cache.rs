@@ -234,8 +234,11 @@ fn build_agent_with_budget(proxy: Option<&str>, seek_pool: bool,
         .timeout_recv_response(Some(HEADER_TIMEOUT))
         .timeout_recv_body(None)
         .timeout_global(None)
-        .max_idle_connections(usize::from(seek_pool))
-        .max_idle_connections_per_host(usize::from(seek_pool))
+        // Two bounded playback ranges can finish together. Keep both
+        // checked-in sockets eligible for their next GET. The transport
+        // still owns and enforces the process-wide live socket budget.
+        .max_idle_connections(2 * usize::from(seek_pool))
+        .max_idle_connections_per_host(2 * usize::from(seek_pool))
         .max_idle_age(std::time::Duration::from_secs(if seek_pool { 60 } else { 15 }))
         // A3: keep the redirect chain so the resolved CDN host can become the
         // pinned URL for every later range instead of re-walking the 302.
@@ -653,6 +656,21 @@ fn block_refusal(url: &str, status: u16) {
 
 fn throttle_status(status: u16, retry_header: bool) -> bool {
     status == 429 || (status == 503 && retry_header)
+}
+
+// The request-local seek fence is gone by the time request_since returns.
+// Admission carries its decision out as Interrupted("cancelled-before-send").
+// A wrapped cancellation must not be retried as a broken keep-alive either.
+fn withdrawn_io(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Interrupted || error.get_ref().is_some_and(|cause| {
+        let reason = cause.to_string();
+        reason.contains("cancelled-before-send") || reason.contains("cancelled_before_send")
+            || reason.contains("superseded")
+    })
+}
+
+fn withdrawn_origin(error: &ureq::Error) -> bool {
+    matches!(error, ureq::Error::Io(e) if withdrawn_io(e))
 }
 
 fn throttle_deadline(now: u64, retry_after: Option<u64>) -> u64 {
@@ -1876,6 +1894,10 @@ pub struct Shared {
     background_agent: ureq::Agent,
     #[cfg(test)]
     socket_budget: Arc<crate::transport::Budget>,
+    #[cfg(test)]
+    transport_retry_count: AtomicU64,
+    #[cfg(test)]
+    offline_assists: Mutex<Option<std::sync::mpsc::Sender<AssistJob>>>,
     stream_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     worker_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     stop_cancel: Arc<crate::transport::Cancellation>,
@@ -1921,6 +1943,9 @@ pub struct Shared {
     /// generation: only the newest may move the playhead, and every older
     /// response ends at the next chunk boundary.
     req_gen: AtomicU64,
+    /// A player seek can withdraw admission before its replacement GET
+    /// advances req_gen. Do not let the old client re-register that offset.
+    withdrawn_gen: AtomicU64,
     /// The client connection that owns the playhead, or 0 before the first
     /// GET. C2.1: only that connection (or a real seek from a new one) retires
     /// the reads in flight, so a probe or a parallel range cannot push the
@@ -2306,14 +2331,15 @@ impl Shared {
     /// arrived. This, not arrival order, decides who falls into `read_passive`.
     fn superseded(&self, generation: u64) -> bool {
         generation != 0 && generation != PARALLEL_GEN
-            && self.req_gen.load(Ordering::Relaxed) != generation
+            && (self.req_gen.load(Ordering::Acquire) != generation
+                || self.withdrawn_gen.load(Ordering::Acquire) == generation)
     }
 
     /// True while this read is the one that owns the playhead: only such a
     /// read moves the cursor, extends a cached island, or advances `read_pos`.
     fn owns_playhead(&self, generation: u64) -> bool {
         generation != 0 && generation != PARALLEL_GEN
-            && self.req_gen.load(Ordering::Relaxed) == generation
+            && !self.superseded(generation)
     }
 
     fn origin_admission(&self, generation: u64) -> (u64, u64) {
@@ -2438,29 +2464,34 @@ impl Shared {
     /// within 30 s of the run's end, open the continuation there now.
     fn continue_from_cache(&self, off: u64, remaining: u64, generation: u64) {
         let _request = self.request_gate.lock().expect("request gate");
+        if let Some(end) = self.cached_continuation(off, remaining, generation) {
+            let _ = self.start_stream(end, self.inner.total, false, false,
+                std::time::Instant::now(), generation);
+        }
+    }
+
+    fn cached_continuation(&self, off: u64, remaining: u64, generation: u64) -> Option<u64> {
         if remaining == 0 || (off < 2 * BLOCK && remaining <= 65536)
-            || off >= self.inner.total || !self.owns_playhead(generation) { return; }
+            || off >= self.inner.total || !self.owns_playhead(generation) { return None; }
         // mpv requests the whole file while it reads the container header
         // for a resume. This generation is metadata, even when the initial
         // bytes happen to be cached. A speculative continuation at 2 MiB
         // steals a connection from the actual resume cluster. Missing
         // header bytes still use the bounded metadata path in stream_at.
         if generation == self.head_gen.load(Ordering::Relaxed)
-            && self.resume_head(off, generation) { return; }
-        let Some(end) = self.cached_run_end(off) else { return; };
+            && self.resume_head(off, generation) { return None; }
+        let end = self.cached_run_end(off)?;
         if end.saturating_sub(off) >= remaining && self.passive_spans.lock().expect("passive spans")
             .iter().any(|(start, span)| span.speculative.is_some() && *start < off.saturating_add(remaining)
-                && start.saturating_add(span.len() as u64) > off && self.span_current(span)) { return; }
+                && start.saturating_add(span.len() as u64) > off && self.span_current(span)) { return None; }
         let (_, target) = self.window_bounds(0.0, 120.0);
-        if end >= target.min(self.real_end()) { return; }
+        if end >= target.min(self.real_end()) { return None; }
         let bps = self.bitrate.load(Ordering::Relaxed).max(1);
         // The client drains the island at link speed, so waiting until it
         // reaches the edge adds the origin's TTFB to a stall. A run shorter
         // than the 120 s window is continued now, not when it runs out.
-        if end.saturating_sub(off) >= bytes_for_seconds(bps, 120) { return; }
-        if self.covered_now(end) { return; }
-        let _ = self.start_stream(end, self.inner.total, false, false,
-            std::time::Instant::now(), generation);
+        if end.saturating_sub(off) >= bytes_for_seconds(bps, 120) || self.covered_now(end) { return None; }
+        Some(end)
     }
 
     fn stream_at(&self, off: u64, metadata: bool, generation: u64) -> Result<Arc<crate::streaming::Region>> {
@@ -2866,6 +2897,39 @@ impl Shared {
         self.receive_stream_response(region, requested_at, None, generation);
     }
 
+    fn withdraw_stream(&self, region: &crate::streaming::Region, position: u64, generation: u64) {
+        // A cancelled optional lane never retires the working primary.
+        // Nor may a pre-open with no client retire a future first GET.
+        if !region.metadata && !region.supply_assist && self.owns_playhead(generation) {
+            // A link swap or a replacement body can also cancel the old
+            // token. Only the still-registered playback owner may retire
+            // the client waiting on this particular admission.
+            let regions = self.streams.regions.lock().expect("origin streams");
+            if regions.iter().any(|r| std::ptr::eq(r.as_ref(), region))
+                && (!region.cancel.cancelled() || !regions.iter().any(|r| !r.metadata && !r.supply_assist
+                    && !std::ptr::eq(r.as_ref(), region) && active_lane(r) && r.pending(position))) {
+                self.withdrawn_gen.fetch_max(generation, Ordering::Release);
+            }
+        }
+        // Clear just this attempt. Other offsets have independent retry budgets.
+        self.refetch.lock().expect("refetch guard").complete(position, position.saturating_add(1));
+        region.cancel.cancel();
+        self.signal();
+    }
+
+    fn wait_stream_retry(&self, retries: u32, obsolete: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now()
+            + std::time::Duration::from_millis(idle_backoff_ms(retries));
+        loop {
+            // Recheck even on the last wake. A replacement must never
+            // donate its generation to the failed body's next Range.
+            if obsolete() { return false; }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() { return true; }
+            if !self.wait(left.min(std::time::Duration::from_millis(100))) { return false; }
+        }
+    }
+
     /// Pump one origin body into its region. `preopened` lets startup hand over
     /// the opening 206 it already has, so metadata is cut through without a
     /// second request. Metadata regions send a bounded Range; ordinary playback
@@ -2986,6 +3050,12 @@ impl Shared {
                 self.req_gen.load(Ordering::Acquire)
             } else { generation };
             let (origin_scope, origin_generation) = self.stream_admission(owner, region.metadata, priority);
+            let playback_generation = if origin_scope == self.scope { origin_generation } else { 0 };
+            let retry_obsolete = || region.cancel.cancelled() || self.stop_cancel.cancelled()
+                || self.inner.stop.load(Ordering::Acquire) || self.inner.link.version() != version
+                || !region.metadata && self.superseded(owner)
+                || origin_generation != 0 && crate::origin::policy_for(origin_scope)
+                    .is_superseded(origin_scope, origin_generation);
             let response = match preopened.take() {
                 Some(response) => Ok(response),
                 None => {
@@ -3058,6 +3128,13 @@ impl Shared {
             };
             let mut response = match response {
                 Ok(response) => response,
+                Err(ref error) if withdrawn_origin(error) || attempt.cancelled() || retry_obsolete() => {
+                    // A seek_commit can leave req_gen unchanged. Do this before
+                    // logging a retry, sleeping or acquiring another route.
+                    let withdrawn = if self.inner.link.version() == version { playback_generation } else { 0 };
+                    self.withdraw_stream(&region, position, withdrawn);
+                    return;
+                }
                 Err(_) if assist_file.is_some() => {
                     // Give this optional range back without retrying
                     // connection setup in a loop.
@@ -3065,22 +3142,9 @@ impl Shared {
                     self.signal();
                     return;
                 }
-                // Supersession is per-cache: the process-wide newest generation
-                // also counts requests made by other Cache instances (each test
-                // owns one), which silently cancelled this stream and left the
-                // client waiting forever.
                 Err(_) if !region.metadata && generation != PARALLEL_GEN
-                    && ((origin_generation != 0 && crate::origin::policy_for(origin_scope)
-                        .is_superseded(origin_scope, origin_generation))
-                        || !self.stream_survives_seek(&region, self.cursor.load(Ordering::Acquire))) => {
-                    self.refetch.lock().expect("refetch guard").clear();
-                    region.cancel.cancel();
-                    self.signal();
-                    return;
-                }
-                // Our own cancel aborts the connect with the same error.
-                Err(_) if region.cancel.cancelled() || self.inner.stop.load(Ordering::Acquire) => {
-                    self.signal();
+                    && !self.stream_survives_seek(&region, self.cursor.load(Ordering::Acquire)) => {
+                    self.withdraw_stream(&region, position, 0);
                     return;
                 }
                 Err(_) => {
@@ -3092,9 +3156,15 @@ impl Shared {
                     // fresh socket first; the refetch guard still bounds it.
                     if blocked.is_none() && transport_retries < 2 {
                         transport_retries += 1;
+                        #[cfg(test)]
+                        self.transport_retry_count.fetch_add(1, Ordering::Relaxed);
                         eprintln!("nvp: origin-transport-retry offset={position} try={transport_retries}");
                         let backoff = std::time::Duration::from_millis(150 * u64::from(transport_retries));
                         if !self.wait(backoff) { return; }
+                        if attempt.cancelled() || retry_obsolete() {
+                            self.withdraw_stream(&region, position, 0);
+                            return;
+                        }
                         continue;
                     }
                     let reason = blocked.unwrap_or("origin transport failed");
@@ -3118,6 +3188,10 @@ impl Shared {
                     return;
                 }
                 self.inner.link.notice_status(status);
+                if attempt.cancelled() || retry_obsolete() {
+                    self.withdraw_stream(&region, position, 0);
+                    return;
+                }
                 self.refetch.lock().expect("refetch guard").clear();
                 continue;
             }
@@ -3159,6 +3233,10 @@ impl Shared {
                 }
                 // An expired CDN token: drop the pin once, retry this range
                 // through the redirector, and let that response re-pin.
+                if attempt.cancelled() || retry_obsolete() {
+                    self.withdraw_stream(&region, position, 0);
+                    return;
+                }
                 if matches!(status, 403 | 410) && self.inner.unpin(&url) {
                     self.refetch.lock().expect("refetch guard").clear();
                     continue;
@@ -3207,8 +3285,8 @@ impl Shared {
                 .filter(|file| file.total == self.real_end());
             let mut filling = false;
             let mut sample_setup = media.is_some() || assist_file.is_some();
-            let mut completed = (bounded_stream && !region.metadata
-                && declared == remaining && remaining <= PASSIVE_CHUNK)
+            let mut completed = (bounded_stream && !region.metadata && declared == remaining
+                && (remaining <= PASSIVE_CHUNK || assist.is_some_and(|r| r.primary.is_some())))
                 .then(|| ResponseCapture::new(response_start, remaining));
             let mut body = response.reader();
             let last = Arc::new(AtomicU64::new(crate::origin::now_ms()));
@@ -3343,6 +3421,11 @@ impl Shared {
                     }
                     Ok(amount) => amount,
                     Err(_) if region.cancel.cancelled() => break,
+                    Err(error) if !timed_out.load(Ordering::Acquire)
+                        && (withdrawn_io(&error) || attempt.cancelled() || retry_obsolete()) => {
+                        self.withdraw_stream(&region, position, playback_generation);
+                        break;
+                    }
                     Err(_) => {
                         if !timed_out.load(Ordering::Acquire) {
                             retry_reason = Some("origin body failed");
@@ -3428,12 +3511,24 @@ impl Shared {
                         if !active_lane(primary) || primary.awaiting_demand.load(Ordering::Acquire)
                             || primary.read_ahead_waiting.load(Ordering::Acquire) {
                             probe.reset();
-                        } else if probe.observe(now, front, position) && position < limit
-                            && primary.speed(now).is_some() && route.current()
-                            && node.is_some_and(|host| self.cancel_shared_assist(&region, request.epoch,
-                                host, route.revision, now)) {
-                            eprintln!("nvp: origin-assist-cancel reason=shared-link at={position} primary={front}");
-                            break;
+                        } else if position < limit {
+                            match probe.payload(now, front, region.start, position) {
+                                buffer::AssistLink::Independent if priority > 0 => {
+                                    self.confirm_independent(&region, request.epoch, probe);
+                                }
+                                buffer::AssistLink::Shared if primary.speed(now).is_some() && route.current() => {
+                                    if let Some(host) = node {
+                                        let prefix = completed.as_ref().and_then(|capture|
+                                            capture.delivered(position, &assembler.buf));
+                                        if self.cancel_shared_assist(&region, request.epoch, host,
+                                            route.revision, now, prefix) {
+                                            eprintln!("nvp: origin-assist-cancel reason=shared-link at={position} primary={front}");
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -3453,6 +3548,7 @@ impl Shared {
             drop(stop);
             if !drained { attempt.cancel(); }
             drop(body);
+            drop(response);
             let _ = watchdog.join();
             // Publish before releasing the footer permit or scheduling any
             // disk work. A corrected listing is complete at the real end.
@@ -3473,6 +3569,22 @@ impl Shared {
                 || self.inner.link.version() != version {
                 self.refetch.lock().expect("refetch guard").clear();
                 break;
+            }
+            if !region.metadata && !slice && position == region.partition_end.load(Ordering::Acquire)
+                && position == region.limit.load(Ordering::Acquire) && position < self.real_end()
+                && (drained || !bounded_stream) && route.current() {
+                // A bounded response has reached EOF and its socket is back
+                // in the pool. An open-ended response cut at a provisional
+                // split had to close first. Never wait here for the peer.
+                if let Some(file) = assist_file.or(media.as_ref()) {
+                    self.advance_partition(&region, file, route.revision, crate::origin::now_ms());
+                }
+                break;
+            }
+            if (resume_starved || retry_reason.is_some() || timed_out.load(Ordering::Acquire)
+                || capped == Some(position) && !drained) && retry_obsolete() {
+                self.withdraw_stream(&region, position, 0);
+                return;
             }
             if resume_starved {
                 eprintln!("nvp: origin-reopen reason=decoder-starved offset={position}");
@@ -3512,16 +3624,9 @@ impl Shared {
                     return;
                 }
                 eprintln!("nvp: origin-body-retry offset={position} reason={reason} try={body_retries}");
-                let until = std::time::Instant::now()
-                    + std::time::Duration::from_millis(idle_backoff_ms(body_retries));
-                while std::time::Instant::now() < until {
-                    if region.cancel.cancelled() || self.inner.stop.load(Ordering::Acquire)
-                        || self.inner.link.version() != version {
-                        self.refetch.lock().expect("refetch guard").clear();
-                        return;
-                    }
-                    let left = until.saturating_duration_since(std::time::Instant::now());
-                    if !self.wait(left.min(std::time::Duration::from_millis(100))) { return; }
+                if !self.wait_stream_retry(body_retries, retry_obsolete) {
+                    self.withdraw_stream(&region, position, 0);
+                    return;
                 }
                 continue;
             }
@@ -3534,13 +3639,9 @@ impl Shared {
                 return;
             }
             eprintln!("nvp: origin-idle-timeout offset={position} idle_ms={idle_ms}");
-            let backoff = idle_backoff_ms(idle_retries);
-            let until = std::time::Instant::now() + std::time::Duration::from_millis(backoff);
-            while std::time::Instant::now() < until {
-                if region.cancel.cancelled() || self.inner.stop.load(Ordering::Acquire)
-                    || self.inner.link.version() != version { return; }
-                let left = until.saturating_duration_since(std::time::Instant::now());
-                if !self.wait(left.min(std::time::Duration::from_millis(100))) { return; }
+            if !self.wait_stream_retry(idle_retries, retry_obsolete) {
+                self.withdraw_stream(&region, position, 0);
+                return;
             }
         }
         assembler.finish(self.real_end(), |block, data| self.insert_block(block, Arc::new(data)));
@@ -3671,7 +3772,11 @@ impl Shared {
         for lane in live {
             let position = lane.position.load(Ordering::Acquire);
             // Waiting for the first byte of a new request is not throughput.
-            let rate = if position <= lane.start { None } else { lane.sample_rate(now, position) };
+            // This diagnostic starts on the first underrun. The live ring
+            // already has a full-second sample unless it just opened/parked.
+            let rate = if position <= lane.start { None } else {
+                lane.sample_rate(now, position).or_else(|| lane.speed(now))
+            };
             lanes += 1;
             supply = supply.zip(rate).map(|(sum, rate)| sum.saturating_add(rate));
             eprintln!("nvp: starved-lane start={} at={position} limit={} assist={} Bps={}",
@@ -3832,7 +3937,10 @@ impl Shared {
             if self.inner.stop.load(Ordering::Acquire) || client.is_some_and(client_gone) {
                 bail!("cache read cancelled");
             }
-            if self.epoch.load(Ordering::Acquire) != epoch { bail!("cache read superseded"); }
+            if self.epoch.load(Ordering::Acquire) != epoch
+                || generation != 0 && self.withdrawn_gen.load(Ordering::Acquire) == generation {
+                bail!("cache read superseded");
+            }
             let version = self.inner.link.version();
             if let Some(amount) = self.read_passive_span(off, output)
                 .or_else(|| self.read_metadata_span(off, output))
@@ -4269,12 +4377,13 @@ impl Shared {
         let combined = self.buffered_ahead_secs() + report.ahead.unwrap_or_default();
         let recently_helped = recent_assist(*self.last_supply_assist.lock().expect("last supply assist"), epoch, now);
         let low = starved || report.can_assist(now, epoch, settle_until, frame, full, throttled);
+        let setup_ms = self.assist_ttfb_ms.load(Ordering::Relaxed);
         let (decision, file, probe) = {
             let mut readers = self.assist_readers.lock().expect("assist readers");
             let Some(reader) = readers.iter_mut().find(|r| r.owns(&primary)) else { return; };
             let Some(decision) = reader.sample.player_shortage(&primary, AssistObservation {
                 now, report, combined, required, average, low, starved, recently_helped,
-                setup_ms: self.assist_ttfb_ms.load(Ordering::Relaxed),
+                setup_ms,
             }) else { return; };
             (decision, reader.file.clone(), buffer::AssistProbe::new(reader.sample.before_split, required as u64))
         };
@@ -4287,7 +4396,9 @@ impl Shared {
         let split = assist_split(&primary, position, total, stride, decision.predicted, decision.stalled);
         let ceiling = cursor.saturating_add(self.ahead_storage().min(self.ahead_byte_ceiling)
             .min(bytes_for_seconds(bps, 6)));
-        let end = split.saturating_add(2 * stride).min(total).min(ceiling);
+        let span = decision.predicted.filter(|_| old_limit == total)
+            .map_or(2 * stride, |p| p.helper_bytes(stride, setup_ms));
+        let end = split.saturating_add(span).min(total).min(ceiling);
         // A completed helper can share the trailing part of a crawling
         // partition when the next block after it is already present.
         let remaining = old_limit.saturating_sub(position);
@@ -4303,16 +4414,13 @@ impl Shared {
             decision.predicted.is_some() as u8, starved as u8, frame as u8);
     }
 
-    /// The caller holds request_gate. Admit just one bounded, missing
-    /// partition. The transport still acquires the process-wide socket
-    /// permit and the same four kernel leases as previews and downloads.
-    fn assign_assist(&self, primary: Arc<crate::streaming::Region>, file: AssistFile,
-        split: u64, end: u64, epoch: u64, kind: AssistKind, probe: buffer::AssistProbe) -> Option<u64> {
-        let demand = kind != AssistKind::Background;
+    /// Advisory checks apply to every additional GET, including an already
+    /// warm connection. Transport still performs the actual admission.
+    fn assist_generation(&self, file: &AssistFile, epoch: u64, kind: AssistKind) -> Option<u64> {
         let total = self.real_end();
         let url = self.inner.url_now();
         let generation = self.req_gen.load(Ordering::Acquire);
-        if self.throttled() || !self.size_confirmed.load(Ordering::Acquire)
+        if self.superseded(generation) || self.throttled() || !self.size_confirmed.load(Ordering::Acquire)
             || !self.metadata_valid.load(Ordering::Acquire) || !file.matches(&url, total)
             || self.epoch.load(Ordering::Acquire) != epoch || self.inner.stop.load(Ordering::Acquire) {
             return None;
@@ -4327,7 +4435,7 @@ impl Shared {
         let revision = self.inner.routes.state.lock().expect("origin route").revision;
         if kind != AssistKind::Handoff && self.assist_cooldown.lock().expect("assist cooldown")
             .is_some_and(|cool| cool.active(key, revision, crate::origin::now_ms())) { return None; }
-        let ready = if demand {
+        let ready = if kind != AssistKind::Background {
             self.assist_host(host) && policy.can_reopen_media(self.scope, key, file_id)
         } else {
             policy.media_lane_ready(self.scope, key)
@@ -4336,6 +4444,16 @@ impl Shared {
         if !ready || crate::transfer_slots::cooling_down(host) || !crate::transfer_slots::room_for_assist() {
             return None;
         }
+        Some(generation)
+    }
+
+    /// The caller holds request_gate. Admit just one bounded, missing
+    /// partition. The transport still acquires the process-wide socket
+    /// permit and the same four kernel leases as previews and downloads.
+    fn assign_assist(&self, primary: Arc<crate::streaming::Region>, file: AssistFile,
+        split: u64, end: u64, epoch: u64, kind: AssistKind, probe: buffer::AssistProbe) -> Option<u64> {
+        let generation = self.assist_generation(&file, epoch, kind)?;
+        let total = self.real_end();
         let shared = self.self_weak.get()?.upgrade()?;
         let end = missing_assist_end(split, end, total, |block| self.assist_block_present(block, split))?;
         let handoff = kind == AssistKind::Handoff;
@@ -4362,6 +4480,7 @@ impl Shared {
             if !handoff {
                 *self.assist_partition.lock().expect("assist partition") = Some(AssistPartition {
                     primary: primary.clone(), helper: region.clone(), old_limit, old_partition, epoch,
+                    independent: None,
                 });
             }
             primary.partition_end.store(split, Ordering::Release);
@@ -4370,19 +4489,110 @@ impl Shared {
             region
         };
         if handoff { primary.cancel.cancel(); }
-        shared.spawn_worker(move |shared| {
-            // An adjacent helper can also steal bandwidth while the primary
-            // finishes its current partition. The original boundary is
-            // restored verbatim on cancellation, even at split == old_limit.
-            let primary = (!handoff).then_some(primary.as_ref());
+        shared.start_assist(AssistJob { region, primary: (!handoff).then_some(primary),
+            file, generation, epoch, probe, demand: kind != AssistKind::Background });
+        Some(end)
+    }
+
+    fn start_assist(self: &Arc<Self>, job: AssistJob) {
+        #[cfg(test)]
+        if let Some(sink) = self.offline_assists.lock().unwrap().as_ref() {
+            sink.send(job).expect("offline assist receiver");
+            return;
+        }
+        self.spawn_worker(move |shared| {
+            let AssistJob { region, primary, file, generation, epoch, probe, demand } = job;
             let receive = || shared.receive_stream_with_slice(region.clone(),
                 std::time::Instant::now(), None, generation, false,
-                Some(AssistRequest { file: &file, primary, epoch, probe }), None);
+                Some(AssistRequest { file: &file, primary: primary.as_deref(), epoch, probe }), None);
             if demand { crate::transport::scoped_priority(1, receive); }
             else { crate::transport::background(receive); }
-            if !handoff { shared.finish_assist(&region); }
+            if primary.is_some() { shared.finish_assist(&region); }
         });
-        Some(end)
+    }
+
+    fn confirm_independent(&self, helper: &Arc<crate::streaming::Region>, epoch: u64,
+        mut probe: buffer::AssistProbe) {
+        let mut slot = self.assist_partition.lock().expect("assist partition");
+        if let Some(pair) = slot.as_mut().filter(|a| a.epoch == epoch && Arc::ptr_eq(&a.helper, helper)) {
+            probe.reset();
+            pair.independent = Some(probe);
+        }
+    }
+
+    fn advance_partition(&self, finished: &Arc<crate::streaming::Region>, file: &AssistFile,
+        revision: u64, now: u64) {
+        let Some(shared) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else { return; };
+        let gate = self.request_gate.lock().expect("request gate");
+        if let Some(job) = self.leapfrog(finished, file, revision, now) {
+            drop(gate);
+            eprintln!("nvp: origin-assist-next finished={} split={} end={}",
+                finished.position.load(Ordering::Acquire), job.region.start, job.region.limit.load(Ordering::Acquire));
+            shared.start_assist(job);
+        } else if !finished.cancel.cancelled()
+            && !self.streams.regions.lock().expect("origin streams").iter().any(|r| active_lane(r))
+            && self.validated_file().is_some_and(|v| v.revision == revision && v.file == *file) {
+            // A shared-cap cancellation left a verified prefix at this
+            // seam. Start at its first hole, even for an unaligned tail.
+            let at = finished.position.load(Ordering::Acquire);
+            let generation = self.req_gen.load(Ordering::Acquire);
+            if let Some(end) = self.cached_continuation(at, self.real_end().saturating_sub(at), generation) {
+                let _ = crate::transport::scoped_priority(2, || self.start_stream(end, self.inner.total,
+                    false, false, std::time::Instant::now(), generation));
+            }
+        }
+    }
+
+    /// Under request_gate, exchange only the completed member of a proven
+    /// pair. The other body keeps pumping. Never claim past a hole in a
+    /// finished helper, or let two simultaneous completions claim one job.
+    fn leapfrog(&self, finished: &Arc<crate::streaming::Region>, file: &AssistFile, revision: u64,
+        now: u64) -> Option<AssistJob> {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let report = (*self.player_reserve.lock().expect("player reserve"))?;
+        let starved = self.decoder_starved(report, now, epoch);
+        if !self.startup.frame_seen() || now < self.settle_until.load(Ordering::Acquire)
+            || !starved && !report.playing(now, epoch) || self.window_full.load(Ordering::Acquire)
+            || self.origin_reason.lock().expect("origin reason").is_some()
+            || self.buffered_ahead_secs() + report.ahead.unwrap_or_default() >= 5.0 { return None; }
+        let generation = self.assist_generation(file, epoch, AssistKind::Playback)?;
+        let validated = self.validated_file()?;
+        if validated.revision != revision || validated.file != *file { return None; }
+        let cursor = self.cursor.load(Ordering::Acquire);
+        let bps = self.bitrate.load(Ordering::Relaxed);
+        let ceiling = cursor.saturating_add(self.ahead_storage_at(cursor).min(self.ahead_byte_ceiling)
+            .min(bytes_for_seconds(bps, 6))).min(self.real_end());
+        let mut regions = self.streams.regions.lock().expect("origin streams");
+        let mut slot = self.assist_partition.lock().expect("assist partition");
+        let pair = slot.as_ref().filter(|a| a.epoch == epoch)?;
+        let probe = pair.independent?;
+        let peer = if Arc::ptr_eq(finished, &pair.primary) { pair.helper.clone() }
+            else if Arc::ptr_eq(finished, &pair.helper) { pair.primary.clone() }
+            else { return None; };
+        let boundary = finished.partition_end.load(Ordering::Acquire);
+        let peer_end = peer.partition_end.load(Ordering::Acquire);
+        let peer_pos = peer.position.load(Ordering::Acquire);
+        if finished.cancel.cancelled() || finished.error().is_some()
+            || finished.position.load(Ordering::Acquire) != boundary
+            || finished.limit.load(Ordering::Acquire) != boundary
+            || !active_lane(&peer) || peer_pos <= peer.start || peer.limit.load(Ordering::Acquire) != peer_end
+            || peer.awaiting_demand.load(Ordering::Acquire) || peer.read_ahead_waiting.load(Ordering::Acquire)
+            || peer.speed(now).is_some_and(|rate| rate == 0 || rate.saturating_mul(8) >= bps)
+            || !regions.iter().any(|r| Arc::ptr_eq(r, finished))
+            || !regions.iter().any(|r| Arc::ptr_eq(r, &peer))
+            || regions.iter().any(|r| !Arc::ptr_eq(r, &peer) && active_lane(r))
+            || !self.file_current(&validated) || self.epoch.load(Ordering::Acquire) != epoch { return None; }
+        let (gap, through) = if boundary > peer_end { (peer_end, boundary) } else { (boundary, peer.start) };
+        if gap > through || self.resident_end(gap, through) != through { return None; }
+        let split = self.resident_end(boundary.max(peer_end), ceiling);
+        let limit = split.saturating_add(2 * assist_stride(bps)).min(ceiling);
+        let end = missing_assist_end(split, limit, file.total, |b| self.assist_block_present(b, split))?;
+        let region = Arc::new(crate::streaming::Region::supply_partition(split, end));
+        if regions.len() >= CONN_CAP { regions.retain(|r| active_lane(r)); }
+        regions.push(region.clone());
+        *slot = Some(AssistPartition { primary: peer.clone(), helper: region.clone(),
+            old_limit: peer_end, old_partition: peer_end, epoch, independent: Some(probe) });
+        Some(AssistJob { region, primary: Some(peer), file: file.clone(), generation, epoch, probe, demand: true })
     }
 
     fn finish_assist(&self, helper: &Arc<crate::streaming::Region>) {
@@ -4399,15 +4609,36 @@ impl Shared {
     }
 
     fn cancel_shared_assist(&self, helper: &Arc<crate::streaming::Region>, epoch: u64,
-        host: u64, revision: u64, now: u64) -> bool {
+        host: u64, revision: u64, now: u64, prefix: Option<ResidentSpan>) -> bool {
         let regions = self.streams.regions.lock().expect("origin streams");
         let mut slot = self.assist_partition.lock().expect("assist partition");
         // A late sample cannot poison a new route or retire a replacement.
         let Some(assignment) = slot.as_ref().filter(|a| Arc::ptr_eq(&a.helper, helper))
             else { return false; };
         if self.epoch.load(Ordering::Acquire) != epoch || !active_lane(helper)
+            || !self.metadata_valid.load(Ordering::Acquire)
             || self.inner.routes.state.lock().expect("origin route").revision != revision
-            || !assignment.restore(&regions, epoch) { return false; }
+            || !assignment.current(&regions, epoch)
+            || !regions.iter().any(|r| Arc::ptr_eq(r, helper)) { return false; }
+        let through = helper.position.load(Ordering::Acquire);
+        if let Some(mut span) = prefix.filter(|s| helper.start.checked_add(s.len() as u64) == Some(through)) {
+            // Complete blocks already live in hot/cold. Pin as many as
+            // fit alongside the partial tail without enlarging the cache.
+            let mut start = helper.start;
+            while span.len() > PASSIVE_CHUNK as usize {
+                let bytes = span.chunks.remove(0).len();
+                span.length -= bytes;
+                start += bytes as u64;
+            }
+            self.retain_passive_span(start, span);
+        }
+        if assignment.primary.partition_end.load(Ordering::Acquire) < helper.start
+            || self.resident_end(helper.start, through) > helper.start {
+            // Leave the primary fenced at the first retained byte. Reading
+            // through an open HTTP response would transfer the prefix twice.
+            // advance_partition rechecks residency when the seam is reached.
+            helper.cancel.cancel();
+        } else if !assignment.restore(&regions, epoch) { return false; }
         slot.take();
         *self.assist_cooldown.lock().expect("assist cooldown") =
             Some(AssistCooldown::new(host, revision, now));
@@ -4427,7 +4658,8 @@ impl Shared {
 
     /// Do not throw away an open primary at a provisional boundary. If the
     /// helper is still in setup, let this socket take the range back now.
-    /// Otherwise keep the body parked until the split succeeds or rolls back.
+    /// Once the pair proves additive bandwidth there is no reason to park:
+    /// the pump can request the next missing partition immediately.
     fn wait_at_split(&self, primary: &Arc<crate::streaming::Region>, position: u64) -> bool {
         {
             let regions = self.streams.regions.lock().expect("origin streams");
@@ -4445,6 +4677,7 @@ impl Shared {
                 self.signal();
                 return restored;
             }
+            if assignment.independent.is_some() { return false; }
         }
         self.wait(std::time::Duration::from_millis(100))
     }
@@ -5608,7 +5841,8 @@ impl AssistFile {
 
     fn accepts(&self, response: &ureq::http::Response<ureq::Body>, start: u64, end: u64) -> bool {
         let range = response.headers().get("content-range").and_then(|v| v.to_str().ok());
-        range.is_some_and(|value| exact_assist_range(value, start, end, self.total,
+        original_representation(response.headers())
+            && range.is_some_and(|value| exact_assist_range(value, start, end, self.total,
             response.body().content_length()))
             && Self::from_response(response).as_ref() == Some(self)
     }
@@ -5733,6 +5967,16 @@ struct AssistReader {
     sample: AssistSample,
 }
 
+struct AssistJob {
+    region: Arc<crate::streaming::Region>,
+    primary: Option<Arc<crate::streaming::Region>>,
+    file: AssistFile,
+    generation: u64,
+    epoch: u64,
+    probe: buffer::AssistProbe,
+    demand: bool,
+}
+
 #[derive(Clone, Copy)]
 struct AssistRequest<'a> {
     file: &'a AssistFile,
@@ -5764,6 +6008,9 @@ struct AssistPartition {
     old_limit: u64,
     old_partition: u64,
     epoch: u64,
+    /// Proof of simultaneous, additive payload delivery. Every pair starts
+    /// a fresh comparison clock, even when it inherits a proven split.
+    independent: Option<buffer::AssistProbe>,
 }
 
 impl AssistPartition {
@@ -5771,20 +6018,26 @@ impl AssistPartition {
         self.helper.position.load(Ordering::Acquire) < self.helper.limit.load(Ordering::Acquire)
     }
 
-    /// Called under the stream table lock. An exact seam is still a live
-    /// HTTP body, even though active_lane returns false there. Restore the
-    /// old limit first so the stricter partition fence remains in effect
-    /// until the former owner can safely publish through it.
-    fn restore(&self, regions: &[Arc<crate::streaming::Region>], epoch: u64) -> bool {
-        let split = self.helper.start;
+    /// An exact seam can still have a live HTTP body. When the farther
+    /// lane finished first, cached bytes may separate the two owners.
+    fn current(&self, regions: &[Arc<crate::streaming::Region>], epoch: u64) -> bool {
+        let split = self.primary.partition_end.load(Ordering::Acquire);
         if self.epoch != epoch || !self.incomplete() || self.old_limit < split
+            || split > self.helper.start || split < self.helper.start && self.independent.is_none()
             || self.primary.cancel.cancelled() || self.primary.error().is_some()
             || self.primary.position.load(Ordering::Acquire) > split
             || self.primary.limit.load(Ordering::Acquire) != split
-            || self.primary.partition_end.load(Ordering::Acquire) != split
             || !regions.iter().any(|r| Arc::ptr_eq(r, &self.primary))
             || regions.iter().any(|r| !r.metadata && !Arc::ptr_eq(r, &self.primary)
                 && !Arc::ptr_eq(r, &self.helper) && active_lane(r)) { return false; }
+        true
+    }
+
+    fn restore(&self, regions: &[Arc<crate::streaming::Region>], epoch: u64) -> bool {
+        // Never expand across a committed range. Restore the ordinary
+        // limit before releasing the stricter partition fence.
+        if !self.current(regions, epoch)
+            || self.primary.partition_end.load(Ordering::Acquire) != self.helper.start { return false; }
         self.helper.cancel.cancel();
         self.primary.limit.store(self.old_limit, Ordering::Release);
         self.primary.partition_end.store(self.old_partition, Ordering::Release);
@@ -5856,11 +6109,21 @@ impl AssistSample {
         // Only a bounded remainder can inherit demand from a prior split.
         let continuing = starved && recently_helped
             && primary.partition_end.load(Ordering::Acquire) != u64::MAX;
+        // A nearly level 80 Mbps stream can be a packet short on the
+        // control tick. Without a falling reserve, require a material
+        // sustained deficit before using the low-reserve fallback.
+        let short = measured.is_some_and(|rate| starved || rate < average * 0.95);
         if predicted.is_none() && !(low && combined < 5.0
-            && (continuing || starved && speed.is_some() || measured.is_some())) { return None; }
+            && (continuing || starved && speed.is_some() || short)) { return None; }
         let stalled = starved && speed == Some(0) || predicted.map(|p| p.rate).or(measured) == Some(0.0)
             && speed.is_none_or(|rate| rate == 0);
-        if recently_helped && !starved && !stalled { return None; }
+        // A new body can hit a genuine dip inside the previous split's
+        // ten-second settling window. Require both a falling heartbeat
+        // and a current full second of deficient body delivery to rearm.
+        // If the ring has no speed yet, two falling windows also suffice.
+        let urgent = predicted.is_some_and(|p| p.urgent(combined, required, setup_ms))
+            && speed.map_or_else(|| self.drain.sustained(), |rate| rate > 0 && (rate as f64) < required);
+        if recently_helped && !starved && !stalled && !urgent { return None; }
         self.before_split = speed.filter(|&rate| rate > 0)
             .or_else(|| predicted.map(|p| p.rate).or(measured).map(|rate| rate as u64)).unwrap_or(0);
         Some(AssistDecision { predicted, stalled })
@@ -6133,6 +6396,18 @@ impl ResponseCapture {
 
     fn block(&mut self, block: u64, bytes: &Arc<Vec<u8>>) {
         if block * BLOCK >= self.start { self.span.push(bytes.clone()); }
+    }
+
+    /// A validated helper can be stopped between block boundaries. Keep
+    /// references to completed blocks and copy only an uncommitted edge.
+    fn delivered(&self, through: u64, tail: &[u8]) -> Option<ResidentSpan> {
+        let length = usize::try_from(through.checked_sub(self.start)?).ok()?;
+        if length == 0 || length > self.length { return None; }
+        let mut span = self.span.clone();
+        let edge = if self.prefix_left > 0 { self.prefix.as_slice() } else { tail };
+        if span.len().checked_add(edge.len())? != length { return None; }
+        if !edge.is_empty() { span.push(Arc::new(edge.to_vec())); }
+        Some(span)
     }
 
     fn finish(mut self, tail: &[u8]) -> Option<ResidentSpan> {
@@ -7254,6 +7529,10 @@ impl Cache {
             background_agent,
             #[cfg(test)]
             socket_budget,
+            #[cfg(test)]
+            transport_retry_count: AtomicU64::new(0),
+            #[cfg(test)]
+            offline_assists: Mutex::new(None),
             stream_threads: Mutex::new(Vec::new()),
             worker_threads: Mutex::new(Vec::new()),
             stop_cancel: Arc::new(crate::transport::Cancellation::default()),
@@ -7297,6 +7576,7 @@ impl Cache {
             whole: AtomicBool::new(whole),
             cursor: AtomicU64::new(0),
             req_gen: AtomicU64::new(0),
+            withdrawn_gen: AtomicU64::new(0),
             owner_conn: AtomicU64::new(0),
             owner_activity: Mutex::new(None),
             next_conn: AtomicU64::new(0),
@@ -8267,6 +8547,10 @@ mod playback_regressions {
     // No HTTP listener, DNS resolution, timers, or origin work. Supply
     // only the disconnected shutdown handle required by Shared.
     fn offline(check: impl FnOnce(&Cache)) {
+        offline_sized("offline://media/title.mkv", 128 * BLOCK, 32, check);
+    }
+
+    pub(super) fn offline_sized(url: &str, total: u64, budget: u64, check: impl FnOnce(&Cache)) {
         let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("nvp-offline-{}-{id}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -8278,9 +8562,7 @@ mod playback_regressions {
                 clients: Arc::new(Mutex::new(Vec::new())), stop: Arc::new(stop),
             }),
         };
-        let cfg = Config { dir: dir.to_string_lossy().into_owned(), hot_mb: 32, ahead_mb: 32, chunk_mb: 2 };
-        let url = "offline://media/title.mkv";
-        let total = 128 * BLOCK;
+        let cfg = Config { dir: dir.to_string_lossy().into_owned(), hot_mb: budget, ahead_mb: budget, chunk_mb: 2 };
         let cache = Cache::start_opening(url, cfg, Some(128.0), Some(total), url,
             server, Default::default()).unwrap();
         let s = &cache.shared;
@@ -8357,6 +8639,89 @@ mod playback_regressions {
                 assert_eq!(policy.held_connections(), 0);
                 crate::origin::remove_test_policy(s.parallel_scope);
                 crate::origin::remove_test_policy(scope);
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_before_send_is_terminal_but_a_broken_keep_alive_can_retry() {
+        use std::io::{Error, ErrorKind};
+        for (kind, message) in [(ErrorKind::Interrupted, "cancelled-before-send"),
+            (ErrorKind::Interrupted, "interrupted"), (ErrorKind::Other, "cache read superseded"),
+            (ErrorKind::Other, "cancelled-before-send"), (ErrorKind::Other, "cancelled_before_send")] {
+            assert!(withdrawn_origin(&ureq::Error::Io(Error::new(kind, message))));
+        }
+        assert!(!withdrawn_origin(&ureq::Error::Io(Error::new(
+            ErrorKind::UnexpectedEof, "Peer disconnected"))));
+        assert!(!withdrawn_origin(&ureq::Error::ConnectionFailed));
+    }
+
+    #[test]
+    fn seek_commit_or_cancel_during_admission_never_retries_the_obsolete_offset() {
+        use std::time::{Duration, Instant};
+        for commit in [true, false] {
+            offline(|cache| {
+                let s = &cache.shared;
+                let policy = crate::origin::real_test_policy();
+                crate::origin::install_test_policy(s.scope, policy.clone());
+                // A numeric address requires no DNS. The frozen policy stops
+                // the real stream pump before it can reserve or open a socket.
+                let url = "http://127.0.0.1:9/media";
+                let host = crate::origin::key(&url.parse().unwrap());
+                s.inner.routes.replace(url);
+                let offset = 99_904_047;
+                let (generation, _) = s.begin_request(offset, 1);
+                let region = s.register_stream(offset, s.real_end(), false, false).unwrap();
+                policy.throttle(host, Some(120));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let reader = region.clone();
+                let worker = s.clone();
+                let pump = std::thread::spawn(move || {
+                    worker.receive_stream(reader, Instant::now(), generation);
+                    tx.send(()).unwrap();
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while policy.wait_remaining(s.scope, None).1.is_none() {
+                    assert!(Instant::now() < deadline, "pump never reached admission");
+                    std::thread::yield_now();
+                }
+                if commit {
+                    let waiting = s.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let client = std::thread::spawn(move || {
+                        tx.send(waiting.read_live(offset, &mut [0], false, true, generation, None).is_err()).unwrap();
+                    });
+                    while region.demand_end.load(Ordering::Acquire) <= offset {
+                        assert!(Instant::now() < deadline, "client never joined the pending region");
+                        std::thread::yield_now();
+                    }
+                    policy.commit_seek(s.scope, crate::origin::new_seek_fence());
+                    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("client did not wake"));
+                    client.join().unwrap();
+                } else {
+                    region.cancel.cancel();
+                    policy.wake();
+                }
+                rx.recv_timeout(Duration::from_secs(2)).expect("obsolete pump rejoined admission");
+                pump.join().unwrap();
+                assert!(region.cancel.cancelled());
+                assert_eq!(region.position.load(Ordering::Acquire), offset);
+                assert_eq!(s.transport_retry_count.load(Ordering::Relaxed), 0);
+                assert_eq!(s.fetched.load(Ordering::Relaxed), 0);
+                assert_eq!(s.fetch_fail.load(Ordering::Relaxed), 0);
+                assert!(s.origin_reason.lock().unwrap().is_none());
+                assert_eq!(policy.wait_remaining(s.scope, None), (None, None));
+                assert_eq!(policy.charged_connections(host), 0);
+                assert_eq!(s.socket_budget.peak(), 0);
+                // The proxy has not even received the next GET yet.
+                assert_eq!(s.req_gen.load(Ordering::Acquire), generation);
+                assert!(!policy.is_superseded(s.scope, generation));
+                assert!(s.superseded(generation));
+                assert!(s.read_live(offset, &mut [0], false, true, generation, None).is_err());
+                assert!(s.read_live(offset, &mut [0], false, false, generation, None).is_err());
+                let (fresh, _) = s.begin_request(8 * BLOCK, 1);
+                assert!(s.owns_playhead(fresh));
+                crate::origin::remove_test_policy(s.scope);
             });
         }
     }
@@ -8564,7 +8929,7 @@ mod playback_regressions {
             s.streams.regions.lock().unwrap().push(helper.clone());
             *s.assist_partition.lock().unwrap() = Some(AssistPartition {
                 primary: primary.clone(), helper: helper.clone(), old_limit: s.real_end(),
-                old_partition: u64::MAX, epoch: 0,
+                old_partition: u64::MAX, epoch: 0, independent: None,
             });
             let mut probe = buffer::AssistProbe::new(5_750_000, 10_000_000);
             assert!(!probe.observe(1_000, 0, split));
@@ -8573,17 +8938,17 @@ mod playback_regressions {
             helper.publish(split, &chunk);
             assert!(probe.observe(1_500, primary.position.load(Ordering::Acquire),
                 helper.position.load(Ordering::Acquire)));
-            assert!(!s.cancel_shared_assist(&helper, 1, 42, 0, 1_500));
-            assert!(!s.cancel_shared_assist(&helper, 0, 42, 1, 1_500));
+            assert!(!s.cancel_shared_assist(&helper, 1, 42, 0, 1_500, None));
+            assert!(!s.cancel_shared_assist(&helper, 0, 42, 1, 1_500, None));
             assert!(!helper.cancel.cancelled());
-            assert!(s.cancel_shared_assist(&helper, 0, 42, 0, 1_500));
+            assert!(s.cancel_shared_assist(&helper, 0, 42, 0, 1_500, None));
             assert!(helper.cancel.cancelled());
             assert!(!primary.cancel.cancelled());
             assert_eq!(primary.limit.load(Ordering::Acquire), s.real_end());
             assert_eq!(primary.partition_end.load(Ordering::Acquire), u64::MAX);
             assert!(s.assist_cooldown.lock().unwrap().is_some_and(|c| c.active(42, 0, 2_500)));
             s.finish_assist(&helper);
-            assert!(!s.cancel_shared_assist(&helper, 0, 42, 0, 2_500));
+            assert!(!s.cancel_shared_assist(&helper, 0, 42, 0, 2_500, None));
         });
     }
 
@@ -8605,6 +8970,7 @@ mod playback_regressions {
                 drop(lanes);
                 *s.assist_partition.lock().unwrap() = Some(AssistPartition {
                     primary: primary.clone(), helper: helper.clone(), old_limit, old_partition, epoch: 0,
+                    independent: None,
                 });
                 primary.publish(primary.start, &vec![1; if at_seam { 128 } else { 64 }]);
                 if filled > 0 { helper.publish(split, &vec![2; filled]); }
@@ -8634,7 +9000,7 @@ mod playback_regressions {
         primary.partition_end.store(16, Ordering::Release);
         let helper = Arc::new(Region::supply_partition(16, 32));
         let assignment = AssistPartition { primary: primary.clone(), helper: helper.clone(),
-            old_limit: 16, old_partition: u64::MAX, epoch: 7 };
+            old_limit: 16, old_partition: u64::MAX, epoch: 7, independent: None };
         assert!(assignment.restore(&[primary.clone(), helper.clone()], 7));
         assert!(helper.cancel.cancelled());
         assert_eq!(primary.limit.load(Ordering::Acquire), 16);
@@ -8648,7 +9014,7 @@ mod playback_regressions {
         let helper = Arc::new(Region::supply_partition(16, 32));
         primary.partition_end.store(16, Ordering::Release);
         let assignment = AssistPartition { primary: primary.clone(), helper: helper.clone(),
-            old_limit: 64, old_partition: u64::MAX, epoch: 7 };
+            old_limit: 64, old_partition: u64::MAX, epoch: 7, independent: None };
         let lanes = [primary.clone(), helper.clone()];
         assert!(!assignment.restore(&lanes, 8));
         assert!(!assignment.restore(&[], 7));
@@ -8822,10 +9188,288 @@ mod playback_regressions {
 #[cfg(test)]
 mod reserve_policy_tests {
     use super::*;
+    use super::playback_regressions::offline_sized;
+    use crate::streaming::Region;
 
     const MOVIE: u64 = 80_000_000;
     const STEP_MS: u64 = 100;
     const SETUP_MS: u64 = 1_000;
+
+    // Exercise the real control tick and range reservation. Intercept only
+    // the final delivery to a worker, so these tests cannot issue a GET.
+    fn offline_dip(check: impl FnOnce(&Shared, AssistFile, std::sync::mpsc::Receiver<AssistJob>)) {
+        offline_sized("offline://127.0.0.1/dip.mkv", 919_928_688, 96, |cache| {
+            let s = &cache.shared;
+            crate::origin::install_test_policy(s.scope, crate::origin::real_test_policy());
+            s.assist_loopback.store(true, Ordering::Relaxed);
+            s.req_gen.store(1, Ordering::Release);
+            s.seed.store(MOVIE, Ordering::Relaxed);
+            s.bitrate.store(MOVIE, Ordering::Relaxed);
+            s.resize_hot(64);
+            s.startup.frame();
+            *s.media_position.lock().unwrap() = Some((6.0, 0));
+            let (send, receive) = std::sync::mpsc::channel();
+            *s.offline_assists.lock().unwrap() = Some(send);
+            check(s, s.validated_file().unwrap().file, receive);
+            assert!(s.worker_threads.lock().unwrap().is_empty());
+            assert_eq!(s.socket_budget.peak(), 0);
+            crate::origin::remove_test_policy(s.scope);
+        });
+    }
+
+    fn playing_at(now: u64, ahead: f64) -> PlayerReserve {
+        PlayerReserve { epoch: 0, observed_ms: now, ahead: Some(ahead), paused: false, seeking: false }
+    }
+
+    #[test]
+    fn active_drain_rearms_before_starvation_inside_the_previous_assist_window() {
+        for (rate, full) in [(46_000_000, false), (MOVIE, false), (90_000_000, false), (46_000_000, true)] {
+            offline_dip(|s, file, jobs| {
+                let start = 53_477_376;
+                let primary = s.register_stream(start, s.real_end(), false, false).unwrap();
+                s.start_measuring(&primary, file);
+                s.window_full.store(full, Ordering::Relaxed);
+                *s.last_supply_assist.lock().unwrap() = Some((0, 3_000));
+                let mut started = None;
+                for now in (6_000..=12_000).step_by(500) {
+                    let position = start + 1 + (now - 6_000) * rate / 8_000;
+                    // The diagnostic has no baseline until an underrun.
+                    // Two real player heartbeats must suffice on their own.
+                    primary.position.store(position, Ordering::Release);
+                    s.cursor.store(position, Ordering::Release);
+                    let report_at = now / 2_000 * 2_000;
+                    let ahead = 2.6 - (report_at - 6_000) as f64 / 1_000.0
+                        * (1.0 - rate as f64 / MOVIE as f64);
+                    *s.player_reserve.lock().unwrap() = Some(playing_at(report_at, ahead));
+                    s.assist_fill_at(now);
+                    if let Ok(job) = jobs.try_recv() {
+                        assert!(job.primary.as_ref().is_some_and(|p| Arc::ptr_eq(p, &primary)));
+                        assert_eq!(job.region.start, primary.partition_end.load(Ordering::Acquire));
+                        assert!(job.region.start > position);
+                        assert!(job.region.limit.load(Ordering::Acquire) > job.region.start);
+                        assert!(ahead > 0.0 && now + SETUP_MS + 120 < 12_214);
+                        assert!(s.decoder_need.lock().unwrap().is_none());
+                        started = Some(now);
+                        break;
+                    }
+                }
+                assert_eq!(started.is_some(), rate < MOVIE && !full, "rate={rate} full={full}");
+                assert_eq!(s.supply_assists.load(Ordering::Acquire), u64::from(started.is_some()));
+            });
+        }
+    }
+
+    fn dip_pair(s: &Shared, split: u64, end: u64) -> (Arc<Region>, Arc<Region>) {
+        let primary = s.register_stream(0, s.real_end(), false, false).unwrap();
+        let helper = Arc::new(Region::supply_partition(split, end));
+        primary.partition_end.store(split, Ordering::Release);
+        primary.limit.store(split, Ordering::Release);
+        s.streams.regions.lock().unwrap().push(helper.clone());
+        *s.assist_partition.lock().unwrap() = Some(AssistPartition {
+            primary: primary.clone(), helper: helper.clone(), old_limit: s.real_end(),
+            old_partition: u64::MAX, epoch: 0, independent: None,
+        });
+        (primary, helper)
+    }
+
+    #[test]
+    fn independent_46_mbps_bodies_alternate_immediately_for_an_eleven_second_dip() {
+        offline_dip(|s, file, jobs| {
+            let split = 113_246_208;
+            let (mut finished, mut peer) = dip_pair(s, split, 134_217_728);
+            let rate = 46_000_000 / 8;
+            let mut probe = buffer::AssistProbe::new(rate, MOVIE / 8);
+            let first = split + 1;
+            let front = split - 4_290_000;
+            assert_eq!(probe.payload(13_799, front, split, first), buffer::AssistLink::Unknown);
+            assert_eq!(probe.payload(14_299, front + rate / 2, split, first + rate / 2),
+                buffer::AssistLink::Independent);
+            s.confirm_independent(&peer, 0, probe);
+            let mut now = 14_546;
+            let mut overlap = 0;
+            let mut hops = 0;
+            peer.position.store(first + rate * 747 / 1_000, Ordering::Release);
+            while now < 14_546 + 11_000 {
+                let at = finished.partition_end.load(Ordering::Acquire);
+                finished.position.store(at, Ordering::Release);
+                s.cursor.store(at, Ordering::Release);
+                *s.player_reserve.lock().unwrap() = Some(playing_at(now, 1.0));
+                assert!(!s.wait_at_split(&finished, at), "idle at {at}");
+                let next = peer.limit.load(Ordering::Acquire);
+                let remaining = next - peer.position.load(Ordering::Acquire);
+                let until_peer = remaining * 1_000 / rate;
+                if hops == 0 { assert!((2_890..=2_910).contains(&until_peer)); }
+                s.advance_partition(&finished, &file, 0, now);
+                let job = jobs.try_recv().expect("next range must be issued at the seam");
+                assert_eq!(job.region.start, next);
+                assert_eq!(job.region.limit.load(Ordering::Acquire), next + 20 * BLOCK);
+                assert!(job.primary.as_ref().is_some_and(|p| Arc::ptr_eq(p, &peer)));
+                assert!(s.leapfrog(&finished, &file, 0, now).is_none(), "duplicate claim");
+                assert_eq!(s.streams.regions.lock().unwrap().iter().filter(|r| active_lane(r)).count(), 2);
+                // Conservatively charge the interrupted open-ended response
+                // one cold setup. Subsequent ranges reach EOF and pay one RTT.
+                let setup = if hops == 0 { SETUP_MS + 120 } else { 120 };
+                assert!(until_peer > setup);
+                let elapsed = until_peer.min(14_546 + 11_000 - now);
+                overlap += elapsed.saturating_sub(setup);
+                job.region.position.store(next + (until_peer - setup) * rate / 1_000, Ordering::Release);
+                finished.cancel.cancel();
+                s.finish_assist(&finished);
+                finished = peer;
+                peer = job.region;
+                now += until_peer;
+                hops += 1;
+            }
+            assert!(hops >= 5 && overlap >= 9_000, "hops={hops} overlap={overlap}");
+            let at = finished.partition_end.load(Ordering::Acquire);
+            finished.position.store(at, Ordering::Release);
+            s.cursor.store(at, Ordering::Release);
+            *s.player_reserve.lock().unwrap() = Some(playing_at(now, 6.0));
+            assert!(s.leapfrog(&finished, &file, 0, now).is_none(), "player recovered");
+            *s.player_reserve.lock().unwrap() = Some(playing_at(now, 1.0));
+            assert!(s.leapfrog(&finished, &file, 1, now).is_none(), "changed route");
+            s.epoch.store(1, Ordering::Release);
+            assert!(s.leapfrog(&finished, &file, 0, now).is_none(), "changed seek");
+        });
+    }
+
+    #[test]
+    fn a_helper_finishing_first_needs_a_resident_bridge_and_never_reopens_it() {
+        offline_dip(|s, file, _| {
+            let split = 40 * BLOCK;
+            let end = split + BLOCK;
+            let (primary, helper) = dip_pair(s, split, end);
+            primary.position.store(split - 1, Ordering::Release);
+            helper.position.store(end, Ordering::Release);
+            s.cursor.store(split - 1, Ordering::Release);
+            *s.player_reserve.lock().unwrap() = Some(playing_at(5_000, 1.0));
+            s.confirm_independent(&helper, 0, buffer::AssistProbe::new(5_750_000, MOVIE / 8));
+            assert!(s.leapfrog(&helper, &file, 0, 5_000).is_none(), "must not jump a hole");
+            let mut committed = ResidentSpan::default();
+            committed.push(Arc::new(vec![3; BLOCK as usize]));
+            s.retain_passive_span(split, committed);
+            let next = s.leapfrog(&helper, &file, 0, 5_000).unwrap().region;
+            assert_eq!(next.start, end);
+            helper.cancel.cancel();
+            s.finish_assist(&helper);
+            let mut prefix = ResidentSpan::default();
+            prefix.push(Arc::new(vec![4; 65_536]));
+            next.publish(end, &[4; 65_536]);
+            assert!(s.cancel_shared_assist(&next, 0, 42, 0, 5_500, Some(prefix)));
+            assert_eq!(primary.partition_end.load(Ordering::Acquire), split);
+            assert_eq!(s.cached_continuation(split, s.real_end() - split, 1), Some(end + 65_536));
+        });
+    }
+
+    #[test]
+    fn a_drained_partition_reuses_the_same_connection_for_its_next_range() {
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/movie", listener.local_addr().unwrap());
+        let total = 128 * BLOCK;
+        let split = 8 * BLOCK;
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener); // A reconnect cannot possibly satisfy the test.
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(socket);
+            for (start, end) in [(split, 9 * BLOCK), (9 * BLOCK, 13 * BLOCK)] {
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).unwrap() > 0);
+                }
+                assert!(headers.to_ascii_lowercase().contains(&format!("range: bytes={start}-{}\r\n", end - 1)));
+                write!(reader.get_mut(), "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    end - 1, end - start).unwrap();
+                for _ in 0..(end - start) / 65_536 {
+                    reader.get_mut().write_all(&[7; 65_536]).unwrap();
+                }
+            }
+        });
+        offline_sized(&url, total, 32, |cache| {
+            let s = &cache.shared;
+            let policy = crate::origin::real_test_policy();
+            crate::origin::install_test_policy(s.scope, policy.clone());
+            s.assist_loopback.store(true, Ordering::Relaxed);
+            s.req_gen.store(1, Ordering::Release);
+            s.cursor.store(split - 1, Ordering::Release);
+            s.startup.frame();
+            let (send, receive) = std::sync::mpsc::channel();
+            *s.offline_assists.lock().unwrap() = Some(send);
+            let (primary, helper) = dip_pair(s, split, 9 * BLOCK);
+            primary.position.store(split - 1, Ordering::Release);
+            let probe = buffer::AssistProbe::new(BLOCK / 2, BLOCK);
+            s.confirm_independent(&helper, 0, probe);
+            let run = |job: AssistJob, ahead| {
+                *s.player_reserve.lock().unwrap() = Some(playing_at(crate::origin::now_ms(), ahead));
+                crate::transport::scoped_priority(1, || s.receive_stream_with_slice(job.region.clone(),
+                    Instant::now(), None, job.generation, false, Some(AssistRequest { file: &job.file,
+                        primary: job.primary.as_deref(), epoch: job.epoch, probe: job.probe }), None));
+                assert_eq!(job.region.position.load(Ordering::Acquire), job.region.limit.load(Ordering::Acquire));
+                s.finish_assist(&job.region);
+            };
+            run(AssistJob { region: helper, primary: Some(primary), file: s.validated_file().unwrap().file,
+                generation: 1, epoch: 0, probe, demand: true }, 1.0);
+            let next = receive.try_recv().expect("a completed helper should also advance");
+            assert_eq!(next.region.start, 9 * BLOCK);
+            run(next, 6.0);
+            assert!(receive.try_recv().is_err());
+            assert_eq!(policy.charged_connections(crate::origin::key(&url.parse().unwrap())), 1);
+            assert_eq!(s.fetched.load(Ordering::Acquire), 5 * BLOCK);
+            assert_eq!(s.transport_retry_count.load(Ordering::Acquire), 0);
+            crate::origin::remove_test_policy(s.scope);
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shared_cap_keeps_all_5_047_296_bytes_including_the_partial_block() {
+        offline_dip(|s, _, jobs| {
+            let split = 49_283_072;
+            let (primary, helper) = dip_pair(s, split, 70_254_592);
+            let bytes: Vec<_> = (0..5_047_296).map(|i| (i % 251) as u8).collect();
+            let through = split + bytes.len() as u64;
+            let mut capture = ResponseCapture::new(split, 20 * BLOCK);
+            let mut assembler = BlockAssembler::new(split, BLOCK);
+            let mut at = split;
+            for chunk in bytes.chunks(65_536) {
+                capture.prefix(chunk);
+                assembler.push(chunk, |block, data| {
+                    let bytes = Arc::new(data);
+                    capture.block(block, &bytes);
+                    let _ = s.hot.lock().unwrap().insert(block, bytes, split / BLOCK, 64);
+                });
+                helper.publish(at, chunk);
+                at += chunk.len() as u64;
+            }
+            assert!(capture.delivered(through + 1, &assembler.buf).is_none());
+            let prefix = capture.delivered(through, &assembler.buf).unwrap();
+            assert_eq!(prefix.len(), bytes.len());
+            assert!(s.cancel_shared_assist(&helper, 0, 42, 0, 6_104, Some(prefix)));
+            s.finish_assist(&helper);
+            assert!(helper.cancel.cancelled());
+            assert_eq!(primary.partition_end.load(Ordering::Acquire), split);
+            assert!(!primary.pending_window(split, 128 * BLOCK));
+            assert_eq!(s.cached_run_end(split), Some(through));
+            assert_eq!(s.resident_end(through, through + BLOCK), through);
+            assert_eq!(s.read_cached_span(split, through - split).unwrap(), bytes);
+            s.cursor.store(split, Ordering::Release);
+            primary.position.store(split, Ordering::Release);
+            assert!(!s.wait_at_split(&primary, split));
+            let start = s.cached_continuation(split, s.real_end() - split, 1).unwrap();
+            assert_eq!(start, through, "the only new GET starts after the retained tail");
+            assert_eq!(s.lowest_stream_gap(through), through);
+            assert_eq!(s.eager_start(through - 1, through + BLOCK, false, 1), Some(through));
+            let (next, created) = s.register_stream_created(start, s.real_end(), false, false, false).unwrap();
+            assert!(created && next.start == through);
+            assert!(s.cached_continuation(split, s.real_end() - split, 1).is_none());
+            assert!(jobs.try_recv().is_err());
+            let cool = s.assist_cooldown.lock().unwrap().unwrap();
+            assert!(cool.active(42, 0, 66_103));
+            assert!(!cool.active(42, 0, 66_104));
+        });
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Trial { Single, LowThreshold, Forecast }

@@ -475,7 +475,9 @@ final class PlaybackQuickStartSpeedTests: XCTestCase {
     }
 
     private func plan(addon: InstalledAddon) throws -> NextEpisodePlan {
-        let videos = (1...3).map { Video(id: "episode-\($0)", season: 1, episode: $0) }
+        let videos = (1...3).map { (episode: Int) in
+            Video(id: "episode-\(episode)", season: 1, episode: episode)
+        }
         let item = MediaItem(id: "show", type: .series, name: "Show", videos: videos)
         return try XCTUnwrap(NextEpisodePlan.make(videos: videos, matchingID: "episode-1",
             season: 1, episode: 1, item: item, manifests: [addon.manifestURL]))

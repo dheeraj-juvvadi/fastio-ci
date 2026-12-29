@@ -10,6 +10,14 @@ use std::sync::{Arc, Weak};
 
 const REMUX_BPS: u64 = 48_000_000;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AssistLink {
+    #[default]
+    Unknown,
+    Shared,
+    Independent,
+}
+
 /// Compare simultaneous body progress with the last unsplit primary
 /// measurement. Positions are bytes, rates are bytes/s. The first helper
 /// byte starts the clock so DNS, admission and setup cannot look like loss.
@@ -33,22 +41,29 @@ impl AssistProbe {
         self.mark = None;
     }
 
-    pub(super) fn observe(&mut self, now: u64, primary: u64, helper: u64) -> bool {
-        if self.before == 0 || self.required == 0 {
-            return false;
+    pub(super) fn payload(
+        &mut self,
+        now: u64,
+        primary: u64,
+        start: u64,
+        helper: u64,
+    ) -> AssistLink {
+        if helper <= start || self.before == 0 || self.required == 0 {
+            self.reset();
+            return AssistLink::Unknown;
         }
         let current = Some((now, primary, helper));
         let Some((at, first, second)) = self.mark else {
             self.mark = current;
-            return false;
+            return AssistLink::Unknown;
         };
         let elapsed = now.saturating_sub(at);
         if now < at || elapsed > 2_000 || primary < first || helper < second {
             self.mark = current;
-            return false;
+            return AssistLink::Unknown;
         }
         if elapsed < 500 {
-            return false;
+            return AssistLink::Unknown;
         }
         self.mark = current;
         let main = primary - first;
@@ -56,20 +71,35 @@ impl AssistProbe {
         // A stopped reader needs recovery, and a trickle is too noisy to
         // establish contention. Require useful progress on both sockets.
         if main < 64 * 1024 || extra < 64 * 1024 {
-            return false;
+            return AssistLink::Unknown;
         }
         let rate = |bytes: u64| u128::from(bytes) * 1_000 / u128::from(elapsed);
         let main = rate(main);
         let extra = rate(extra);
         let before = u128::from(self.before);
         let total = main + extra;
-        // A substantial primary loss, no meaningful aggregate gain and
-        // still below the scene rate. Two independent 46 Mbps lanes keep
-        // running even if the movie itself needs more than their sum.
-        main * 100 <= before * 72
+        // A collapse on both sockets can be a new upstream dip. Only a
+        // redistribution of the old rate justifies a route-wide cooldown.
+        if main * 100 <= before * 72
             && extra * 100 >= before * 15
+            && total * 100 >= before * 85
             && total * 100 <= before * 112
             && total < u128::from(self.required)
+        {
+            AssistLink::Shared
+        } else if main * 100 >= before * 75
+            && extra * 100 >= before * 35
+            && total * 100 >= before * 130
+        {
+            AssistLink::Independent
+        } else {
+            AssistLink::Unknown
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe(&mut self, now: u64, primary: u64, helper: u64) -> bool {
+        self.payload(now, primary, 0, helper) == AssistLink::Shared
     }
 }
 
@@ -79,6 +109,8 @@ impl AssistProbe {
 #[derive(Default)]
 pub(super) struct Drain {
     previous: Option<(u64, u64, u64, f64)>,
+    forecast: Option<Shortfall>,
+    consecutive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,7 +119,37 @@ pub(super) struct Shortfall {
     pub(super) tail_bytes: u64,
 }
 
+impl Shortfall {
+    /// An open-ended primary cannot be pooled at an internal byte fence.
+    /// Size the first bounded helper to cover the primary's useful tail
+    /// plus a cold replacement and one concurrent measurement. The caller
+    /// still clips the reservation to six media seconds and local storage.
+    pub(super) fn helper_bytes(self, stride: u64, setup_ms: u64) -> u64 {
+        let cold = setup_ms.clamp(1_000, 5_000) as f64 / 1_000.0;
+        let cover = self
+            .tail_bytes
+            .saturating_add((self.rate * (cold + 0.65)) as u64);
+        super::align_up(cover).clamp(2 * stride, 3 * stride)
+    }
+
+    /// A recently assisted player normally waits for the split to settle.
+    /// Override that pause when waiting one heartbeat and the next control
+    /// tick would leave too little time to open and join the helper.
+    pub(super) fn urgent(self, combined: f64, required: f64, setup_ms: u64) -> bool {
+        if self.rate <= 0.0 || self.rate >= required {
+            return false;
+        }
+        let setup = setup_ms.clamp(1_000, 5_000) as f64 / 1_000.0;
+        let join = (self.tail_bytes as f64 / self.rate).max(setup + BLOCK as f64 / self.rate);
+        combined <= (1.0 - self.rate / required) * (join + 2.5)
+    }
+}
+
 impl Drain {
+    pub(super) fn sustained(&self) -> bool {
+        self.consecutive && self.forecast.is_some()
+    }
+
     pub(super) fn observe(
         &mut self,
         now: u64,
@@ -105,16 +167,34 @@ impl Drain {
         let elapsed = now.saturating_sub(at);
         if now < at || elapsed > 5_000 || reported < report || position < from {
             self.previous = Some(current);
+            self.forecast = None;
             return None;
         }
         // The control tick is faster than the player. A transfer from the
         // helper cache into mpv between reports is not lost playable time.
-        if reported == report || elapsed < 1_000 {
+        if reported == report {
+            // A temporarily busy admission gate must not cost a whole new
+            // heartbeat. Reuse only a measured, still-draining interval.
+            if elapsed > 2_500
+                || combined > reserve + 0.25
+                || elapsed >= 250 && (position - from) as f64 * 1_000.0 >= required * elapsed as f64
+            {
+                self.forecast = None;
+            }
+            return self.forecast;
+        }
+        if elapsed < 1_000 {
             return None;
         }
         self.previous = Some(current);
+        self.consecutive = self.forecast.take().is_some();
         let rate = (position - from) as f64 * 1_000.0 / elapsed as f64;
-        if required <= 0.0 || rate >= required || combined + 0.25 > reserve {
+        if !combined.is_finite()
+            || !required.is_finite()
+            || required <= 0.0
+            || rate >= required
+            || combined + 0.25 > reserve
+        {
             return None;
         }
         // The helper cannot contribute until the primary reaches the split
@@ -125,12 +205,10 @@ impl Drain {
         let empty_in = combined / deficit;
         let first_block = BLOCK as f64 / rate.max(required / 4.0);
         let setup = setup_ms.clamp(1_000, 5_000) as f64 / 1_000.0;
-        // Keep the existing response working through setup and part of
-        // the helper's transfer. A one-second split on the recorded dip
-        // barely overlapped the new body before paying for a continuation.
-        // On a short reserve try to join before it empties, while keeping
-        // enough overlap to offset the cost of the next connection.
-        let tail = (empty_in - 0.25).clamp(setup + 1.5, setup + 2.5);
+        // On a thin reserve allow just enough overlap to measure the two
+        // bodies together. A fixed 1.5 s minimum could strand the seam
+        // beyond the predicted underrun even after a successful setup.
+        let tail = (empty_in - 0.25).clamp(setup + 0.65, setup + 2.5);
         let tail_bytes = (rate * tail).min(2.0 * required) as u64;
         let tail = if rate > 0.0 {
             tail_bytes as f64 / rate
@@ -138,7 +216,9 @@ impl Drain {
             0.0
         };
         let useful_in = tail.max(setup + first_block);
-        (empty_in <= useful_in + 2.5 + 2.0 / deficit).then_some(Shortfall { rate, tail_bytes })
+        self.forecast =
+            (empty_in <= useful_in + 2.5 + 2.0 / deficit).then_some(Shortfall { rate, tail_bytes });
+        self.forecast
     }
 }
 
@@ -495,6 +575,64 @@ fn playback_lead(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_link_clock_starts_at_payload_and_only_flat_aggregate_is_shared() {
+        let before = 46_000_000 / 8;
+        let split = 49_283_072;
+        for (main, extra, expected) in [
+            (before, before, AssistLink::Independent),
+            (before / 2, before / 2, AssistLink::Shared),
+            (before / 4, before / 4, AssistLink::Unknown),
+            (before, 0, AssistLink::Unknown),
+        ] {
+            let mut probe = AssistProbe::new(before, 80_000_000 / 8);
+            for now in [0, 500, 1_000] {
+                assert_eq!(
+                    probe.payload(now, before * now / 1_000, split, split),
+                    AssistLink::Unknown
+                );
+            }
+            // Count neither the 1 s dial nor the first coalesced read.
+            let first = split + 65_536;
+            assert_eq!(
+                probe.payload(1_120, before, split, first),
+                AssistLink::Unknown
+            );
+            assert_eq!(
+                probe.payload(1_619, before + main / 2, split, first + extra / 2),
+                AssistLink::Unknown
+            );
+            assert_eq!(
+                probe.payload(1_620, before + main / 2, split, first + extra / 2),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn forecast_survives_a_busy_control_tick_but_not_recovery_or_a_full_reserve() {
+        let mut drain = Drain::default();
+        let mut tick = |now, report, position, ahead| {
+            drain.observe(now, report, position, ahead, 10_000_000.0, 1_000)
+        };
+        assert_eq!(tick(4_000, 4_000, 40_000_000, 2.6), None);
+        assert_eq!(tick(6_000, 6_000, 60_000_000, 2.6), None);
+        let risk = tick(8_000, 8_000, 71_500_000, 1.75).unwrap();
+        assert_eq!(risk.rate, 46_000_000.0 / 8.0);
+        assert!(risk.urgent(1.75, 10_000_000.0, 1_000));
+        assert!(!risk.urgent(8.0, 10_000_000.0, 1_000));
+        let helper = risk.helper_bytes(10 * BLOCK, 1_000);
+        assert!(helper <= 30 * BLOCK);
+        assert!(helper - risk.tail_bytes >= (1.65 * risk.rate) as u64);
+        assert!(helper.is_multiple_of(BLOCK));
+        assert_eq!(tick(8_500, 8_000, 74_375_000, 1.75), Some(risk));
+        assert_eq!(tick(9_000, 8_000, 81_500_000, 1.75), None);
+        assert_eq!(tick(10_000, 10_000, 91_500_000, 1.0), None);
+        assert_eq!(tick(12_000, 12_000, 111_500_000, 0.5), None);
+        assert_eq!(tick(14_000, 14_000, 123_000_000, 11.0), None);
+        assert_eq!(tick(16_000, 16_000, 134_500_000, 10.15), None);
+    }
 
     #[test]
     fn shared_46_mbps_is_detected_while_independent_caps_keep_both_lanes() {

@@ -4,6 +4,16 @@ import Testing
 
 @MainActor
 struct LiveTVHeaderTextTests {
+    @Test func preparedTitlePreservesTheNativeHeadingSizeAndAccessibility() async {
+        let title = await LiveTVPageTitle.prepare()
+        let native = LiveTVHeaderText.Line(frame: .zero)
+        native.update(title.text, style: .title)
+        let prepared = LiveTVHeaderText.Line(frame: .zero)
+        prepared.update(title.text, style: .title, measuredSize: title.size)
+        #expect(prepared.intrinsicContentSize == native.intrinsicContentSize)
+        #expect(prepared.accessibilityValue() as? String == title.text)
+    }
+
     @Test func guideHeaderKeepsIntrinsicSizeAndAccessibleTextAcrossRefreshes() {
         let line = LiveTVHeaderText.Line(frame: .zero)
         line.update("Live TV", style: .title)
