@@ -56,7 +56,9 @@ struct LiveTVChannelList: NSViewRepresentable {
         private var viewportHeight: CGFloat = 0
         private(set) var selectedSlot: Int?
         private var attachedSlots = 0..<0
-        private static let rowsPerLayout = 4
+        // A filtered result also has to resize and reveal the suspended
+        // document. Leave room for that work and the active field editor.
+        private var rowsPerLayout: Int { model?.resetKey.needsFiltering == true ? 2 : 4 }
         private var preparedCount: Int?
         private var continuation: Task<Void, Never>?
         var slots: Range<Int> {
@@ -151,7 +153,12 @@ struct LiveTVChannelList: NSViewRepresentable {
                 select(nil)
                 if changedSource { discardRows() }
                 else { finishBatch() }
-                if next.count > Self.rowsPerLayout { preparedCount = Self.rowsPerLayout }
+                if next.count > rowsPerLayout {
+                    // Reveal one actionable result with the document resize.
+                    // Small viewports that fit in a batch remain synchronous.
+                    let revealing = document.isHidden && next.resetKey.needsFiltering && attachedSlots.count > rowsPerLayout
+                    preparedCount = revealing ? 1 : rowsPerLayout
+                }
             } else if let slot = selectedSlot, slot >= next.count {
                 selectedSlot = nil
             }
@@ -206,12 +213,12 @@ struct LiveTVChannelList: NSViewRepresentable {
                 await BrowseMount.afterLayout()
                 guard !Task.isCancelled, let self else { return }
                 self.continuation = nil
-                self.preparedCount = preparedCount + Self.rowsPerLayout
-                self.synchronize(changed: true)
+                self.preparedCount = preparedCount + self.rowsPerLayout
+                self.synchronize(changed: true, continuingAt: preparedCount)
             }
         }
 
-        private func synchronize(reset: Bool = false, changed: Bool = false) {
+        private func synchronize(reset: Bool = false, changed: Bool = false, continuingAt: Int? = nil) {
             guard let model, !updating else { return }
             updating = true
             defer { updating = false }
@@ -242,22 +249,35 @@ struct LiveTVChannelList: NSViewRepresentable {
                 return
             }
             let range = LiveTVChannelList.visibleSlots(in: clip.bounds, count: model.count)
-            guard changed || range != attachedSlots || (!range.isEmpty && visible[range.lowerBound]?.frame.width != size.width) else { return }
+            let sameViewport = range == attachedSlots && (range.isEmpty || visible[range.lowerBound]?.frame.width == size.width)
+            guard changed || !sameViewport else { return }
             prepareRows(in: range)
+            // Only the newly revealed slots need schedule lookups, layout
+            // and controls. Scrolling or resizing still reconciles every row.
+            if let continuingAt, sameViewport, range.lowerBound == 0, continuingAt < range.upperBound {
+                populate(continuingAt..<slots.upperBound, model: model, width: size.width)
+                return
+            }
             for slot in attachedSlots where !range.contains(slot) {
                 visible.removeValue(forKey: slot)?.removeFromSuperview()
             }
             attachedSlots = range
+            if let preparedCount {
+                // Retain the container but never leave a stale label,
+                // interrupted click or VoiceOver action in the viewport.
+                for slot in range.dropFirst(preparedCount) {
+                    if let row = visible[slot], row.row != nil { row.suspend(as: slot) }
+                }
+            }
+            populate(slots, model: model, width: size.width)
+        }
+
+        private func populate(_ range: Range<Int>, model: LiveTVChannelList, width: CGFloat) {
+            let height = LiveTVChannelList.height
             for slot in range {
                 let row = visible[slot]
-                if let preparedCount, slot >= preparedCount {
-                    // Retain the container but never leave a stale label,
-                    // interrupted click or VoiceOver action in the viewport.
-                    if let row, row.row != nil { row.suspend(as: slot) }
-                    continue
-                }
                 let position = model.rows.position(at: slot)
-                let frame = CGRect(x: 0, y: CGFloat(slot) * height, width: size.width, height: height)
+                let frame = CGRect(x: 0, y: CGFloat(slot) * height, width: width, height: height)
                 if row?.frame != frame { row?.frame = frame }
                 guard let content = VisibleRow(position: position, model: model, previous: row?.row) else { continue }
                 if let row {

@@ -53,6 +53,10 @@ const NO_URGENT: u64 = u64::MAX;
 /// A request whose range starts further than this from the playhead is a seek.
 const SEEK_WINDOW: u64 = 8 << 20;
 
+/// Give mpv's seek interrupt time to close the old loopback reader. This
+/// bounds the lifetime of that socket only, below a 250 ms scrub interval.
+const OBSOLETE_RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Bridge the short interval between a committed player command and the
 /// replacement media GET. FFmpeg may reconnect to its previous, withdrawn
 /// offset on a brand new socket during that interval.
@@ -8821,8 +8825,6 @@ impl Shared {
             let (gen, action, parent_gen, request_epoch) = if method == "GET" {
                 let _request = self.request_gate.lock().expect("request gate");
                 if self.inner.stop.load(Ordering::Acquire) { return Ok(()); }
-                self.select_opening(start == 0 && !suffix_range && end.saturating_add(1) == total);
-                self.read_started.store(true, Ordering::Relaxed);
                 // C2.1: `begin_request` decides whether this GET takes a
                 // generation (a seek, or a replacement on the playhead's own
                 // connection) or arrives as a parallel read at `PARALLEL_GEN`.
@@ -8830,11 +8832,25 @@ impl Shared {
                     .then(|| end.saturating_add(1).saturating_sub(start));
                 if self.reject_reconnect(start, bounded, crate::origin::now_ms()) {
                     drop(_request);
-                    // Send a terminal response. An empty 206/EOF is treated
-                    // as a broken connection and retried after a second.
-                    write!(w, "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                    // A 4xx ends playback. An immediate EOF can make FFmpeg
+                    // retry the old offset before mpv interrupts that read.
+                    // Stay silent on this socket only. A peer close or cache
+                    // shutdown wakes the blocking peek without polling.
+                    let since = std::time::Instant::now();
+                    let end = match client.set_read_timeout(Some(OBSOLETE_RECONNECT_GRACE))
+                        .and_then(|_| client.peek(&mut [0u8; 1])) {
+                        Ok(0) => "peer-close",
+                        Ok(_) => "peer-input",
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut) => "timeout",
+                        Err(_) => "socket-error",
+                    };
+                    eprintln!("nvp: client-obsolete-closed start={start} end={end} wait_ms={}",
+                        since.elapsed().as_millis());
                     return Ok(());
                 }
+                self.select_opening(start == 0 && !suffix_range && end.saturating_add(1) == total);
+                self.read_started.store(true, Ordering::Relaxed);
                 let (gen, action) = self.begin_ranged(start, conn_id, bounded);
                 self.signal();
                 (gen, action, self.req_gen.load(Ordering::Relaxed), self.epoch.load(Ordering::Acquire))
@@ -9288,13 +9304,26 @@ mod playback_regressions {
         assert_eq!(index.runs.len(), 1);
     }
 
+    fn loopback_media_get(start: u64) -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        write!(client, "GET /stream HTTP/1.1\r\nRange: bytes={start}-\r\nConnection: close\r\n\r\n").unwrap();
+        (client, server)
+    }
+
     #[test]
     fn a_committed_target_rejects_an_old_near_reconnect_before_claiming_any_origin_work() {
-        offline_sized("offline://media/title.mkv", 1024 * BLOCK, 32, |cache| {
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/media", origin.local_addr().unwrap());
+        offline_sized(&url, 1024 * BLOCK, 32, |cache| {
             let s = &cache.shared;
             s.startup.frame();
             let previous = 799_923_466;
-            let (generation, action) = s.begin_request(previous, 1);
+            let owner = s.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
+            let (generation, action) = s.begin_request(previous, owner);
             assert_eq!(action, SeekAction::Seek);
             s.withdrawn_gen.store(generation, Ordering::Release);
             cache.commit_seek(crate::origin::new_seek_fence(), Some(20.0), None);
@@ -9304,18 +9333,24 @@ mod playback_regressions {
             assert!(!commit.obsolete(commit.at_ms + 1_000, generation + 1, generation, previous));
             assert!(!s.reject_reconnect(previous, Some(64 * 1024), commit.at_ms));
             assert!(!s.reject_reconnect(s.real_end() - 1024, None, commit.at_ms));
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (server, _) = listener.accept().unwrap();
-            write!(client, "GET /stream HTTP/1.1\r\nRange: bytes={previous}-\r\nConnection: close\r\n\r\n").unwrap();
-            s.serve(server).unwrap();
-            let mut reply = String::new();
-            client.read_to_string(&mut reply).unwrap();
-            assert!(reply.starts_with("HTTP/1.1 409 "));
+            // A client that never interrupts must see neither an immediate
+            // disconnect nor an HTTP status. The read deadline guards a hang.
+            let (mut client, server) = loopback_media_get(previous);
+            let proxy = s.clone();
+            let started = std::time::Instant::now();
+            let worker = std::thread::spawn(move || proxy.serve(server));
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            assert!(started.elapsed() >= OBSOLETE_RECONNECT_GRACE / 2);
+            worker.join().unwrap().unwrap();
+            assert!(reply.is_empty(), "obsolete GET returned {} bytes", reply.len());
             assert_eq!(s.req_gen.load(Ordering::Acquire), generation);
             assert_eq!(s.cursor.load(Ordering::Acquire), previous);
+            assert_eq!(s.owner_conn.load(Ordering::Acquire), owner);
+            assert!(!s.read_started.load(Ordering::Acquire));
             assert!(s.streams.regions.lock().unwrap().is_empty());
             assert_eq!(s.socket_budget.peak(), 0);
+            assert_eq!(origin.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
             assert!(!s.reject_reconnect(160 * BLOCK, None, commit.at_ms + 1_100));
             assert!(s.committed_seek.lock().unwrap().is_none());
             cache.commit_seek(crate::origin::new_seek_fence(), None, Some(previous + BLOCK));
@@ -9323,6 +9358,56 @@ mod playback_regressions {
             cache.commit_seek(crate::origin::new_seek_fence(), None, None);
             assert!(s.reject_reconnect(previous, None, crate::origin::now_ms()));
             assert!(!s.reject_reconnect(previous, None, crate::origin::now_ms()));
+        });
+    }
+
+    #[test]
+    fn a_valid_seek_runs_while_the_obsolete_socket_waits_for_the_peer_to_cancel() {
+        use std::time::{Duration, Instant};
+        offline(|cache| {
+            let s = &cache.shared;
+            s.startup.frame();
+            let previous = 40 * BLOCK;
+            let target = s.real_end() - 1024;
+            // A known last cluster is a media seek, even inside the footer.
+            *s.index.lock().unwrap() = Some(Arc::new(SeekIndex {
+                times: vec![0.0, 40.0, 120.0, 127.0], bytes: vec![0, previous, 120 * BLOCK, target],
+                total: s.real_end(), duration_s: Some(128.0),
+            }));
+            s.cache_passive_blocks(target, &[7; 1024]);
+            let owner = s.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
+            let (generation, _) = s.begin_request(previous, owner);
+            cache.commit_seek(crate::origin::new_seek_fence(), Some(127.0), None);
+            let (mut stale, server) = loopback_media_get(previous);
+            let (mut current, valid) = loopback_media_get(target);
+            // Socket options are shared by clones. Wait for the stale GET
+            // to enter its grace period without sleeping or guessing timing.
+            let probe = server.try_clone().unwrap();
+            let proxy = s.clone();
+            let worker = std::thread::spawn(move || proxy.serve(server));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while probe.read_timeout().unwrap().is_none() {
+                assert!(Instant::now() < deadline && !worker.is_finished(), "no silent hold");
+                std::thread::yield_now();
+            }
+            drop(probe);
+            assert!(s.request_gate.try_lock().is_ok(), "stale GET blocked the next seek");
+            assert_eq!(s.req_gen.load(Ordering::Acquire), generation);
+            assert!(s.committed_seek.lock().unwrap().is_some());
+            s.serve(valid).unwrap();
+            let mut reply = Vec::new();
+            current.read_to_end(&mut reply).unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 206 Partial Content\r\n"));
+            assert!(reply.ends_with(&[7; 1024]));
+            assert_eq!(s.req_gen.load(Ordering::Acquire), generation + 1);
+            assert_eq!(s.cursor.load(Ordering::Acquire), s.real_end());
+            assert!(s.committed_seek.lock().unwrap().is_none());
+            // A half-close models the interrupt while keeping the read side
+            // available to detect any stray headers or payload.
+            stale.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(stale.read_to_end(&mut Vec::new()).unwrap(), 0);
+            worker.join().unwrap().unwrap();
+            assert_eq!(s.socket_budget.peak(), 0);
         });
     }
 
