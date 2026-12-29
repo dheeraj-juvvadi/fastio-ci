@@ -1714,8 +1714,8 @@ impl Cold {
         c
     }
 
-    /// Byte offset of a block, or None when the tier does not hold it. Index
-    /// only: coverage checks must not read the file.
+    /// Test whether the cold index includes the start of this block.
+    #[cfg(test)]
     pub fn has(&self, b: u64) -> bool {
         self.index.lock().expect("cold index").get(&b).is_some_and(|entry| entry.2 == 0)
     }
@@ -6578,6 +6578,12 @@ struct AssistDecision {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AssistKind { Background, Playback, Handoff }
 
+/// A playing client may report the same low reserve across several control
+/// ticks. Only an explicit decoder wait makes a one-second rate sample
+/// sufficient on its own. Drain independently detects falling heartbeats.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssistDemand { Background, Playing, Starved }
+
 impl AssistSample {
     /// Sample the current body even during seek settle. Only measured
     /// depletion or explicit decoder starvation may act during that window.
@@ -6586,7 +6592,8 @@ impl AssistSample {
         let AssistObservation { now, report, combined, required, average, setup_ms,
             low, starved, recently_helped } = input;
         let position = primary.position.load(Ordering::Acquire);
-        let measured = self.shortage(report.epoch, now, 0, primary, average, true);
+        let demand = if starved { AssistDemand::Starved } else { AssistDemand::Playing };
+        let measured = self.shortage(report.epoch, now, 0, primary, average, demand);
         let predicted = if starved {
             self.drain = buffer::Drain::default();
             None
@@ -6628,13 +6635,14 @@ impl AssistSample {
 
     fn short_rate(&mut self, epoch: u64, now: u64, settle_until: u64,
         region: &Arc<crate::streaming::Region>, bytes_per_sec: f64) -> Option<f64> {
-        self.shortage(epoch, now, settle_until, region, bytes_per_sec, false)
+        self.shortage(epoch, now, settle_until, region, bytes_per_sec, AssistDemand::Background)
     }
 
-    /// A confirmed player can use a full second of current body delivery.
-    /// A blocked first read still has a separate three-second handoff guard.
+    /// Keep the two-second baseline intact for ordinary playback. Taking a
+    /// one-second sample on an unchanged report would split before Drain
+    /// can size the tail, then rearm on a stale rate as the link recovers.
     fn shortage(&mut self, epoch: u64, now: u64, settle_until: u64,
-        region: &Arc<crate::streaming::Region>, bytes_per_sec: f64, confirmed_demand: bool) -> Option<f64> {
+        region: &Arc<crate::streaming::Region>, bytes_per_sec: f64, demand: AssistDemand) -> Option<f64> {
         let stream = Arc::downgrade(region);
         let position = region.position.load(Ordering::Acquire);
         if self.epoch != epoch || !self.stream.ptr_eq(&stream) || now < self.since_ms
@@ -6644,18 +6652,19 @@ impl AssistSample {
         }
         // Unconfirmed clients still need a byte. A confirmed player also
         // has explicit proof of an outstanding body read from AssistReader.
-        if position <= region.start && !confirmed_demand {
+        if position <= region.start && demand == AssistDemand::Background {
             self.since_ms = now;
             self.position = position;
             return None;
         }
         let elapsed = now.saturating_sub(self.since_ms);
         let delivered = position.saturating_sub(self.position);
-        if now < settle_until && !confirmed_demand { return None; }
+        if now < settle_until && demand == AssistDemand::Background { return None; }
         let enough = elapsed >= 2_000 && delivered >= 4 * BLOCK;
-        let urgent = confirmed_demand && (elapsed >= 3_000
-            || elapsed >= URGENT_SAMPLE_MS && delivered > 0 && self.position > region.start);
-        if !enough && !urgent { return None; }
+        let sustained = demand != AssistDemand::Background && elapsed >= 3_000;
+        let urgent = demand == AssistDemand::Starved && elapsed >= URGENT_SAMPLE_MS
+            && delivered > 0 && self.position > region.start;
+        if !enough && !sustained && !urgent { return None; }
         let measured = delivered as f64 * 1_000.0 / elapsed as f64;
         self.since_ms = now;
         self.position = position;
@@ -10386,7 +10395,7 @@ mod reserve_policy_tests {
                     // Former admission rule: start the rate window only
                     // after the player drops to three seconds.
                     if low {
-                        sample.shortage(1, now, 0, &primary, 10e6, false)
+                        sample.short_rate(1, now, 0, &primary, 10e6)
                             .map(|_| AssistDecision { predicted: None, stalled: false })
                     } else { sample = AssistSample::default(); None }
                 } else {
@@ -10463,6 +10472,30 @@ mod reserve_policy_tests {
     }
 
     #[test]
+    fn a_single_slow_second_with_flat_reserve_waits_for_a_measured_drain() {
+        for observed in [2_000, 3_000] {
+            let primary = Arc::new(Region::new(0, 512 * BLOCK, false));
+            let mut sample = AssistSample::default();
+            let mut tick = |now, report_at, position, ahead| {
+                primary.position.store(position, Ordering::Release);
+                sample.player_shortage(&primary, AssistObservation {
+                    now, report: playing_at(report_at, ahead), combined: ahead,
+                    average: 10e6, required: 10e6, setup_ms: SETUP_MS, low: true,
+                    starved: false, recently_helped: false,
+                })
+            };
+            assert!(tick(2_000, 2_000, 40_000_000, 2.0).is_none());
+            // Neither reusing the last heartbeat nor a new, unchanged
+            // heartbeat constitutes a decoder wait.
+            assert!(tick(3_000, observed, 45_750_000, 2.0).is_none());
+            let decision = tick(4_000, 4_000, 51_500_000, 1.15).expect("falling reserve");
+            let forecast = decision.predicted.expect("use the measured tail instead of a fixed stride");
+            assert_eq!(forecast.rate, 5_750_000.0);
+            assert!(forecast.tail_bytes > assist_stride(MOVIE));
+        }
+    }
+
+    #[test]
     fn shorter_starting_reserves_reduce_wait_without_repeated_splits() {
         for start in [2_000, 2_500, 3_000, 3_500] {
             let single = trace(start, true, Trial::Single);
@@ -10470,6 +10503,8 @@ mod reserve_policy_tests {
             assert!(helped.wait_ms < single.wait_ms, "{start}: {single:?} vs {helped:?}");
             assert!(helped.stalls <= single.stalls);
             assert_eq!(helped.assists, 1);
+            assert_eq!(helped.setups, 3, "{start}: {helped:?}");
+            assert!(helped.transferred > single.transferred, "{start}: {single:?} vs {helped:?}");
         }
         assert!(recent_assist(Some((1, 0)), 1, 9_999));
         assert!(!recent_assist(Some((1, 0)), 1, 10_000));
@@ -10492,8 +10527,8 @@ mod reserve_policy_tests {
         let total = 256 * BLOCK;
         let region = Arc::new(crate::streaming::Region::new(start, total, false));
         let mut sample = AssistSample::default();
-        assert!(sample.shortage(1, 3_000, 0, &region, 10e6, true).is_none());
-        assert_eq!(sample.shortage(1, 6_000, 0, &region, 10e6, true), Some(0.0));
+        assert!(sample.shortage(1, 3_000, 0, &region, 10e6, AssistDemand::Starved).is_none());
+        assert_eq!(sample.shortage(1, 6_000, 0, &region, 10e6, AssistDemand::Starved), Some(0.0));
         assert_eq!(assist_split(&region, start, total, assist_stride(MOVIE), None, true), start);
         let mut unconfirmed = AssistSample::default();
         for now in [3_000, 6_000, 9_000] {
@@ -12971,9 +13006,10 @@ mod tests {
         let sampled = |starved: bool, bytes: u64, elapsed: u64| {
             let mut sample = AssistSample::default();
             region.position.store(BLOCK, Ordering::Release);
-            assert!(sample.shortage(1, 1_000, 0, &region, 9e6, starved).is_none());
+            let demand = if starved { AssistDemand::Starved } else { AssistDemand::Background };
+            assert!(sample.shortage(1, 1_000, 0, &region, 9e6, demand).is_none());
             region.position.store(BLOCK + bytes, Ordering::Release);
-            let found = sample.shortage(1, 1_000 + elapsed, 0, &region, 9e6, starved).is_some();
+            let found = sample.shortage(1, 1_000 + elapsed, 0, &region, 9e6, demand).is_some();
             found
         };
         assert!(!sampled(true, 600_000, 999), "do not split on less than one second");
