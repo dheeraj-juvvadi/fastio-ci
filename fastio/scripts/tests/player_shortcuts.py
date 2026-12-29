@@ -93,12 +93,14 @@ def check_timeline(command, at, root):
             time.sleep(.005)
         raise AssertionError("OSC did not report pointer state")
 
-    def sample(x, time_ms):
+    def sample(x, time_ms, held_path=""):
         move(x)
         until = time.monotonic() + 2
         while time.monotonic() < until:
             item = report()
-            assert not item["path"], ("wrong image on first move", item)
+            # The first hover is empty. Later misses keep the last valid
+            # bitmap while the marker and chapter follow the new pointer.
+            assert item["path"] == held_path, ("unexpected image during cue miss", held_path, item)
             fields = item["request"].split("|")
             if len(fields) == 4 and round(float(fields[1]) * 1000) == time_ms:
                 return fields, item
@@ -124,16 +126,16 @@ def check_timeline(command, at, root):
         move(x)
     held = report()
     assert held["path"] == opening and held["request"].split("|")[0] == start[0]
-    prior, probe = sample(548, 15000)
+    prior, probe = sample(548, 15000, opening)
     assert probe["chapter"] == "Approach"
-    cut, probe = sample(720, 20000)
+    cut, probe = sample(720, 20000, opening)
     assert probe["chapter"] == "Crossing"
-    last, probe = sample(1408, 39999)
+    last, probe = sample(1408, 39999, opening)
     adds = probe["adds"]
     middle = reply(last, "middle", 20, 21, sampled=cut)
     left = reply(prior, "left", 15, 20)
     late = report()
-    assert not late["path"] and late["adds"] == adds, "out-of-order replies flashed on the rail"
+    assert late["path"] == opening and late["adds"] == adds, ("out-of-order replies changed the held image", late)
     ending = reply(last, "ending", 39, 40)
     assert report()["path"] == ending
     for x, expected, chapter in [(720, middle, "Crossing"), (719, left, "Approach"),
