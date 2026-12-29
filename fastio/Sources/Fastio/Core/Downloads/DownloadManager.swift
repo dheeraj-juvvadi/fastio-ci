@@ -31,9 +31,9 @@ final class DownloadManager: ObservableObject {
     /// Items whose oversized `.part` was already moved aside, so the restart
     /// happens once and a stubborn mismatch still fails instead of looping.
     private var oversizeRestarts: Set<UUID> = []
-    private var lastSave = Date.distantPast
-    private var lastUIUpdate = Date.distantPast
-    private var lastSample: (date: Date, bytes: Int64)?
+    private var lastSave = -TimeInterval.infinity
+    private var progressGate = DownloadProgressGate()
+    private var lastSample: (time: TimeInterval, bytes: Int64)?
     private var file: URL
     private let baseFile: URL
     private var profileGeneration: UInt64 = 0
@@ -41,13 +41,13 @@ final class DownloadManager: ObservableObject {
     private(set) var profileID: UUID?
     @Published private(set) var playbackError: String?
     private let configuration: URLSessionConfiguration
-    private let mintOverride: ((UUID, Bool) async throws -> URL)?
+    private let mintOverride: (@MainActor (UUID, Bool) async throws -> URL)?
 
     init(
         configuration: URLSessionConfiguration = .default,
         profileScoped: Bool = false,
         allowParallel: Bool? = nil, minimumSegmentedBytes: Int64 = ParallelFileTransfer.minimumBytes,
-        mintOverride: ((UUID, Bool) async throws -> URL)? = nil,
+        mintOverride: (@MainActor (UUID, Bool) async throws -> URL)? = nil,
         rootURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Movies/Fastio", isDirectory: true),
         file: URL = StoreLocation.directory.appendingPathComponent("downloads.json")
@@ -97,7 +97,7 @@ final class DownloadManager: ObservableObject {
                  requestHeaders: [String: String] = [:],
                  infoHash: String? = nil, fileIdx: Int? = nil, sizeBytes: Int64? = nil,
                  itemID: String? = nil, mediaType: String? = nil,
-                 season: Int? = nil, episode: Int? = nil) {
+                 season: Int? = nil, episode: Int? = nil, startPaused: Bool = false) {
         synchronizeProfile()
         let hash = infoHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let url {
@@ -106,7 +106,7 @@ final class DownloadManager: ObservableObject {
             return
         }
         try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        let item = DownloadItem(
+        var item = DownloadItem(
             title: DownloadFormat.sanitized(title),
             subtitle: subtitle,
             poster: poster,
@@ -125,12 +125,15 @@ final class DownloadManager: ObservableObject {
             sizeBytes: sizeBytes
         )
         if let index = items.firstIndex(where: { Self.isDuplicate($0, item) }) {
-            refreshDirectDownload(at: index, with: item)
+            refreshDirectDownload(at: index, with: item, startPaused: startPaused)
             return
         }
+        // A reviewed paused addition must never pass through the runnable
+        // queue, including the first persistence snapshot before relaunch.
+        if startPaused { item.state = .paused }
         items.append(item)
         save()
-        pump()
+        if !startPaused { pump() }
     }
 
     /// Persist a pack once and leave link minting to the active queue item.
@@ -183,12 +186,15 @@ final class DownloadManager: ObservableObject {
     /// Reselecting a stranded direct source repairs the existing queue row.
     /// A different URL may be a different encode: never append its bytes to
     /// an unverifiable partial, even when title and episode match.
-    private func refreshDirectDownload(at index: Int, with candidate: DownloadItem) {
+    private func refreshDirectDownload(at index: Int, with candidate: DownloadItem, startPaused: Bool) {
         let existing = items[index]
         guard !existing.canResolveAgain, !candidate.canResolveAgain,
               existing.state == .paused || existing.state == .failed,
               activeID != existing.id, directURL(candidate) != nil else { return }
-        if existing.sourceIdentity == nil || existing.sourceIdentity != candidate.sourceIdentity {
+        let changedLength = candidate.sizeBytes.map { next in
+            next > 0 && (existing.bytesTotal ?? existing.sizeBytes).map { $0 > 0 && $0 != next } == true
+        } ?? false
+        if existing.sourceIdentity == nil || existing.sourceIdentity != candidate.sourceIdentity || changedLength {
             do {
                 for url in [partURL(existing), fileURL(existing), ParallelFileTransfer.folder(partURL(existing)),
                             partURL(existing).appendingPathExtension("etag")] where FileManager.default.fileExists(atPath: url.path) {
@@ -208,6 +214,14 @@ final class DownloadManager: ObservableObject {
         items[index].sizeBytes = candidate.sizeBytes
         items[index].subtitle = candidate.subtitle
         oversizeRestarts.remove(existing.id)
+        if startPaused {
+            autoPaused.remove(existing.id)
+            items[index].state = .paused
+            items[index].error = nil
+            items[index].updatedAt = Date()
+            save()
+            return
+        }
         resume(existing.id)
     }
 
@@ -286,6 +300,7 @@ final class DownloadManager: ObservableObject {
     func delete(_ id: UUID) {
         synchronizeProfile()
         autoPaused.remove(id)
+        oversizeRestarts.remove(id)
         let item = items.first(where: { $0.id == id })
         items.removeAll { $0.id == id }
         if let item {
@@ -338,6 +353,8 @@ final class DownloadManager: ObservableObject {
     /// The old runner retains its slot until its cancellation has settled.
     func selectProfile(_ id: UUID?, migrateLegacy: Bool = false) {
         profileGeneration &+= 1
+        retryTask?.cancel()
+        retryTask = nil
         for index in items.indices where items[index].state == .downloading || items[index].state == .queued {
             items[index].state = .paused
         }
@@ -392,6 +409,7 @@ final class DownloadManager: ObservableObject {
     // MARK: Queue
 
     private func pump() {
+        synchronizeProfile()
         guard !PlayerBridge.shared.isRunning else { return }
         guard activeID == nil, runner == nil else { return }
         guard let item = EpisodeAutomationQueue.nextQueued(in: items) else { return }
@@ -458,6 +476,7 @@ final class DownloadManager: ObservableObject {
         }
         activeID = item.id
         bytesPerSecond = 0
+        progressGate = DownloadProgressGate()
         lastSample = nil
         items[index].state = .downloading
         items[index].error = nil
@@ -470,6 +489,7 @@ final class DownloadManager: ObservableObject {
             while true {
                 let url: URL
                 do {
+                    try Task.checkCancellation()
                     if item.canResolveAgain {
                         if let mintOverride = self.mintOverride {
                             url = try await mintOverride(item.id, !reminted)
@@ -501,8 +521,8 @@ final class DownloadManager: ObservableObject {
                         self.stopped(id: item.id)
                         return
                     }
-                    let offset = self.size(of: self.partURL(self.items[index]))
-                    self.items[index].bytesReceived = offset
+                    let offset = self.fileSize(self.items[index])
+                    if self.items[index].bytesReceived != offset { self.items[index].bytesReceived = offset }
                     let destination = self.partURL(self.items[index])
                     let transferID = UUID()
                     self.transferID = transferID
@@ -520,9 +540,10 @@ final class DownloadManager: ObservableObject {
                             self.handleProgress(id: item.id, received: received, total: total)
                         }
                     guard generation == self.profileGeneration else { self.finishRun(); return }
-                    if let live = self.items.firstIndex(where: { $0.id == item.id }) {
-                        self.items[live].bytesTotal = total
-                    }
+                    try Task.checkCancellation()
+                    guard let live = self.items.firstIndex(where: { $0.id == item.id }),
+                          self.items[live].state == .downloading else { self.stopped(id: item.id); return }
+                    self.items[live].bytesTotal = total
                     self.complete(id: item.id)
                     return
                 } catch is CancellationError {
@@ -548,6 +569,7 @@ final class DownloadManager: ObservableObject {
                     guard generation == self.profileGeneration else { self.finishRun(); return }
                     if Task.isCancelled { self.stopped(id: item.id); return }
                     reminted = true
+                    self.transferID = nil
                     continue
                 } catch {
                     guard generation == self.profileGeneration else { self.finishRun(); return }
@@ -656,6 +678,7 @@ final class DownloadManager: ObservableObject {
             ),
             for: key
         )
+        try Task.checkCancellation()
         if let index = items.firstIndex(where: { $0.id == id }) {
             items[index].mintedAccount = account
             items[index].torrentID = torrentID
@@ -668,28 +691,25 @@ final class DownloadManager: ObservableObject {
     // MARK: Progress and completion
 
     private func handleProgress(id: UUID, received: Int64, total: Int64?) {
-        guard let index = items.firstIndex(where: { $0.id == id }),
-              items[index].state == .downloading else { return }
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
+        guard activeID == id, let index = items.firstIndex(where: { $0.id == id }),
+              items[index].state == .downloading,
+              progressGate.admit(received: received, total: total, at: now) else { return }
         if let lastSample {
-            let elapsed = now.timeIntervalSince(lastSample.date)
-            if elapsed > 1 {
-                let rate = Double(received - lastSample.bytes) / elapsed
-                if rate >= 0 { bytesPerSecond = rate }
-                self.lastSample = (now, received)
+            let elapsed = now - lastSample.time
+            if elapsed >= 1 {
+                let rate = max(0, Double(received - lastSample.bytes) / elapsed)
+                if bytesPerSecond != rate { bytesPerSecond = rate }
             }
-        } else {
-            lastSample = (now, received)
         }
-        if now.timeIntervalSince(lastUIUpdate) >= 0.25 || total.map({ received >= $0 }) == true {
-            lastUIUpdate = now
-            items[index].bytesReceived = received
-            if let total { items[index].bytesTotal = total }
+        lastSample = (now, received)
+        var item = items[index]
+        if item.bytesReceived != received || item.bytesTotal != total {
+            item.bytesReceived = received
+            item.bytesTotal = total
+            items[index] = item
         }
-        if now.timeIntervalSince(lastSave) >= 3 {
-            items[index].bytesReceived = received
-            save()
-        }
+        if now - lastSave >= 3 { save() }
     }
 
     private func complete(id: UUID) {
@@ -756,6 +776,7 @@ final class DownloadManager: ObservableObject {
             return
         }
         try? FileManager.default.removeItem(at: part.appendingPathExtension("etag"))
+        oversizeRestarts.remove(id)
         items[index].state = .completed
         items[index].bytesReceived = size
         items[index].bytesTotal = expected
@@ -774,6 +795,12 @@ final class DownloadManager: ObservableObject {
     }
 
     private func failed(id: UUID, message: String) {
+        // A provider can report an ordinary transport error while a pause
+        // or a rapid pause/resume is already draining the previous task.
+        if Task.isCancelled || items.first(where: { $0.id == id })?.state != .downloading {
+            stopped(id: id)
+            return
+        }
         defer { finishRun() }
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = .failed
@@ -840,7 +867,7 @@ final class DownloadManager: ObservableObject {
         title: String, season: Int?, episode: Int?, url: URL?, infoHash: String?
     ) -> String {
         let rawExtension = url?.pathExtension.lowercased() ?? ""
-        let fileExtension = rawExtension.isEmpty || rawExtension.count > 5
+        let fileExtension = rawExtension.isEmpty || rawExtension.count > 5 || rawExtension == "part"
             ? (infoHash == nil ? "mp4" : "mkv")
             : rawExtension
         var base = DownloadFormat.sanitized(title)
@@ -849,7 +876,9 @@ final class DownloadManager: ObservableObject {
         var index = 2
         while deletedTransferURL?.lastPathComponent == candidate || items.contains(where: { $0.fileName == candidate })
                 || FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(candidate).path)
-                || FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(candidate + ".part").path) {
+                || FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(candidate + ".part").path)
+                || FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(candidate + ".part.ranges").path)
+                || FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(candidate + ".part.etag").path) {
             candidate = "\(base) (\(index)).\(fileExtension)"
             index += 1
         }
@@ -899,7 +928,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func save() {
-        lastSave = Date()
+        lastSave = ProcessInfo.processInfo.systemUptime
         let manager = FileManager.default
         try? manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(items) else { return }

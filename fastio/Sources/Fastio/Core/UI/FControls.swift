@@ -166,7 +166,7 @@ struct RowHeader<Trailing: View>: View {
     @ViewBuilder var trailing: () -> Trailing
     @State private var hovering = false
     @FocusState private var focused: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
 
     private var plain: String { title.asTitle }
 
@@ -179,16 +179,15 @@ struct RowHeader<Trailing: View>: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(hovering || focused ? Theme.ink : Theme.ink2)
-                            .offset(x: hovering && !reduceMotion ? 3 : 0)
+                            .offset(x: hovering && motion.allowsMotion ? 3 : 0)
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(FPressStyle())
                 .focused($focused)
                 .focusEffectDisabled()
                 .fFocusRing(RoundedRectangle(cornerRadius: 6), isFocused: focused)
-                .onHover { hovering = $0 }
-                .fMotion(Motion.snap, value: hovering)
+                .onHover { if hovering != $0 { hovering = $0 } }
                 .accessibilityLabel("See all \(plain)")
                 .help("See all \(plain)")
             } else {

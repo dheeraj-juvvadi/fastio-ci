@@ -22,6 +22,40 @@ public struct TasteControls: Codable, Sendable {
         if action == .pin { pinnedGroups.insert(group) }
         if action == .mute { mutedGroups.insert(group) }
     }
+
+    /// A muted cluster is removed from the learned samples. A title can
+    /// then acquire a different nearest neighbour, so also check its own
+    /// group and the label used by the viewing timeline.
+    func mutes(_ title: Title) -> Bool {
+        if !mutedPeople.isEmpty, title.credits.contains(where: {
+            $0.role != .banner && mutedPeople.contains($0.id)
+        }) { return true }
+        guard !mutedGroups.isEmpty else { return false }
+        if mutedGroups.contains(title.tasteGroup) { return true }
+        if title.id.kind == .tv { return mutedGroups.contains(title.name) }
+        return title.anime && mutedGroups.contains("\(languageName(title.language)) \(title.genre)")
+    }
+}
+
+extension Title {
+    var tasteGroup: String {
+        let label = anime ? "Anime \(slotGenre)" : "\(languageName(language)) \(slotGenre)"
+        return label.trimmingCharacters(in: .whitespaces)
+    }
+}
+
+extension Event {
+    static func recordedZone(_ offset: Int?) -> TimeZone? {
+        guard let offset, (-840...840).contains(offset) else { return nil }
+        return TimeZone(secondsFromGMT: offset * 60)
+    }
+
+    /// Some imports omit season one. Use the same identity for the same
+    /// regular episode across binge detection, the timeline and Wrapped.
+    var regularEpisodeKey: String? {
+        guard title.kind == .tv, let episode, episode > 0, (season ?? 1) > 0 else { return nil }
+        return "\(title):\(season ?? 1):\(episode)"
+    }
 }
 
 public struct RewatchCycle: Codable, Sendable {
@@ -105,7 +139,11 @@ struct Behavior {
             viewingWindow = inferred
         }
         var cycles = [TitleID: RewatchCycle]()
-        let watched = events.filter { $0.signal == .finish || $0.signal == .rewatch }
+        let watched = events.filter {
+            guard $0.signal == .finish || $0.signal == .rewatch,
+                  let title = snapshot.titles[$0.title] else { return false }
+            return !snapshot.controls.mutes(title)
+        }
         for (id, history) in Dictionary(grouping: watched, by: \.title) where id.kind == .movie {
             guard let title = snapshot.titles[id] else { continue }
             var distinct = [Date]()
@@ -159,7 +197,9 @@ struct Behavior {
             .action: title.genres.contains("Action") || title.genres.contains("Action & Adventure") ? 0.45 : 0,
             .dialogue: title.genres.contains("Drama") || title.genres.contains("Romance") ? 0.45 : 0
         ]
-        let reward = predicted.reduce(0.0) { $0 + bounded($1.value) * boredom[$1.key, default: 0] }
+        let reward = SegmentKind.allCases.reduce(0.0) {
+            $0 + bounded(predicted[$1, default: 0]) * boredom[$1, default: 0]
+        }
         let badTags = title.keywords.map { qualityDislikes[$0, default: 0] }.max() ?? 0
         var time = 0.0
         if let window = viewingWindow, let runtime = title.runtime {
@@ -190,16 +230,16 @@ struct Behavior {
         var phases = [Phase: [Int: [String: Event]]]()
         for event in watches where event.date <= now {
             guard let title = titles[event.title] else { continue }
-            cal.timeZone = event.timezoneOffsetMinutes.flatMap { TimeZone(secondsFromGMT: $0 * 60) } ?? .gmt
+            cal.timeZone = Event.recordedZone(event.timezoneOffsetMinutes) ?? .gmt
             let month = cal.dateComponents([.year, .month], from: event.date)
             guard let year = month.year, let number = month.month else { continue }
             let bucket = year * 12 + number
             let phase: Phase
             let key: String
             if title.id.kind == .tv {
-                guard let episode = event.episode, episode > 0, (event.season ?? 1) > 0 else { continue }
+                guard let episode = event.regularEpisodeKey else { continue }
                 phase = .series(title.id)
-                key = "\(event.season ?? 0):\(episode)"
+                key = episode
             } else {
                 guard !title.language.isEmpty, !title.genre.isEmpty else { continue }
                 phase = .films(language: title.language, genre: title.genre, anime: title.anime)
@@ -226,10 +266,15 @@ struct Behavior {
                 previous = month
             }
             return merged.compactMap { events in
-                let ordered = events.sorted { $0.date < $1.date }
-                guard let start = ordered.first?.date, let end = ordered.last?.date else { return nil }
+                let ordered = events.sorted {
+                    $0.date == $1.date ? $0.title < $1.title : $0.date > $1.date
+                }
+                guard let start = ordered.last?.date, let end = ordered.first?.date else { return nil }
+                // In long phases retain the most recent independent examples.
+                var seen = Set<TitleID>()
+                let examples = ordered.compactMap { seen.insert($0.title).inserted ? $0.title : nil }
                 return TasteEra(label: label, start: start, end: end, watches: events.count,
-                                current: days(now, since: end) <= 45, examples: Array(Set(events.map(\.title)).sorted().prefix(8)))
+                                current: days(now, since: end) <= 45, examples: Array(examples.prefix(8)))
             }
         }.sorted { a, b in
             if a.end != b.end { return a.end > b.end }
@@ -245,23 +290,53 @@ extension Recommender {
         let taste = Taste(snapshot, now: now, tuning: tuning)
         let cal = Calendar(identifier: .gregorian)
         let year = year ?? cal.component(.year, from: now)
-        let yearEvents = taste.grouped.values.flatMap { $0 }.filter { cal.component(.year, from: $0.date) == year }
-        let annual = Taste(Snapshot(titles: snapshot.titles, events: yearEvents, controls: snapshot.controls), now: now, tuning: tuning)
-        func people(_ taste: Taste) -> [TastePageData.Person] {
-            var seen = Set<String>()
-            let raw = taste.people.map { TastePageData.Person(credit: $0.key, affinity: $0.value) }.sorted {
-                $0.affinity == $1.affinity ? ($0.credit.key, $0.credit.role.rawValue) < ($1.credit.key, $1.credit.role.rawValue) : $0.affinity > $1.affinity
-            }
-            return Array(raw.filter { seen.insert("\($0.credit.key):\($0.credit.role.rawValue)").inserted }.prefix(35))
+        let yearEvents = taste.grouped.values.flatMap { $0 }.filter { event in
+            var local = cal
+            if let zone = Event.recordedZone(event.timezoneOffsetMinutes) { local.timeZone = zone }
+            else if event.source == .letterboxd { local.timeZone = .gmt }
+            return local.component(.year, from: event.date) == year
+        }.sorted { ($0.date, $0.key) < ($1.date, $1.key) }
+        // Muting changes highlights, never the viewer's historical totals.
+        let highlights = yearEvents.filter { event in
+            guard let title = snapshot.titles[event.title] else { return false }
+            return !snapshot.controls.mutes(title)
         }
-        let watches = annual.grouped.values.flatMap { $0 }.filter { [.finish, .rewatch].contains($0.signal) }
-        let episodeIDs = Set(watches.compactMap { event in event.episode.map { "\(event.title):\(event.season ?? 0):\($0)" } })
+        let annual = Taste(Snapshot(titles: snapshot.titles, events: highlights, controls: snapshot.controls), now: now, tuning: tuning)
+        func people(_ taste: Taste, annual: Bool = false) -> [TastePageData.Person] {
+            var seen = Set<Int>()
+            let raw = taste.people.compactMap { credit, affinity -> TastePageData.Person? in
+                guard credit.role != .banner, !taste.controls.mutedPeople.contains(credit.id),
+                      !annual || affinity > 0 else { return nil }
+                return TastePageData.Person(credit: credit, affinity: affinity)
+            }.sorted {
+                let a = $0.credit, b = $1.credit
+                let pinned = taste.controls.pinnedPeople
+                if ($0.affinity > 0) != ($1.affinity > 0) { return $0.affinity > 0 }
+                if pinned.contains(a.id) != pinned.contains(b.id) { return pinned.contains(a.id) }
+                if $0.affinity != $1.affinity { return $0.affinity > $1.affinity }
+                return (a.id, a.role.rawValue, a.billing, a.name) < (b.id, b.role.rawValue, b.billing, b.name)
+            }
+            return Array(raw.filter { seen.insert($0.credit.id).inserted }.prefix(annual ? 10 : 35))
+        }
+        let watches = yearEvents.filter { [.finish, .rewatch].contains($0.signal) }
+        let episodeIDs = Set(watches.compactMap(\.regularEpisodeKey))
+        let seconds = yearEvents.reduce(0.0) { sum, event in
+            guard event.signal == .watchTime, event.value.isFinite, event.value > 0,
+                  Int(exactly: ((sum + event.value) / 60).rounded(.down)) != nil else { return sum }
+            return sum + event.value
+        }
         let wrapped = TastePageData.Wrapped(year: year, finishedTitles: Set(watches.map(\.title)).count,
             completedEpisodes: episodeIDs.count,
-            recordedMinutes: Int(yearEvents.filter { $0.signal == .watchTime }.reduce(0.0) { $0 + $1.value } / 60),
+            recordedMinutes: Int(seconds / 60),
             topLanguages: annual.languages.sorted { ($0.value, $0.key) > ($1.value, $1.key) }.prefix(5).map(\.key),
-            topPeople: Array(people(annual).filter { $0.affinity > 0 }.prefix(10)), eras: annual.behavior.era)
-        return TastePageData(groups: taste.clusters.map {
+            topPeople: people(annual, annual: true), eras: annual.behavior.era)
+        let groups = taste.clusters.sorted {
+            let pinned = taste.controls.pinnedGroups
+            if pinned.contains($0.label) != pinned.contains($1.label) { return pinned.contains($0.label) }
+            if $0.mass != $1.mass { return $0.mass > $1.mass }
+            return $0.representative.id < $1.representative.id
+        }
+        return TastePageData(groups: groups.map {
             TastePageData.Group(name: $0.label, strength: $0.mass, examples: $0.samples.map { $0.title.id })
         }, people: people(taste), eras: taste.behavior.era,
                            repeatWatches: taste.behavior.rewatch.values.sorted { ($0.next, $0.title) < ($1.next, $1.title) },

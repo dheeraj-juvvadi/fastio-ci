@@ -9,14 +9,15 @@
 //! exactly what variable-bitrate remuxes punish. The Cues for a feature-length
 //! remux are tens of kilobytes; the clusters they point at are megabytes.
 //!
-//! Only Matroska is parsed here. MP4 stays on the rate estimate: its index
-//! lives in `moov`, whose sample tables are a larger job than the value they
-//! add while the MKV path is what the heavy files use.
+//! MP4 maps sync samples through the video track's timing and chunk tables.
+//! Fragmented files can instead advertise random-access segments in sidx.
+//! Table slices are borrowed only during parsing. A seek never reads the
+//! container again.
 
 use crate::color::{ContentLight, DvInfo, HdrFormat, Primaries, SourceColor, Transfer};
 
-/// Sorted, parallel arrays: cue time in seconds, and the absolute byte offset
-/// of the cluster that cue points at (ascending).
+/// Sorted, parallel arrays of presentation times and absolute byte offsets.
+/// A point addresses an MKV cluster, MP4 sync sample, or independent fragment.
 #[derive(Clone, Default)]
 pub struct SeekIndex {
     pub times: Vec<f64>,
@@ -36,11 +37,7 @@ impl SeekIndex {
 
     /// Index of the last cue at or before `t`.
     pub fn cluster_at(&self, t: f64) -> usize {
-        match self.times.binary_search_by(|p| p.partial_cmp(&t).unwrap_or(std::cmp::Ordering::Equal)) {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
-        }
+        self.times.partition_point(|&time| time <= t).saturating_sub(1)
     }
 
     /// Byte offset of the cluster covering `t`, clamped to the file.
@@ -69,30 +66,51 @@ impl SeekIndex {
         if self.times.len() < 2 || secs <= 0.0 {
             return 0;
         }
-        self.byte_after(t + secs).saturating_sub(self.byte_at(t))
+        let first = self.cluster_at(t);
+        self.byte_after_from(t + secs, first).saturating_sub(self.bytes[first])
     }
 
     pub fn byte_after(&self, time: f64) -> u64 {
-        let index = self.times.partition_point(|cue| *cue < time);
+        self.byte_after_from(time, 0)
+    }
+
+    fn byte_after_from(&self, time: f64, first: usize) -> u64 {
+        let index = first + self.times[first..].partition_point(|cue| *cue < time);
         self.bytes.get(index).copied().unwrap_or(self.total).min(self.total)
     }
 
     pub fn media_time_at_byte(&self, offset: u64) -> f64 {
         if self.is_empty() { return 0.0; }
-        let next = self.bytes.partition_point(|position| *position <= offset);
-        if next == 0 { return self.times[0]; }
-        if next >= self.bytes.len() {
-            let last = self.bytes.len() - 1;
-            let start = self.times[last];
-            let end = self.duration_s.unwrap_or(start);
-            let fraction = offset.min(self.total).saturating_sub(self.bytes[last]) as f64
-                / self.total.saturating_sub(self.bytes[last]).max(1) as f64;
-            return start + fraction * (end - start).max(0.0);
-        }
-        let first = next - 1;
-        let span = self.bytes[next].saturating_sub(self.bytes[first]);
-        let fraction = offset.saturating_sub(self.bytes[first]) as f64 / span.max(1) as f64;
-        self.times[first] + fraction * (self.times[next] - self.times[first])
+        self.locate_byte(offset).1
+    }
+
+    // Keep the bracket as well as the interpolated media time. Window
+    // eviction often asks for zero rewind or zero lead on every insertion.
+    fn locate_byte(&self, offset: u64) -> (usize, f64) {
+        let i = self.bytes.partition_point(|&byte| byte <= offset).saturating_sub(1);
+        let start = self.times[i];
+        if offset <= self.bytes[i] { return (i, start); }
+        let (end, time) = if i + 1 < self.len() {
+            (self.bytes[i + 1], self.times[i + 1])
+        } else {
+            (self.total, self.duration_s.unwrap_or(start).max(start))
+        };
+        let fraction = offset.min(end).saturating_sub(self.bytes[i]) as f64
+            / end.saturating_sub(self.bytes[i]).max(1) as f64;
+        (i, start + fraction * (time - start))
+    }
+
+    pub(crate) fn bounds_at_byte(&self, cursor: u64, back_s: f64, ahead_s: f64) -> (u64, u64) {
+        if self.is_empty() { return (0, self.total); }
+        let (i, time) = self.locate_byte(cursor);
+        let before = (time - back_s).max(0.0);
+        let first = if before >= self.times[i] { i }
+            else { self.times[..i].partition_point(|&cue| cue <= before).saturating_sub(1) };
+        let after = time + ahead_s;
+        let end = if after <= self.times[i] { self.bytes[i] }
+            else if ahead_s == 0.0 { self.bytes.get(i + 1).copied().unwrap_or(self.total) }
+            else { self.byte_after_from(after, i + 1) };
+        (self.bytes[first].min(self.total.saturating_sub(1)), end.min(self.total))
     }
 
     pub fn avg_cluster(&self) -> f64 {
@@ -115,11 +133,12 @@ impl SeekIndex {
     }
 }
 
-/// Where the Cues turned out to be, or that the file is not indexed this way.
+/// A complete index, a single bounded metadata read, or no usable plan yet.
 pub enum HeadPlan {
-    /// Cues were inside the head buffer we were given.
+    /// The caller's buffer contained the full index.
     Index(SeekIndex),
-    /// Cues are elsewhere: fetch this range and hand it to `parse_cues`.
+    /// Fetch this range and hand it to `parse_cues`. A zero scale (invalid
+    /// for EBML) means ISO BMFF, with seg_start the range's absolute base.
     NeedCues { off: u64, len: u64, scale_ns: u64, seg_start: u64 },
     None,
 }
@@ -150,22 +169,7 @@ impl PreviewHeader {
             }
         }
         let (track_bytes, start, end) = tracks?;
-        let mut track = Cursor { b: head, p: start };
-        let video = loop {
-            let (id, start, stop) = complete_element(&mut track, end)?;
-            if id != 0xAE { continue; }
-            let mut properties = Cursor { b: head, p: start };
-            let mut kind = None;
-            let mut number = None;
-            while let Some((id, data, end)) = complete_element(&mut properties, stop) {
-                match id {
-                    0x83 => kind = read_uint(head, data, end),
-                    0xD7 => number = read_uint(head, data, end),
-                    _ => {}
-                }
-            }
-            if kind == Some(1) { break number?; }
-        };
+        let video = first_video_track(&head[start..end])?;
         let segment = [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         let bytes = [&head[..ebml_end], &segment, info?, track_bytes].concat();
         Some(Self { bytes, video })
@@ -225,7 +229,8 @@ impl PreviewHeader {
             if track != self.video || flags & 0x06 != 0 || (simple && flags & 0x80 == 0) {
                 continue;
             }
-            let mut bytes = self.bytes.clone();
+            let mut bytes = Vec::with_capacity(self.bytes.len() + 13 + (stop - start));
+            bytes.extend_from_slice(&self.bytes);
             // Unknown-size Cluster, followed by Timestamp=0 and one keyframe.
             bytes.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0]);
             bytes.push(0xA3);
@@ -255,30 +260,41 @@ fn complete_element(cursor: &mut Cursor<'_>, limit: usize) -> Option<(u64, usize
     Some((id, start, end))
 }
 
-pub fn parse_head_duration(buf: &[u8]) -> Option<f64> {
+const DEFAULT_SCALE_NS: u64 = 1_000_000;
+// The cache always opens at least this much of a file (or through EOF).
+const OPEN_PREFIX: u64 = 1 << 20;
+
+fn segment_info(buf: &[u8]) -> (u64, Option<f64>) {
+    let mut info = Cursor::new(buf);
+    let mut scale = DEFAULT_SCALE_NS;
+    let mut duration = None;
+    while let Some((id, data, end)) = complete_element(&mut info, buf.len()) {
+        let bytes = &buf[data..end];
+        match (id, bytes.len()) {
+            (0x002A_D7B1, 1..=8) => scale = read_uint(buf, data, end).unwrap_or(scale).max(1),
+            (0x4489, 4) => duration = Some(f32::from_be_bytes(bytes.try_into().unwrap()) as f64),
+            (0x4489, 8) => duration = Some(f64::from_be_bytes(bytes.try_into().unwrap())),
+            _ => {}
+        }
+    }
+    (scale, duration.map(|value| value * scale as f64 / 1e9)
+        .filter(|value| value.is_finite() && *value > 0.0))
+}
+
+fn segment_bounds(buf: &[u8]) -> Option<(usize, usize)> {
     let mut root = Cursor::new(buf);
     while let Some((id, data, end)) = next_elem(&mut root, buf.len()) {
-        if id != 0x1853_8067 { continue; }
-        let mut segment = Cursor { b: buf, p: data };
-        while let Some((id, data, end)) = next_elem(&mut segment, end) {
-            if id != 0x1549_A966 { continue; }
-            let mut info = Cursor { b: buf, p: data };
-            let mut scale = 1_000_000u64;
-            let mut duration = None;
-            while let Some((id, data, end)) = next_elem(&mut info, end) {
-                let bytes = &buf[data..end];
-                match (id, bytes.len()) {
-                    (0x2AD7_B1, 1..=8) => {
-                        scale = bytes.iter().fold(0u64, |value, byte| value << 8 | *byte as u64).max(1);
-                    }
-                    (0x4489, 4) => duration = Some(f32::from_be_bytes(bytes.try_into().ok()?) as f64),
-                    (0x4489, 8) => duration = Some(f64::from_be_bytes(bytes.try_into().ok()?)),
-                    _ => {}
-                }
-            }
-            return duration.map(|value| value * scale as f64 / 1e9)
-                .filter(|value| value.is_finite() && *value > 0.0);
-        }
+        if id == 0x1853_8067 { return Some((data, end)); }
+    }
+    None
+}
+
+pub fn parse_head_duration(buf: &[u8]) -> Option<f64> {
+    if mp4::recognizes(buf) { return mp4::duration(buf); }
+    let (start, end) = segment_bounds(buf)?;
+    let mut segment = Cursor { b: &buf[..end], p: start };
+    while let Some((id, data, stop)) = next_elem(&mut segment, end) {
+        if id == 0x1549_A966 { return segment_info(&buf[data..stop]).1; }
     }
     None
 }
@@ -293,38 +309,19 @@ impl<'a> Cursor<'a> {
         Cursor { b, p: 0 }
     }
 
-    fn u8(&mut self) -> Option<u8> {
-        let v = *self.b.get(self.p)?;
-        self.p += 1;
-        Some(v)
-    }
-
-    /// EBML variable-length integer. `keep` keeps the length marker, which is
-    /// how element ids are read; sizes strip it.
+    /// EBML IDs retain the marker. Sizes and track numbers strip it.
     fn vint(&mut self, keep: bool) -> Option<(u64, usize)> {
-        let first = self.u8()?;
-        let mut len = 1usize;
-        let mut mask = 0x80u8;
-        while len <= 8 && first & mask == 0 {
-            mask >>= 1;
-            len += 1;
+        let first = *self.b.get(self.p)?;
+        if first & 0x80 != 0 {
+            self.p += 1;
+            return Some((u64::from(if keep { first } else { first & 0x7f }), 1));
         }
-        if len > 8 {
-            return None;
-        }
-        let mut val = if keep { first as u64 } else { (first & (mask - 1)) as u64 };
-        for _ in 1..len {
-            val = (val << 8) | self.u8()? as u64;
-        }
-        Some((val, len))
-    }
-
-    fn uint(&mut self, n: usize) -> Option<u64> {
-        let mut v = 0u64;
-        for _ in 0..n {
-            v = (v << 8) | self.u8()? as u64;
-        }
-        Some(v)
+        let width = first.leading_zeros() as usize + 1;
+        if width > 8 { return None; }
+        let tail = self.b.get(self.p + 1..self.p + width)?;
+        self.p += width;
+        let high = if keep { first } else { first ^ (0x80 >> (width - 1)) };
+        Some((tail.iter().fold(u64::from(high), |v, &byte| v << 8 | u64::from(byte)), width))
     }
 }
 
@@ -441,8 +438,13 @@ fn track_color(b: &[u8], start: usize, end: usize) -> Track {
 }
 
 fn read_uint(b: &[u8], start: usize, end: usize) -> Option<u64> {
-    let mut c = Cursor { b: &b[..end], p: start };
-    c.uint((end - start).min(8))
+    let bytes = b.get(start..end)?;
+    match bytes {
+        [one] => Some(u64::from(*one)),
+        [hi, lo] => Some(u64::from(u16::from_be_bytes([*hi, *lo]))),
+        _ if bytes.len() <= 8 => Some(bytes.iter().fold(0, |v, &byte| v << 8 | u64::from(byte))),
+        _ => None,
+    }
 }
 
 fn parse_video(b: &[u8], start: usize, end: usize) -> VideoMeta {
@@ -554,132 +556,181 @@ fn build_color(v: VideoMeta) -> Option<SourceColor> {
     })
 }
 
-/// Walk the top of an EBML document looking for what a seek planner needs:
-/// the Segment, the SeekHead's pointer to Cues, the timestamp scale, and — if
-/// they are in this buffer — the Cues themselves.
+fn first_video_track(tracks: &[u8]) -> Option<u64> {
+    let mut track = Cursor::new(tracks);
+    while let Some((id, start, end)) = complete_element(&mut track, tracks.len()) {
+        if id != 0xAE { continue; }
+        let mut properties = Cursor { b: tracks, p: start };
+        let mut kind = None;
+        let mut number = None;
+        while let Some((id, data, stop)) = complete_element(&mut properties, end) {
+            match id {
+                0x83 => kind = read_uint(tracks, data, stop),
+                0xD7 => number = read_uint(tracks, data, stop),
+                _ => continue,
+            }
+            if kind.is_some() && number.is_some() { break; }
+        }
+        if kind == Some(1) { return number; }
+    }
+    None
+}
+
+#[cfg(test)]
+mod declared_end_tests {
+    use super::declared_end;
+
+    fn head(size: &[u8]) -> Vec<u8> {
+        // EBML header with a four-byte body, then the Segment element.
+        let mut bytes = vec![0x1A, 0x45, 0xDF, 0xA3, 0x84, 0, 0, 0, 0, 0x18, 0x53, 0x80, 0x67];
+        bytes.extend_from_slice(size);
+        bytes
+    }
+
+    #[test]
+    fn the_segment_header_states_where_the_file_ends() {
+        let known = head(&[0x01, 0, 0, 0, 0, 0, 0x10, 0x00]);
+        assert_eq!(declared_end(&known), Some(known.len() as u64 + 4096));
+        let live = head(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(declared_end(&live), None);
+        assert_eq!(declared_end(&known[..11]), None);
+        assert_eq!(declared_end(b"\0\0\0\x18ftypisom not matroska"), None);
+        assert_eq!(declared_end(&[]), None);
+    }
+}
+
+/// Where the file must end according to its own Segment header. `None` for a
+/// live-style unknown size or anything that is not Matroska.
+pub(crate) fn declared_end(buf: &[u8]) -> Option<u64> {
+    let mut c = Cursor::new(buf);
+    while let Some((id, _)) = c.vint(true) {
+        let (size, slen) = c.vint(false)?;
+        if (1..=8).contains(&slen) && size == (1u64 << (7 * slen)) - 1 { return None; }
+        let end = (c.p as u64).checked_add(size)?;
+        if id == 0x1853_8067 { return Some(end); }
+        if end > buf.len() as u64 { return None; }
+        c.p = end as usize;
+    }
+    None
+}
+
 pub fn parse_head(buf: &[u8], total: u64) -> HeadPlan {
     parse_head_for_track(buf, total, None)
 }
 
-pub(crate) fn parse_head_for_track(buf: &[u8], total: u64, wanted: Option<u64>) -> HeadPlan {
-    let mut c = Cursor::new(buf);
-    // EBML header, then Segment.
-    while let Some((id, idlen)) = c.vint(true) {
-        let Some((size, slen)) = c.vint(false) else { break };
-        // The EBML "unknown size" sentinel is the all-ones value for the VINT
-        // width (0x01FFFFFFFFFFFFFF for 8 bytes), not u64::MAX. A Segment
-        // written for streaming carries it; treating it as a number overflows
-        // and wraps the cursor, which is an infinite loop rather than a bad
-        // parse. Clusters are written the same way mid-file.
-        let unknown = slen >= 1 && slen <= 8 && size == (1u64 << (7 * slen)) - 1;
-        let data_start = c.p;
-        if id == 0x1853_8067 {
-            let seg_start = data_start as u64;
-            // Descend into the Segment's top-level children.
-            let seg_end = if unknown { buf.len() } else { (data_start as u64).saturating_add(size).min(buf.len() as u64) as usize };
-            if seg_end <= data_start {
-                return HeadPlan::None;
-            }
-            let mut scale_ns = 1_000_000u64;
-            let mut cues_at: Option<u64> = None;
-            let mut cues_size = None;
-            let mut seek_offsets = Vec::new();
-            let mut w = Cursor { b: &buf[..seg_end], p: data_start };
-            while let Some((cid, _)) = w.vint(true) {
-                let Some((csz, cslen)) = w.vint(false) else { break };
-                let cdata = w.p;
-                let cunk = cslen >= 1 && cslen <= 8 && csz == (1u64 << (7 * cslen)) - 1;
-                let cend = if cunk { seg_end } else { (cdata as u64).saturating_add(csz).min(seg_end as u64) as usize };
-                match cid {
-                    0x1549_A966 => {
-                        // Info: timestamp scale
-                        let info_end = cend;
-                        let mut q = Cursor { b: &buf[..info_end], p: cdata };
-                        while let Some((iid, idata, iend)) = next_elem(&mut q, info_end) {
-                            if iid == 0x2AD7_B1 {
-                                scale_ns = buf[idata..iend].iter().take(8)
-                                    .fold(0u64, |value, byte| value << 8 | *byte as u64).max(1);
-                            }
-                        }
-                    }
-                    0x114D_9B74 => {
-                        // SeekHead: find Cues' position.
-                        let mut q = Cursor { b: &buf[..seg_end], p: cdata };
-                        let sh_end = (cdata as u64 + csz.min(1 << 20)).min(seg_end as u64) as usize;
-                        while let Some((sid, _)) = q.vint(true) {
-                            let Some((ssz, _)) = q.vint(false) else { break };
-                            let sdata = q.p;
-                            if sid == 0x4DBB {
-                                let mut id = 0u64;
-                                let mut pos = 0u64;
-                                let mut r = Cursor { b: &buf[..sh_end], p: sdata };
-                                let send = (sdata as u64 + ssz).min(sh_end as u64) as usize;
-                                while let Some((rid, _)) = r.vint(true) {
-                                    let Some((rsz, _)) = r.vint(false) else { break };
-                                    if rid == 0x53AB {
-                                        // Peek, do not consume: the skip at the
-                                        // end of this loop advances past the
-                                        // data, and consuming it here as well
-                                        // would walk straight over the
-                                        // SeekPosition that follows.
-                                        let mut v = 0u64;
-                                        for k in 0..rsz.min(8) {
-                                            v = (v << 8) | *r.b.get(r.p + k as usize).unwrap_or(&0) as u64;
-                                        }
-                                        id = v;
-                                    } else if rid == 0x53AC {
-                                        pos = r.b[r.p..r.p.saturating_add(rsz as usize).min(send)]
-                                            .iter().take(8).fold(0u64, |value, byte| value << 8 | *byte as u64);
-                                    }
-                                    r.p = r.p.saturating_add(rsz as usize);
-                                    if r.p >= send { break; }
-                                }
-                                if let Some(offset) = seg_start.checked_add(pos).filter(|off| *off < total) {
-                                    seek_offsets.push(offset);
-                                    if id == 0x1C53_BB6B { cues_at = Some(offset); }
-                                }
-                            }
-                            q.p = sdata.saturating_add(ssz as usize).min(sh_end);
-                            if q.p >= sh_end { break; }
-                        }
-                    }
-                    0x1C53_BB6B => {
-                        // Cues are right here: parse them from this buffer.
-                        let end = (cdata as u64 + csz).min(buf.len() as u64) as usize;
-                        let mut idx = parse_cues_for_track(&buf[w.p - cslen - 4..end], seg_start, scale_ns, total, wanted);
-                        idx.duration_s = parse_head_duration(buf);
-                        if !idx.is_empty() {
-                            return HeadPlan::Index(idx);
-                        }
-                        let offset = (cdata - cslen - 4) as u64;
-                        cues_at = Some(offset);
-                        if !cunk { cues_size = csz.checked_add(cslen as u64 + 4); }
-                    }
+// Seek entries need not be sorted. Keep the usual small SeekHead on the
+// stack, including offsets seen before Cues, to bound a tail request exactly.
+#[derive(Default)]
+struct SeekLocations {
+    cues: Option<u64>,
+    info: Option<u64>,
+    offsets: [u64; 16],
+    count: usize,
+    extra: Vec<u64>,
+}
+
+impl SeekLocations {
+    fn read(&mut self, buf: &[u8], base: u64, total: u64) {
+        let mut entries = Cursor::new(buf);
+        let limit = buf.len().min(1 << 20);
+        while let Some((entry, start, end)) = complete_element(&mut entries, limit) {
+            if entry != 0x4DBB { continue; }
+            let mut fields = Cursor { b: buf, p: start };
+            let (mut id, mut position) = (None, None);
+            while let Some((field, data, stop)) = complete_element(&mut fields, end) {
+                match field {
+                    0x53AB => id = read_uint(buf, data, stop),
+                    0x53AC => position = read_uint(buf, data, stop),
                     _ => {}
                 }
-                if cunk {
-                    break;
+            }
+            let Some(off) = position.and_then(|pos| base.checked_add(pos)).filter(|&off| off < total)
+                else { continue };
+            match id {
+                Some(0x1C53_BB6B) => self.cues = Some(off),
+                Some(0x1549_A966) => self.info = Some(off),
+                None => continue,
+                _ => {}
+            }
+            if let Some(slot) = self.offsets.get_mut(self.count) {
+                *slot = off;
+                self.count += 1;
+            } else {
+                self.extra.push(off);
+            }
+        }
+    }
+
+    fn next_offset(&self, off: u64, total: u64) -> u64 {
+        self.offsets[..self.count].iter().chain(&self.extra).copied()
+            .filter(|&position| position > off).min().unwrap_or(total)
+    }
+}
+
+pub(crate) fn parse_head_for_track(buf: &[u8], total: u64, wanted: Option<u64>) -> HeadPlan {
+    if mp4::recognizes(buf) { return mp4::plan(buf, total, 0, wanted); }
+    let Some((start, end)) = segment_bounds(buf) else { return HeadPlan::None };
+    let seg_start = start as u64;
+    let mut segment = Cursor { b: &buf[..end], p: start };
+    let mut locations = SeekLocations::default();
+    let mut info = None;
+    let mut tracks = None;
+    let mut inline = None;
+    while segment.p < end {
+        let header = segment.p;
+        let Some((id, _)) = segment.vint(true) else { break };
+        let Some((size, width)) = segment.vint(false) else { break };
+        let data = segment.p;
+        let stop = elem_end(data, size, width, end);
+        match id {
+            0x1549_A966 => {
+                // Do not commit the default scale because the packet ended
+                // halfway through TimestampScale. The opening read already
+                // covers this prefix, so no additional request is needed.
+                if size > (end - data) as u64 && data as u64 + size <= OPEN_PREFIX {
+                    return HeadPlan::None;
                 }
-                w.p = cend;
-                if w.p <= cdata {
-                    break;
+                info = Some(segment_info(&buf[data..stop]));
+            }
+            0x1654_AE6B => tracks = Some(&buf[data..stop]),
+            0x114D_9B74 => locations.read(&buf[data..stop], seg_start, total),
+            0x1C53_BB6B => {
+                if size != (1u64 << (7 * width)) - 1 {
+                    inline = Some((header, data, size));
                 }
             }
-            if let Some(off) = cues_at.filter(|offset| *offset < total) {
-                let end = seek_offsets.into_iter().filter(|offset| *offset > off).min().unwrap_or(total);
-                let len = cues_size.unwrap_or(end - off).min(total - off);
-                return HeadPlan::NeedCues { off, len, scale_ns, seg_start };
+            _ => {}
+        }
+        segment.p = stop;
+        if inline.is_some() && info.is_some() && (wanted.is_some() || tracks.is_some()) { break; }
+    }
+    if info.is_none() && locations.info.is_some_and(|off| off < OPEN_PREFIX && off + 12 > end as u64) {
+        return HeadPlan::None;
+    }
+    let (scale_ns, duration_s) = info.unwrap_or((DEFAULT_SCALE_NS, None));
+    if let Some((header, data, size)) = inline {
+        let off = header as u64;
+        let len = (data - header) as u64 + size;
+        if size <= (end - data) as u64 {
+            let video = wanted.or_else(|| tracks.and_then(first_video_track));
+            let mut index = parse_cue_body(&buf[data..data + size as usize],
+                seg_start, scale_ns, total, video);
+            if !index.is_empty() {
+                index.duration_s = duration_s;
+                return HeadPlan::Index(index);
             }
+            // The full element is already here. Re-fetching it cannot turn
+            // an empty or non-matching track into a usable index.
             return HeadPlan::None;
         }
-        if unknown {
-            break;
+        if len <= total.saturating_sub(off) {
+            return HeadPlan::NeedCues { off, len, scale_ns, seg_start };
         }
-        c.p = (data_start as u64).saturating_add(size).min(buf.len() as u64) as usize;
-        if c.p <= data_start {
-            break;
-        }
-        let _ = idlen;
+        return HeadPlan::None;
+    }
+    if let Some(off) = locations.cues {
+        let len = locations.next_offset(off, total) - off;
+        return HeadPlan::NeedCues { off, len, scale_ns, seg_start };
     }
     HeadPlan::None
 }
@@ -693,38 +744,58 @@ pub fn parse_cues(buf: &[u8], seg_start: u64, scale_ns: u64, total: u64) -> Seek
 // CueTrack and CueClusterPosition together before deduplicating offsets.
 pub(crate) fn parse_cues_for_track(buf: &[u8], seg_start: u64, scale_ns: u64,
                                    total: u64, wanted: Option<u64>) -> SeekIndex {
-    let mut idx = SeekIndex { total, ..Default::default() };
-    let mut c = Cursor::new(buf);
-    c.p = buf.windows(4).take(16).position(|bytes| bytes == [0x1C, 0x53, 0xBB, 0x6B])
-        .unwrap_or(buf.len());
-    let Some((0x1C53_BB6B, _)) = c.vint(true) else { return idx };
-    let Some((size, width)) = c.vint(false) else { return idx };
-    if size == (1u64 << (7 * width)) - 1 { return idx; }
-    let data = c.p;
-    let Some(end) = (data as u64).checked_add(size)
-        .filter(|end| *end <= buf.len() as u64).map(|end| end as usize) else { return idx };
-    let mut cues = Cursor { b: buf, p: data };
-    while let Some((id, data, point_end)) = next_elem(&mut cues, end) {
+    if scale_ns == 0 {
+        return match mp4::plan(buf, total, seg_start, wanted) {
+            HeadPlan::Index(index) => index,
+            _ => SeekIndex { total, ..Default::default() },
+        };
+    }
+    let empty = || SeekIndex { total, ..Default::default() };
+    let marker = [0x1C, 0x53, 0xBB, 0x6B];
+    let start = if buf.starts_with(&marker) { 0 }
+        else if let Some(i) = buf.windows(4).take(16).position(|bytes| bytes == marker) { i }
+        else { return empty() };
+    let mut cursor = Cursor { b: buf, p: start + 4 };
+    let Some((size, width)) = cursor.vint(false) else { return empty() };
+    if size == (1u64 << (7 * width)) - 1 || size > (buf.len() - cursor.p) as u64 {
+        return empty();
+    }
+    parse_cue_body(&buf[cursor.p..cursor.p + size as usize], seg_start, scale_ns, total, wanted)
+}
+
+fn parse_cue_body(buf: &[u8], seg_start: u64, scale_ns: u64,
+                  total: u64, wanted: Option<u64>) -> SeekIndex {
+    // Typical points are 16-24 bytes. Bound the initial reservation in case
+    // a large Void or a different track accounts for most of the element.
+    let capacity = (buf.len() / 16).min(65_536);
+    let mut idx = SeekIndex { total, times: Vec::with_capacity(capacity),
+        bytes: Vec::with_capacity(capacity), duration_s: None };
+    let mut cues = Cursor::new(buf);
+    while let Some((id, data, point_end)) = complete_element(&mut cues, buf.len()) {
         if id != 0xBB { continue; }
         let mut point = Cursor { b: buf, p: data };
         let mut time = None;
         let mut position = None;
-        while let Some((id, data, child_end)) = next_elem(&mut point, point_end) {
+        while let Some((id, data, child_end)) = complete_element(&mut point, point_end) {
             if id == 0xB3 {
-                time = Cursor { b: &buf[..child_end], p: data }.uint((child_end - data).min(8));
+                time = read_uint(buf, data, child_end);
             } else if id == 0xB7 && position.is_none() {
                 let mut track = Cursor { b: buf, p: data };
-                let mut number = None;
-                let mut offset = None;
-                while let Some((id, data, track_end)) = next_elem(&mut track, child_end) {
+                let (mut number, mut offset) = (None, None);
+                while let Some((id, data, track_end)) = complete_element(&mut track, child_end) {
                     match id {
-                        0xF7 => number = read_uint(buf, data, track_end),
-                        0xF1 if offset.is_none() => offset = read_uint(buf, data, track_end),
-                        _ => {}
+                        0xF7 if wanted.is_some() => {
+                            number = read_uint(buf, data, track_end);
+                            if number != wanted { break; }
+                        }
+                        0xF1 => offset = read_uint(buf, data, track_end),
+                        _ => continue,
                     }
+                    if offset.is_some() && (wanted.is_none() || number.is_some()) { break; }
                 }
                 if wanted.is_none() || number == wanted { position = offset; }
             }
+            if time.is_some() && position.is_some() { break; }
         }
         if let (Some(time), Some(position)) = (time, position) {
             let seconds = time as f64 * scale_ns as f64 / 1e9;
@@ -736,7 +807,393 @@ pub(crate) fn parse_cues_for_track(buf: &[u8], seg_start: u64, scale_ns: u64,
             }
         }
     }
+    // A malformed final CuePoint must not turn a prefix into a complete
+    // grid whose last entry would then catch every farther seek.
+    if cues.p != buf.len() { return SeekIndex { total, ..Default::default() }; }
     idx
+}
+
+// ISO BMFF. Only walk declared box boundaries. In particular never scan a
+// multi-gigabyte mdat for a byte sequence that happens to spell "moov".
+mod mp4 {
+    use super::{HeadPlan, SeekIndex, OPEN_PREFIX};
+
+    const MAX_METADATA: u64 = 32 << 20; // same ceiling as the opening range
+    const MAX_POINTS: usize = 1 << 20; // two 8-byte arrays, even for all-sync video
+
+    pub(super) fn recognizes(buf: &[u8]) -> bool {
+        matches!(buf.get(4..8), Some(b"ftyp" | b"styp" | b"moov" | b"sidx" | b"mdat"
+            | b"free" | b"skip" | b"wide" | b"uuid" | b"moof" | b"pdin"))
+    }
+
+    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(at..)?.get(..4)?.try_into().ok()?))
+    }
+
+    fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_be_bytes(b.get(at..)?.get(..8)?.try_into().ok()?))
+    }
+
+    // Zero means "through the parent", one introduces an extended size.
+    fn header(b: &[u8], remaining: u64) -> Option<(&[u8], usize, u64)> {
+        let kind = b.get(4..8)?;
+        let (start, size) = match u32_at(b, 0)? {
+            0 => (8, remaining),
+            1 => (16, u64_at(b, 8)?),
+            n => (8, u64::from(n)),
+        };
+        (size >= start as u64 && size <= remaining).then_some((kind, start, size))
+    }
+
+    fn children(mut b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+        std::iter::from_fn(move || {
+            let (kind, start, size) = header(b, b.len() as u64)?;
+            let (atom, rest) = b.split_at(size as usize);
+            b = rest;
+            Some((kind, &atom[start..]))
+        })
+    }
+
+    fn child<'a>(b: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+        children(b).find_map(|(kind, data)| (kind == name).then_some(data))
+    }
+
+    fn range(off: u64, len: u64) -> HeadPlan {
+        if !(8..=MAX_METADATA).contains(&len) { return HeadPlan::None; }
+        HeadPlan::NeedCues { off, len, seg_start: off, scale_ns: 0 }
+    }
+
+    pub(super) fn plan(mut buf: &[u8], total: u64, mut off: u64, wanted: Option<u64>) -> HeadPlan {
+        let mut video_id = wanted;
+        let mut seen_movie = false;
+        while let Some((kind, start, size)) = header(buf, total.saturating_sub(off)) {
+            let end = off + size; // header bounded size to the remaining file
+            if size > buf.len() as u64 {
+                return match kind {
+                    // This prefix is already on the opening connection. Let
+                    // the caller extend it, especially for fragmented files
+                    // whose empty moov is followed by the actual sidx.
+                    b"moov" if end <= OPEN_PREFIX => HeadPlan::None,
+                    b"sidx" if seen_movie && end <= OPEN_PREFIX => HeadPlan::None,
+                    b"moov" | b"sidx" => range(off, size),
+                    b"mdat" | b"free" | b"skip" | b"wide" if !seen_movie => range(end, total - end),
+                    _ => HeadPlan::None,
+                };
+            }
+            let data = &buf[start..size as usize];
+            let index = match kind {
+                b"moov" => {
+                    seen_movie = true;
+                    video_track(data, wanted).and_then(|video| {
+                        // Fragmented files may put an audio sidx first. Keep
+                        // the video track id even if its stbl is empty.
+                        video_id = video.id.or(wanted);
+                        movie(data, video, total)
+                    })
+                }
+                b"sidx" => segment_index(data, end, total, video_id),
+                _ => None,
+            };
+            if let Some(index) = index { return HeadPlan::Index(index); }
+            buf = &buf[size as usize..];
+            off = end;
+        }
+        HeadPlan::None
+    }
+
+    // Creation + modification time each occupy four or eight bytes.
+    fn after_dates(b: &[u8]) -> Option<usize> {
+        match b.first()? { 0 => Some(12), 1 => Some(20), _ => None }
+    }
+
+    fn clock(b: &[u8]) -> Option<(u32, Option<f64>)> {
+        let pos = after_dates(b)?;
+        let scale = u32_at(b, pos)?;
+        if scale == 0 { return None; }
+        let ticks = if pos == 12 {
+            let n = u32_at(b, pos + 4)?;
+            (n != u32::MAX).then_some(u64::from(n))
+        } else {
+            let n = u64_at(b, pos + 4)?;
+            (n != u64::MAX).then_some(n)
+        };
+        Some((scale, ticks.filter(|&n| n > 0).map(|n| n as f64 / f64::from(scale))))
+    }
+
+    pub(super) fn duration(mut buf: &[u8]) -> Option<f64> {
+        // mvhd usually fits in the first packet, long before stbl does.
+        let mut video_id = None;
+        while let Some((kind, start, size)) = header(buf, u64::MAX) {
+            let end = size.min(buf.len() as u64) as usize;
+            let data = &buf[start..end];
+            if kind == b"moov" {
+                if let Some((_, Some(seconds))) = child(data, b"mvhd").and_then(clock) {
+                    return Some(seconds);
+                }
+                if let Some(video) = video_track(data, None) {
+                    video_id = video.id;
+                    if let Some((_, Some(seconds))) = child(video.media, b"mdhd").and_then(clock) {
+                        return Some(seconds);
+                    }
+                }
+            } else if kind == b"sidx" && size == end as u64 &&
+                video_id.is_none_or(|id| u32_at(data, 4).map(u64::from) == Some(id)) {
+                let (_, scale, earliest, _, references) = sidx_fields(data)?;
+                let ticks = references.chunks_exact(12).try_fold(earliest, |sum, row|
+                    sum.checked_add(u64::from(u32_at(row, 4)?)))?;
+                return (ticks > 0).then_some(ticks as f64 / f64::from(scale));
+            }
+            buf = &buf[end..];
+        }
+        None
+    }
+
+    struct VideoTrack<'a> {
+        track: &'a [u8],
+        media: &'a [u8],
+        id: Option<u64>,
+    }
+
+    fn video_track(moov: &[u8], wanted: Option<u64>) -> Option<VideoTrack<'_>> {
+        for (_, track) in children(moov).filter(|(id, _)| *id == b"trak") {
+            let Some(media) = child(track, b"mdia") else { continue };
+            if child(media, b"hdlr").and_then(|b| b.get(8..12)) != Some(b"vide") { continue; }
+            let id = child(track, b"tkhd").and_then(|b| u32_at(b, after_dates(b)?)).map(u64::from);
+            if wanted.is_none() || wanted == id { return Some(VideoTrack { track, media, id }); }
+        }
+        None
+    }
+
+    fn movie(moov: &[u8], video: VideoTrack<'_>, total: u64) -> Option<SeekIndex> {
+        let movie = child(moov, b"mvhd").and_then(clock);
+        let (scale, duration) = clock(child(video.media, b"mdhd")?)?;
+        let stbl = child(child(video.media, b"minf")?, b"stbl")?;
+        let (delay, trim) = edit(video.track, movie.map(|m| m.0))?;
+        let mut index = samples(stbl, total, scale, delay, trim)?;
+        index.duration_s = movie.and_then(|m| m.1).or(duration);
+        Some(index)
+    }
+
+    // A common B-frame edit removes the initial decoding delay. Empty
+    // edits use the movie clock, media_time uses the video track clock.
+    // Repeated or rate-changing edits cannot form a monotone byte index.
+    fn edit(track: &[u8], movie_scale: Option<u32>) -> Option<(f64, i64)> {
+        let Some(list) = child(track, b"edts").and_then(|b| child(b, b"elst"))
+            else { return Some((0.0, 0)) };
+        let width = match list.first()? { 0 => 12, 1 => 20, _ => return None };
+        let entries = table(list, width)?;
+        let mut delay = 0.0;
+        let mut trim = None;
+        for row in entries.chunks_exact(width) {
+            if trim.is_some() || u32_at(row, width - 4)? != 1 << 16 { return None; }
+            let (duration, start) = if width == 12 {
+                (u64::from(u32_at(row, 0)?), i64::from(u32_at(row, 4)? as i32))
+            } else {
+                (u64_at(row, 0)?, u64_at(row, 8)? as i64)
+            };
+            match start {
+                -1 => delay += duration as f64 / f64::from(movie_scale?),
+                0.. => trim = Some(start),
+                _ => return None,
+            }
+        }
+        Some((delay, trim.unwrap_or(0)))
+    }
+
+    fn table(b: &[u8], width: usize) -> Option<&[u8]> {
+        let bytes = (u32_at(b, 4)? as usize).checked_mul(width)?;
+        b.get(8..)?.get(..bytes)
+    }
+
+    // stts and ctts are run-length encoded. A sparse stss can jump over
+    // thousands of frames without expanding either table into per-frame data.
+    #[derive(Default)]
+    struct Runs<'a> {
+        rows: &'a [u8],
+        end: usize,
+        value: u32,
+        ticks: u64,
+    }
+
+    impl Runs<'_> {
+        fn advance(&mut self, sample: usize, count: usize) -> Option<()> {
+            while sample >= self.end {
+                let n = u32_at(self.rows, 0)? as usize;
+                self.value = u32_at(self.rows, 4)?;
+                self.end = self.end.checked_add(n)?;
+                if n == 0 || self.end > count { return None; }
+                // Sample count and delta are both bounded by u32::MAX.
+                self.ticks += n as u64 * u64::from(self.value);
+                self.rows = &self.rows[8..];
+            }
+            Some(())
+        }
+    }
+
+    fn samples(stbl: &[u8], total: u64, scale: u32, delay: f64, trim: i64) -> Option<SeekIndex> {
+        let (mut decoding, mut composition) = (Runs::default(), Runs::default());
+        let mut composition_version = None;
+        let (mut chunks, mut mapping, mut sizes) = (None, None, None);
+        let mut sync = None;
+        for (kind, data) in children(stbl) {
+            match kind {
+                b"stts" => decoding.rows = table(data, 8)?,
+                b"ctts" => {
+                    let version = *data.first()?;
+                    if version > 1 { return None; }
+                    composition_version = Some(version);
+                    composition.rows = table(data, 8)?;
+                }
+                b"stss" => sync = Some(table(data, 4)?),
+                b"stsc" => mapping = Some(table(data, 12)?),
+                b"stco" => chunks = Some((table(data, 4)?, 4)),
+                b"co64" => chunks = Some((table(data, 8)?, 8)),
+                b"stsz" => sizes = Some(data),
+                _ => {}
+            }
+        }
+        let sizes = sizes?;
+        let fixed = u64::from(u32_at(sizes, 4)?);
+        let count = u32_at(sizes, 8)? as usize;
+        let sizes = sizes.get(12..)?;
+        if count == 0 || count as u64 > total || (fixed == 0 && count > sizes.len() / 4) {
+            return None;
+        }
+        // Without stss every sample is a sync sample. An explicitly empty
+        // table on a fragmented track must fall through to a top-level sidx.
+        let points = sync.map_or(count, |s| s.len() / 4);
+        if points == 0 || points > count || points > MAX_POINTS { return None; }
+        let (offsets, width) = chunks?;
+        let chunk_count = offsets.len() / width;
+        let mut mapping = mapping?;
+        if u32_at(mapping, 0)? != 1 { return None; }
+        let mut index = SeekIndex { total, duration_s: None,
+            times: Vec::with_capacity(points), bytes: Vec::with_capacity(points) };
+
+        let mut key = 0;
+        let mut sample_base = 0usize;
+        let mut previous = None;
+        while !mapping.is_empty() {
+            // stsc and stss number chunks and samples from one. All indices
+            // below are zero-based, and all calculated ends are exclusive.
+            let first = (u32_at(mapping, 0)? as usize).checked_sub(1)?;
+            let per_chunk = u32_at(mapping, 4)? as usize;
+            if per_chunk == 0 || u32_at(mapping, 8)? == 0 { return None; }
+            mapping = &mapping[12..];
+            let end = if mapping.is_empty() { chunk_count }
+                else { (u32_at(mapping, 0)? as usize).checked_sub(1)? };
+            if end <= first || end > chunk_count { return None; }
+            let sample_end = sample_base.checked_add((end - first).checked_mul(per_chunk)?)?;
+            if sample_end > count { return None; }
+
+            let mut in_chunk = None;
+            let (mut cursor, mut byte) = (0, 0u64);
+            while key < points {
+                let sample = match sync {
+                    Some(rows) => (u32_at(rows, key * 4)? as usize).checked_sub(1)?,
+                    None => key,
+                };
+                if sample >= sample_end { break; }
+                if sample < sample_base || previous.is_some_and(|last| sample <= last) { return None; }
+                previous = Some(sample);
+                let chunk = first + (sample - sample_base) / per_chunk;
+                if in_chunk != Some(chunk) {
+                    let at = chunk * width;
+                    byte = if width == 4 { u64::from(u32_at(offsets, at)?) }
+                        else { u64_at(offsets, at)? };
+                    cursor = sample_base + (chunk - first) * per_chunk;
+                    in_chunk = Some(chunk);
+                }
+                // Only sizes preceding a sync sample *in the same chunk*
+                // matter. Multiple keys in one chunk reuse the prefix sum.
+                let size = if fixed == 0 {
+                    for row in sizes[cursor * 4..sample * 4].chunks_exact(4) {
+                        byte = byte.checked_add(u64::from(u32_at(row, 0)?))?;
+                    }
+                    u64::from(u32_at(sizes, sample * 4)?)
+                } else {
+                    byte = byte.checked_add((sample - cursor) as u64 * fixed)?;
+                    fixed
+                };
+                cursor = sample;
+                if size == 0 || byte.checked_add(size)? > total
+                    || index.bytes.last().is_some_and(|&last| last >= byte) { return None; }
+
+                decoding.advance(sample, count)?;
+                let dts = decoding.ticks - (decoding.end - sample) as u64 * u64::from(decoding.value);
+                let offset = if let Some(version) = composition_version {
+                    composition.advance(sample, count)?;
+                    if version == 1 { i64::from(composition.value as i32) }
+                    else { i64::from(composition.value) }
+                } else { 0 };
+                let ticks = i128::from(dts) + i128::from(offset) - i128::from(trim);
+                let seconds = (delay + ticks as f64 / f64::from(scale)).max(0.0);
+                if seconds == 0.0 && index.times.last() == Some(&0.0) {
+                    // Keep the last sync sample preceding a trimmed start.
+                    *index.bytes.last_mut()? = byte;
+                } else {
+                    if index.times.last().is_some_and(|&last| last >= seconds) { return None; }
+                    index.times.push(seconds);
+                    index.bytes.push(byte);
+                }
+                key += 1;
+            }
+            sample_base = sample_end;
+        }
+        if sample_base != count || key != points { return None; }
+        decoding.advance(count - 1, count)?;
+        if !decoding.rows.is_empty() { return None; }
+        if composition_version.is_some() {
+            composition.advance(count - 1, count)?;
+            if !composition.rows.is_empty() { return None; }
+        }
+        Some(index)
+    }
+
+    fn sidx_fields(b: &[u8]) -> Option<(u32, u32, u64, u64, &[u8])> {
+        let id = u32_at(b, 4)?;
+        let scale = u32_at(b, 8)?;
+        if scale == 0 { return None; }
+        let (time, offset, at) = match b.first()? {
+            0 => (u64::from(u32_at(b, 12)?), u64::from(u32_at(b, 16)?), 20),
+            1 => (u64_at(b, 12)?, u64_at(b, 20)?, 28),
+            _ => return None,
+        };
+        let count = (u32_at(b, at)? & 0xffff) as usize;
+        let rows = b.get(at + 4..)?.get(..count * 12)?;
+        Some((id, scale, time, offset, rows))
+    }
+
+    fn segment_index(data: &[u8], end: u64, total: u64, wanted: Option<u64>) -> Option<SeekIndex> {
+        let (id, scale, mut time, offset, rows) = sidx_fields(data)?;
+        if wanted.is_some_and(|track| track != u64::from(id)) { return None; }
+        let mut byte = end.checked_add(offset)?;
+        let count = rows.len() / 12;
+        let mut index = SeekIndex { total, duration_s: None,
+            times: Vec::with_capacity(count), bytes: Vec::with_capacity(count) };
+        for row in rows.chunks_exact(12) {
+            let size = u32_at(row, 0)?;
+            let duration = u32_at(row, 4)?;
+            let sap = u32_at(row, 8)?;
+            // A nested index isn't media. Only a declared random-access
+            // point can start decoding, never an arbitrary fragment.
+            if size == 0 || size >> 31 != 0 || duration == 0 { return None; }
+            if sap >> 31 != 0 {
+                let delta = sap & 0x0fff_ffff;
+                if delta >= duration { return None; }
+                let ticks = time.checked_add(u64::from(delta))?;
+                let seconds = ticks as f64 / f64::from(scale);
+                if index.times.last().is_some_and(|&last| last >= seconds) { return None; }
+                index.times.push(seconds);
+                index.bytes.push(byte);
+            }
+            byte = byte.checked_add(u64::from(size))?;
+            if byte > total { return None; }
+            time = time.checked_add(u64::from(duration))?;
+        }
+        index.duration_s = Some(time as f64 / f64::from(scale));
+        (!index.is_empty()).then_some(index)
+    }
 }
 
 #[cfg(test)]
@@ -792,7 +1249,7 @@ mod tests {
             ebml(0x1A45_DFA3, &[]),
             ebml(0x1853_8067, &cat(&[
                 ebml(0x114D_9B74, b"original seek positions"),
-                ebml(0x1549_A966, &uint_el(0x2AD7_B1, 1_000_000)),
+                ebml(0x1549_A966, &uint_el(0x002A_D7B1, 1_000_000)),
                 tracks,
             ])),
         ]);
@@ -831,7 +1288,7 @@ mod tests {
         for duration in [(9_660_000f64).to_be_bytes().to_vec(),
             (9_660_000f32).to_be_bytes().to_vec()] {
             let info = ebml(0x1549_A966, &cat(&[
-                uint_el(0x2AD7_B1, 1_000_000), ebml(0x4489, &duration),
+                uint_el(0x002A_D7B1, 1_000_000), ebml(0x4489, &duration),
             ]));
             let document = ebml(0x1853_8067, &cat(&[info,
                 ebml(0x4489, &1f64.to_be_bytes())]));
@@ -879,7 +1336,7 @@ mod tests {
         assert_eq!(index.times, (0..8).map(|position| position as f64).collect::<Vec<_>>());
         assert_eq!(index.bytes, (0..8).map(|position| 10 + position * 100).collect::<Vec<_>>());
         assert_eq!(index.implied_bps(), 800);
-        let info = ebml(0x1549_A966, &cat(&[uint_el(0x2AD7_B1, 2_000_000),
+        let info = ebml(0x1549_A966, &cat(&[uint_el(0x002A_D7B1, 2_000_000),
             ebml(0x4489, &10_000f64.to_be_bytes())]));
         let document = ebml(0x1853_8067, &cat(&[info, cues]));
         let HeadPlan::Index(index) = parse_head(&document, 10000) else { panic!("missing cues") };
@@ -930,6 +1387,281 @@ mod tests {
                 else { panic!("missing cues pointer") };
             assert_eq!(off, seg_start + 9_000_000);
             assert_eq!(off + len, next.map(|next| next + seg_start).unwrap_or(10_000_000));
+        }
+    }
+
+    #[test]
+    fn inline_cues_follow_video_even_when_info_and_tracks_come_later() {
+        let track = |number, pos| ebml(0xB7, &cat(&[uint_el(0xF1, pos), uint_el(0xF7, number)]));
+        let cues = ebml(0x1C53_BB6B, &cat(&[
+            ebml(0xBB, &cat(&[track(3, 100), uint_el(0xB3, 0), track(7, 200)])),
+            ebml(0xBB, &cat(&[uint_el(0xB3, 500), track(3, 300)])),
+            ebml(0xBB, &cat(&[uint_el(0xB3, 1000), track(7, 400)])),
+        ]));
+        let tracks = ebml(0x1654_AE6B, &ebml(0xAE, &cat(&[uint_el(0x83, 1), uint_el(0xD7, 7)])));
+        let info = ebml(0x1549_A966, &cat(&[ebml(0x4489, &3000f64.to_be_bytes()),
+            uint_el(0x002A_D7B1, 2_000_000)]));
+        let segment = cat(&[cues, ebml(0xEC, &[]), info, tracks]);
+        let head = cat(&[ebml(0x1A45_DFA3, &[]), ebml(0x1853_8067, &segment)]);
+        let base = (head.len() - segment.len()) as u64;
+        let HeadPlan::Index(i) = parse_head(&head, 1000) else { panic!("no inline index") };
+        assert_eq!(i.times, [0.0, 2.0]);
+        assert_eq!(i.bytes, [base + 200, base + 400]);
+        assert_eq!(i.duration_s, Some(6.0));
+    }
+
+    #[test]
+    fn a_split_seekhead_and_info_preserve_the_clock_for_remote_cues() {
+        let seek = |id, position| ebml(0x4DBB, &cat(&[
+            uint_el(0x53AB, id), ebml(0x53AC, &u32::to_be_bytes(position)),
+        ]));
+        let directory = |info| ebml(0x114D_9B74,
+            &cat(&[seek(0x1C53_BB6B, 50_000), seek(0x1549_A966, info)]));
+        let dir = directory(directory(0).len() as u32);
+        let info = ebml(0x1549_A966, &uint_el(0x002A_D7B1, 2_500_000));
+        let doc = ebml(0x1853_8067, &cat(&[dir, info.clone()]));
+        for n in doc.len() - info.len()..doc.len() {
+            assert!(matches!(parse_head(&doc[..n], 100_000), HeadPlan::None), "{n}");
+        }
+        let HeadPlan::NeedCues { scale_ns, off, seg_start, .. } = parse_head(&doc, 100_000)
+            else { panic!("no remote cues") };
+        assert_eq!(scale_ns, 2_500_000);
+        assert_eq!(off, seg_start + 50_000);
+    }
+
+    #[test]
+    fn seekhead_bounds_unsorted_positions_and_ignores_incomplete_fields() {
+        let seek = |id, pos| ebml(0x4DBB, &cat(&[uint_el(0x53AC, pos), uint_el(0x53AB, id)]));
+        let mut entries: Vec<_> = (0..20).map(|p| seek(0x1254_C367, 9000 - p)).collect();
+        entries.extend([ebml(0xEC, &[]), seek(0x1C53_BB6B, 8000), seek(0x1654_AE6B, 200)]);
+        let body = ebml(0x114D_9B74, &cat(&entries));
+        let doc = ebml(0x1853_8067, &body);
+        let HeadPlan::NeedCues { len, off, seg_start, .. } = parse_head(&doc, 10_000)
+            else { panic!("no range") };
+        assert_eq!((off, len), (seg_start + 8000, 981));
+        let bad = ebml(0x4DBB, &cat(&[uint_el(0x53AB, 0x1C53_BB6B), vec![0x53, 0xAC, 0x88, 7]]));
+        let doc = ebml(0x1853_8067, &ebml(0x114D_9B74, &bad));
+        assert!(matches!(parse_head(&doc, 10000), HeadPlan::None));
+    }
+
+    #[test]
+    fn far_seeks_use_the_preceding_sync_point_in_both_directions() {
+        let n = 65_537u64;
+        let idx = SeekIndex { times: (0..n).map(|i| i as f64 * 0.125).collect(),
+            bytes: (0..n).map(|i| 73 + i * 1_000_003).collect(),
+            total: 70_000_000_000, duration_s: Some(8200.) };
+        for i in [65_536, 3, 55_555, 31, 32_768, 61_112, 0, 65_535, 1] {
+            let at = i as f64 * 0.125;
+            let byte = 73 + i * 1_000_003;
+            assert_eq!(idx.snap(at), (at, byte));
+            assert_eq!(idx.snap(at + 0.124), (at, byte));
+            assert_eq!(idx.byte_after(at), byte);
+            assert_eq!(idx.media_time_at_byte(byte), at);
+            if i > 0 { assert_eq!(idx.byte_at(at - 0.000001), byte - 1_000_003); }
+        }
+        assert_eq!(idx.cluster_at(f64::NAN), 0);
+        assert_eq!(idx.byte_at(f64::NEG_INFINITY), 73);
+        assert_eq!(idx.byte_at(f64::INFINITY), *idx.bytes.last().unwrap());
+        assert_eq!(idx.byte_after(f64::INFINITY), idx.total);
+        assert_eq!(idx.media_time_at_byte(u64::MAX), 8200.);
+    }
+
+    fn atom(kind: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
+        let mut out = ((8 + bytes.len()) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|n| n.to_be_bytes()).collect()
+    }
+
+    fn video_movie(base: u64, all_sync: bool) -> Vec<u8> {
+        let mut tables = vec![
+            atom(b"stsc", &words(&[0, 2, 1, 3, 1, 3, 2, 1])),
+            atom(b"stts", &words(&[0, 2, 4, 1000, 4, 500])),
+            atom(b"ctts", &words(&[0, 2, 4, 500, 4, 0])),
+        ];
+        if all_sync {
+            tables.push(atom(b"stsz", &words(&[0, 5, 8])));
+            tables.push(atom(b"stco", &words(&[0, 3, 1000, 4000, 8000])));
+        } else {
+            tables.push(atom(b"stsz", &words(&[0, 0, 8, 10, 11, 12, 13, 14, 15, 16, 17])));
+            tables.push(atom(b"stss", &words(&[0, 5, 1, 3, 5, 6, 8])));
+            let mut offsets = words(&[0, 3]);
+            for byte in [1000, 4000, 8000] { offsets.extend((base + byte).to_be_bytes()); }
+            tables.push(atom(b"co64", &offsets));
+        }
+        let clock = words(&[0, 0, 0, 1_000, 6_000]);
+        let media = atom(b"mdia", &cat(&[
+            atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide"),
+            atom(b"mdhd", &clock),
+            atom(b"minf", &atom(b"stbl", &cat(&tables))),
+        ]));
+        let track = atom(b"trak", &cat(&[
+            atom(b"tkhd", &words(&[0, 0, 0, 42])),
+            atom(b"edts", &atom(b"elst", &words(&[0, 1, 6000, 500, 1 << 16]))),
+            media,
+        ]));
+        let audio = atom(b"trak", &atom(b"mdia", &atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun")));
+        atom(b"moov", &cat(&[atom(b"mvhd", &clock), audio, track]))
+    }
+
+    #[test]
+    fn mp4_sync_samples_include_intra_chunk_sizes_vbr_timing_and_edits() {
+        let base = 5u64 << 30;
+        let doc = cat(&[atom(b"ftyp", b"isom"), video_movie(base, false)]);
+        let total = base + 10_000;
+        let HeadPlan::Index(i) = parse_head_for_track(&doc, total, Some(42))
+            else { panic!("no MP4 index") };
+        assert_eq!(i.times, [0., 2., 3.5, 4., 5.]);
+        assert_eq!(i.bytes, [1000, 1021, 4013, 4027, 8016].map(|off| base + off));
+        assert_eq!(i.snap(3.499), (2., base + 1021));
+        assert_eq!(i.snap(3.5), (3.5, base + 4013));
+        assert_eq!(i.duration_s, Some(6.));
+        assert_eq!(parse_head_duration(&doc[..48]), Some(6.));
+        assert!(matches!(parse_head_for_track(&doc, total, Some(41)), HeadPlan::None));
+        let HeadPlan::Index(all) = parse_head(&video_movie(0, true), 10_000)
+            else { panic!("missing implicit stss") };
+        assert_eq!(all.bytes, [1000, 1005, 1010, 4000, 4005, 4010, 8000, 8005]);
+        assert_eq!(all.times, [0., 1., 2., 3., 3.5, 4., 4.5, 5.]);
+    }
+
+    #[test]
+    fn sparse_sync_table_jumps_over_a_large_constant_size_run() {
+        let count = 50_000_000;
+        // No per-sample array in the file. The index should likewise have
+        // just three entries, even though all samples share a single chunk.
+        let tables = cat(&[
+            atom(b"stts", &words(&[0, 1, count, 1])),
+            atom(b"stsc", &words(&[0, 1, 1, count, 1])),
+            atom(b"stco", &words(&[0, 1, 1024])),
+            atom(b"stsz", &words(&[0, 100, count])),
+            atom(b"stss", &words(&[0, 3, 1, count / 2 + 1, count])),
+        ]);
+        let media = atom(b"mdia", &cat(&[
+            atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide"),
+            atom(b"mdhd", &words(&[0, 0, 0, 25_000, count])),
+            atom(b"minf", &atom(b"stbl", &tables)),
+        ]));
+        let head = atom(b"moov", &atom(b"trak", &media));
+        let HeadPlan::Index(i) = parse_head(&head, 5_000_001_024) else { panic!("no sync table") };
+        assert_eq!(i.len(), 3);
+        assert_eq!(i.snap(999.99), (0., 1024));
+        assert_eq!(i.snap(1000.), (1000., 2_500_001_024));
+        assert_eq!(i.byte_at(2000.), 5_000_000_924);
+    }
+
+    #[test]
+    fn signed_composition_offsets_and_large_front_movies_keep_absolute_coordinates() {
+        let mut movie = video_movie(0, false);
+        let ctts = movie.windows(4).position(|s| s == b"ctts").unwrap() + 4;
+        movie[ctts] = 1;
+        movie[ctts + 12..ctts + 16].copy_from_slice(&(-500i32).to_be_bytes());
+        let HeadPlan::Index(i) = parse_head(&movie, 10_000) else { panic!("no signed ctts grid") };
+        assert_eq!(i.times, [0., 1., 3.5, 4., 5.]);
+
+        let mut front = atom(b"ftyp", b"isom");
+        let off = front.len() as u64;
+        front.extend_from_slice(b"\0\0\0\x01moov");
+        front.extend((4u64 << 20).to_be_bytes());
+        let HeadPlan::NeedCues { off: start, len, scale_ns, seg_start } = parse_head(&front, 1 << 33)
+            else { panic!("large moov range") };
+        assert_eq!((start, len, scale_ns, seg_start), (off, 4 << 20, 0, off));
+        assert!(matches!(parse_head(&front, 1 << 20), HeadPlan::None));
+    }
+
+    #[test]
+    fn mp4_extended_mdat_skips_straight_to_a_bounded_tail_moov() {
+        let mdat_size = 6u64 << 30;
+        let mut head = atom(b"ftyp", b"isom");
+        let tail = head.len() as u64 + mdat_size;
+        head.extend_from_slice(b"\0\0\0\x01mdat");
+        head.extend(mdat_size.to_be_bytes());
+        head.extend(atom(b"moov", b"not an atom inside mdat"));
+        let movie = video_movie(5 << 30, false);
+        let total = tail + movie.len() as u64;
+        let HeadPlan::NeedCues { off, len, scale_ns, seg_start } = parse_head(&head, total)
+            else { panic!("missing tail range") };
+        assert_eq!((off, len, seg_start, scale_ns), (tail, movie.len() as u64, tail, 0));
+        let index = parse_cues(&movie, seg_start, scale_ns, total);
+        assert_eq!(index.snap(5.2), (5., (5 << 30) + 8016));
+        assert!(matches!(parse_head(&head, tail + (33 << 20)), HeadPlan::None));
+        for n in 0..movie.len() {
+            assert!(parse_cues(&movie[..n], seg_start, scale_ns, total).is_empty());
+        }
+    }
+
+    #[test]
+    fn sidx_uses_absolute_box_end_and_skips_non_random_access_segments() {
+        for version in [0u32, 1] {
+            let mut body = words(&[version << 24, 42, 1000]);
+            let (time, gap) = if version == 0 { (1250u64, 32u64) }
+                else { (5_000_000_000, 1 << 33) };
+            for v in [time, gap] { body.extend(&v.to_be_bytes()[if version == 0 { 4 } else { 0 }..]); }
+            body.extend(words(&[3, 200, 1250, 0x9000_0000, 400, 250, 0, 300, 1000, 0x9000_0000]));
+            let head = atom(b"styp", b"iso6");
+            let sidx = atom(b"sidx", &body);
+            let doc = cat(&[head.clone(), sidx.clone()]);
+            let first = doc.len() as u64 + gap;
+            let total = first + 900;
+            let HeadPlan::Index(idx) = parse_head(&doc, total) else { panic!("missing sidx") };
+            assert_eq!(idx.bytes, [first, first + 600]);
+            assert_eq!(idx.times, [time as f64 / 1000., (time + 1500) as f64 / 1000.]);
+            assert_eq!(idx.duration_s, parse_head_duration(&doc));
+            let HeadPlan::NeedCues { off, len, seg_start, scale_ns } = parse_head(&doc[..doc.len() - 1], total)
+                else { panic!("short sidx") };
+            assert_eq!((off, len), (head.len() as u64, sidx.len() as u64));
+            assert_eq!(parse_cues(&sidx, seg_start, scale_ns, total).bytes, idx.bytes);
+            assert!(matches!(parse_head(&doc, total - 1), HeadPlan::None));
+            body[if version == 0 { 24 } else { 32 }] |= 0x80;
+            assert!(matches!(parse_head(&atom(b"sidx", &body), total), HeadPlan::None));
+        }
+    }
+
+    #[test]
+    fn fragmented_video_uses_its_own_sidx_after_an_empty_movie_and_audio_index() {
+        let track = atom(b"trak", &cat(&[
+            atom(b"tkhd", &words(&[0, 0, 0, 42])),
+            atom(b"mdia", &atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide")),
+        ]));
+        let moov = atom(b"moov", &track);
+        let audio = atom(b"sidx", &words(&[0, 3, 1000, 0, 40, 1, 200, 500, 0x9000_0000]));
+        let video = atom(b"sidx", &words(&[0, 42, 1000, 0, 16, 1, 300, 1500, 0x9000_0000]));
+        let doc = cat(&[moov, audio, video]);
+        for n in 0..doc.len() {
+            assert!(matches!(parse_head(&doc[..n], 10_000), HeadPlan::None));
+        }
+        let HeadPlan::Index(i) = parse_head(&doc, 10_000) else { panic!("no video sidx") };
+        assert_eq!(i.bytes, [doc.len() as u64 + 16]);
+        assert_eq!(i.duration_s, Some(1.5));
+        assert_eq!(parse_head_duration(&doc), Some(1.5));
+    }
+
+    #[test]
+    fn mp4_rejects_bad_counts_offsets_and_incomplete_tables_without_a_partial_grid() {
+        let good = video_movie(0, false);
+        for len in 0..good.len() {
+            assert!(!matches!(parse_head(&good[..len], 10_000), HeadPlan::Index(_)));
+            let _ = parse_head_duration(&good[..len]);
+            let mut mutated = good.clone();
+            mutated[len] ^= 0xff;
+            if let HeadPlan::Index(index) = parse_head(&mutated, 10_000) {
+                assert!(index.times.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!(index.bytes.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!(index.bytes.iter().all(|&offset| offset < 10_000));
+            }
+        }
+        for kind in [b"stts", b"stsc", b"stss", b"co64", b"ctts"] {
+            let mut broken = good.clone();
+            let at = broken.windows(4).position(|s| s == kind).unwrap() + 8;
+            broken[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert!(matches!(parse_head(&broken, 10_000), HeadPlan::None));
+        }
+        assert!(matches!(parse_head(&good, 8025), HeadPlan::None));
+        for bytes in [b"\0\0\0\x01moov".as_slice(), b"\0\0\0\x03sidx", b"\0\0\0\0mdat"] {
+            assert!(matches!(parse_head(bytes, u64::MAX), HeadPlan::None));
         }
     }
 
@@ -1060,6 +1792,9 @@ mod tests {
                 *x = seed as u8;
             }
             let _ = parse_head_color(&b);
+            let _ = parse_head(&b, 100_000);
+            let _ = parse_head_duration(&b);
+            let _ = parse_cues(&b, 0, DEFAULT_SCALE_NS, 100_000);
         }
     }
 }

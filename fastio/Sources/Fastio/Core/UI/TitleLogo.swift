@@ -16,6 +16,7 @@ struct TitleLogo: View {
     var diskOnly = false
     @VisibleArtworkRevision private var revision
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.motionPolicy) private var motion
     @ObservedObject private var appearance = AppearanceStore.shared
     private var requestedLogo: String? { appearance.settings.titleDisplay.artwork(logo) }
     @State private var prepared: PreparedLogo?
@@ -39,6 +40,7 @@ struct TitleLogo: View {
             }
         }
         .frame(width: box.width, height: box.height, alignment: alignment)
+        .animation(prepared == nil ? nil : motion.fade(0.16), value: loaded)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityAddTraits(.isHeader)
@@ -79,10 +81,8 @@ struct TitleLogo: View {
         guard let source else { loaded = request; return }
         let result = await Self.prepareForDisplay(source)
         guard request.isCurrent else { return }
-        withAnimation(.easeOut(duration: 0.2)) {
-            prepared = result
-            loaded = request
-        }
+        prepared = result
+        loaded = request
     }
 
     nonisolated static func prepareForDisplay(_ source: CGImageBox) async -> PreparedLogo? {

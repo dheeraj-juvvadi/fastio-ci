@@ -19,11 +19,9 @@ struct StatusLine: View {
     var ink: Color = Theme.ink2
     var shine: Color = Theme.ink
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
     @State private var startedAt = Date()
-
-    private var swap: Animation? { reduceMotion ? nil : .spring(duration: 0.5, bounce: 0.15) }
-    private var turn: Animation? { reduceMotion ? nil : .spring(duration: 0.55, bounce: 0.35) }
+    @State private var stoppedAt: Date?
 
     var body: some View {
         HStack(spacing: 7) {
@@ -32,37 +30,47 @@ struct StatusLine: View {
                     .font(.system(size: size, weight: .semibold))
                     .foregroundStyle(ink)
                     .id(icon)
-                    .transition(.asymmetric(
+                    .transition(motion.allowsMotion ? .asymmetric(
                         insertion: .scale(scale: 0.5).combined(with: .opacity).combined(with: BlurTurn.from(-30)),
                         removal: .scale(scale: 0.5).combined(with: .opacity).combined(with: BlurTurn.from(30))
-                    ))
+                    ) : .identity)
             }
             words
                 .id(label)
-                .transition(.asymmetric(
+                .transition(motion.allowsMotion ? .asymmetric(
                     insertion: .offset(y: 8).combined(with: .opacity).combined(with: BlurTurn.from(0)),
                     removal: .offset(y: -8).combined(with: .opacity).combined(with: BlurTurn.from(0))
-                ))
+                ) : .identity)
             if timer {
-                TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                    Text("· " + Self.elapsed(from: startedAt, to: context.date))
-                        .jbs(size, .regular)
-                        .monospacedDigit()
-                        .foregroundStyle(ink.opacity(0.75))
-                        .contentTransition(.numericText())
+                if active && motion.active {
+                    TimelineView(.periodic(from: startedAt, by: 1)) { context in
+                        elapsedLabel(at: context.date)
+                    }
+                } else {
+                    elapsedLabel(at: stoppedAt ?? Date())
                 }
-                .opacity(active ? 1 : 0.8)
             }
         }
-        .animation(swap, value: label)
-        .animation(turn, value: icon)
-        .onChange(of: active) { _, now in if now { startedAt = Date() } }
+        .animation(motion.movement(Motion.snap), value: label)
+        .animation(motion.movement(Motion.snap), value: icon)
+        .onChange(of: active) { _, now in
+            if now { startedAt = Date(); stoppedAt = nil }
+            else { stoppedAt = Date() }
+        }
         .accessibilityElement(children: .combine)
+    }
+
+    private func elapsedLabel(at date: Date) -> some View {
+        Text("· " + Self.elapsed(from: startedAt, to: date))
+            .jbs(size, .regular)
+            .monospacedDigit()
+            .foregroundStyle(ink.opacity(motion.increaseContrast ? 1 : 0.75))
+            .contentTransition(motion.allowsMotion ? .numericText() : .identity)
     }
 
     @ViewBuilder private var words: some View {
         let text = Text(label).jbs(size, weight)
-        if active && !reduceMotion {
+        if active && motion.allowsMotion && !motion.opaqueSurfaces {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 // The highlight sits mid-gradient on a 2.5× wide band, so
                 // each sweep starts and ends off the words.
@@ -84,7 +92,7 @@ struct StatusLine: View {
                     }
             }
         } else {
-            text.foregroundStyle(active ? ink : shine)
+            text.foregroundStyle(active && !motion.increaseContrast ? ink : shine)
         }
     }
 
@@ -111,28 +119,26 @@ private struct BlurTurn: ViewModifier {
 // SwiftUI port of Rare UI's Rise (https://rareui.com).
 // Copyright (c) 2026 Swami Malode. Licence notice: RareUINotice.swift.
 
-/// A staged entrance: each piece lifts 18 points out of a slight blur on a
-/// soft spring, 90 ms after the one before. For infrequent entrances only,
-/// such as a page opening, never on every hover or scroll.
+/// All pieces start together. A small variation in duration preserves the
+/// reading order without queuing a delayed entrance behind newer input.
 private struct RiseModifier: ViewModifier {
     let index: Int
     let shown: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
 
     func body(content: Content) -> some View {
-        let settled = shown || reduceMotion
+        let settled = shown || !motion.allowsMotion
+        let duration = 0.14 + Double(min(3, max(0, index))) * 0.02
         content
-            .offset(y: settled ? 0 : 18)
-            .blur(radius: settled ? 0 : 4)
+            .offset(y: settled ? 0 : 8)
+            .blur(radius: settled || motion.opaqueSurfaces ? 0 : 2)
             .opacity(shown ? 1 : 0)
-            .animation(reduceMotion ? .easeOut(duration: 0.12)
-                       : .interpolatingSpring(stiffness: 300, damping: 22).delay(Double(index) * 0.09),
-                       value: shown)
+            .animation(motion.fade(duration), value: shown)
     }
 }
 
 extension View {
-    /// Rise into place once `shown` turns true; `index` sets the stagger.
+    /// Rise into place once `shown` turns true; `index` sets the settling time.
     func rise(_ index: Int, shown: Bool) -> some View {
         modifier(RiseModifier(index: index, shown: shown))
     }

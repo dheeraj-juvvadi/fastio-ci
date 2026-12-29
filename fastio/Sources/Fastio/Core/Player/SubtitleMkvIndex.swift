@@ -1,12 +1,22 @@
 import Foundation
 
 actor SubtitleMkvIndex {
+    typealias SpotReader = @Sendable (URLRequest, Range<Int64>) async throws -> Data
+
     private let url: URL
+    private let requestHeaders: [String: String]
+    private let readSpot: SpotReader
     private var remaining = 320 * 1024
     private var requests = 0
     private var prefix: [UInt8] = []
 
-    init(url: URL) { self.url = url }
+    init(url: URL, requestHeaders: [String: String] = [:], readSpot: SpotReader? = nil) {
+        self.url = url
+        self.requestHeaders = requestHeaders
+        self.readSpot = readSpot ?? { request, range in
+            try await SubtitleSyncFetch.read(request, range: range, limit: range.count)
+        }
+    }
 
     func read() async throws -> [[Double]] {
         prefix = try await fetch(at: 0, count: 64 * 1024)
@@ -61,11 +71,17 @@ actor SubtitleMkvIndex {
     }
 
     private func fetch(at offset: Int64, count: Int) async throws -> [UInt8] {
-        guard count >= 0, count <= remaining, requests < 9,
+        try Task.checkCancellation()
+        guard offset >= 0, count >= 0, count <= remaining, requests < 9,
               offset <= Int64.max - Int64(count) else { throw SubtitleSyncError.tooLarge }
         guard count > 0 else { return [] }
         remaining -= count
         requests += 1
-        return Array(try await SubtitleSyncFetch.read(url, range: offset..<(offset + Int64(count)), limit: count))
+        let range = offset..<(offset + Int64(count))
+        let request = try SubtitleSyncFetch.request(url, range: range, requestHeaders: requestHeaders)
+        let data = try await readSpot(request, range)
+        try Task.checkCancellation()
+        guard data.count <= count else { throw SubtitleSyncError.tooLarge }
+        return Array(data)
     }
 }

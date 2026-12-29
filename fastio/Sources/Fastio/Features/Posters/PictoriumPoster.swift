@@ -247,12 +247,15 @@ struct PictoriumPosterArt: View {
     var language: String = "en"
 
     @State private var image: CGImageBox?
+    @State private var resolved: String?
+    @Environment(\.artworkPhase) private var artwork
     @Environment(\.playsCatalogAnimation) private var permitsAnimation
     @Environment(\.displayScale) private var displayScale
     /// Saving a TMDB key re-runs the fetch for posters already on screen.
     @ObservedObject private var enrichment = EnrichmentStore.shared
 
     var body: some View {
+        let key = "\(item.id)|\(instance)|\(language)|\(enrichment.settings.trimmedTMDBKey.isEmpty)"
         ZStack {
             CachedImage(
                 url: fallbackURL,
@@ -272,17 +275,20 @@ struct PictoriumPosterArt: View {
                 }
             )
             .environment(\.playsCatalogAnimation, image == nil && permitsAnimation)
-            if let image {
+            if let image, resolved == key {
                 CatalogArtworkFrames(box: image) { frame in
                     Image(decorative: frame, scale: displayScale).resizable().aspectRatio(contentMode: .fill)
                 }.transition(.opacity)
             }
         }
-        .task(id: "\(item.id)|\(instance)|\(enrichment.settings.trimmedTMDBKey.isEmpty)") {
-            image = nil
+        .task(id: artwork == .covered ? nil : key) {
+            guard artwork != .covered, !Task.isCancelled, resolved != key else { return }
+            if image != nil { image = nil }
+            if resolved != nil { resolved = nil }
+            let identity = key
             guard let (data, key) = await PictoriumPosterService.shared.data(
                 for: item, instance: instance, language: language
-            ) else { return }
+            ), !Task.isCancelled else { return }
             guard let box = await ImagePipeline.shared.imageBox(
                 from: data, cacheKey: key, targetSize: targetSize, scale: displayScale
             ) else {
@@ -291,7 +297,10 @@ struct PictoriumPosterArt: View {
                 return
             }
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.15)) { image = box }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                resolved = identity
+                image = box
+            }
         }
     }
 }

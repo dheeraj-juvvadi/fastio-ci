@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 // MARK: - Debrid abstraction
 //
@@ -738,7 +739,7 @@ public enum DebridResolveKey {
 
     public static func make(hash: String, fileIdx: Int?, season: Int?, episode: Int?, account: String? = nil) -> String {
         let fileKey = fileIdx.flatMap { $0 >= 0 ? String($0) : nil }
-        let prefix = (account.map { $0 + "/" } ?? "") + hash.lowercased()
+        let prefix = (account.map { $0 + "/" } ?? "") + hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // "f3": an episode's resolution depends on the episode asked for, not
         // only the addon index (a wrong index is overridden by the pack's tags),
         // so the episode is part of the key. f2 entries are still read once,
@@ -754,10 +755,11 @@ public enum DebridResolveKey {
     /// A daemon byte-cache key for one provider file. Used only when the addon
     /// gave neither an index nor an exact size, where `hash/-/-` would be the
     /// same key for every episode of a pack.
-    static func mediaCacheKey(hash: String, torrentID: String, fileID: Int, account: String) -> String {
+    static func mediaCacheKey(hash: String, torrentID: String, fileID: Int, account: String,
+                              sizeBytes: Int64? = nil) -> String {
         let digest = SHA256.hash(data: Data("torbox|\(account)|\(hash.lowercased())|\(torrentID)".utf8))
             .map { String(format: "%02x", $0) }.joined()
-        return NvpDaemonClient.cacheKey(hash: digest, fileIdx: fileID, size: nil)
+        return NvpDaemonClient.cacheKey(hash: digest, fileIdx: fileID, size: sizeBytes)
     }
 }
 
@@ -767,18 +769,26 @@ public final class DebridLinkCache: @unchecked Sendable {
     /// TorBox links last ~3 h; reuse only while ≥ 45 min remain so a film
     /// started from a cached link doesn't expire mid-play. The playback
     /// settings row can shorten this or disable reuse entirely.
-    public static var linkLifetime: TimeInterval = 2 * 60 * 60 + 15 * 60
+    private static let lifetime = OSAllocatedUnfairLock(initialState: TimeInterval(2 * 60 * 60 + 15 * 60))
+    public static var linkLifetime: TimeInterval {
+        get { lifetime.withLock { $0 } }
+        set { lifetime.withLock { $0 = newValue } }
+    }
 
     private let queue = DispatchQueue(label: "com.fastio.debrid-link-cache")
+    private let writer = PlaybackCacheWriter()
+    let byteKeys = ResolvedPlaybackFile.KeySpace()
     private var entries: [String: DebridLinkEntry] = [:]
     private var order: [String] = []
-    private var loaded = false
+    private let directory: URL?
+    private var loadedFile: URL?
+    private var loadedOverride: URL?
     /// Resolved at use, so a test's `StoreLocation.overrideDirectory` keeps
     /// the shared cache out of the real Application Support folder.
-    private var fileURL: URL { StoreLocation.directory.appendingPathComponent("debrid-links.json") }
+    public init() { directory = nil }
+    init(directory: URL) { self.directory = directory }
 
-    public init() {}
-
+    /// Resolution, hover and display reads leave both LRU and disk untouched.
     public func entry(for key: String, playbackKey: String? = nil) async -> DebridLinkEntry? {
         await withCheckedContinuation { continuation in
             queue.async {
@@ -787,6 +797,24 @@ public final class DebridLinkCache: @unchecked Sendable {
                 continuation.resume(returning: value)
             }
         }
+    }
+
+    /// Only confirmed playback promotes a hit. Keep the LRU in memory until
+    /// the next mutation, and never extend the provider's mint timestamp.
+    func confirmed(key: String, playbackKey: String, url: String) {
+        queue.async {
+            self.loadIfNeeded()
+            guard let entry = self.entries[key], entry.url == url,
+                  entry.playbackKey == nil || entry.playbackKey == playbackKey else { return }
+            self.touch(key)
+        }
+    }
+
+    func flush() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+        await writer.flush()
     }
 
     /// Most recent fresh link for a playback row (X5 Continue Watching).
@@ -844,9 +872,12 @@ public final class DebridLinkCache: @unchecked Sendable {
                 let keys = self.entries.compactMap { key, entry in
                     URL(string: entry.url)?.host?.lowercased() == host.lowercased() ? key : nil
                 }
-                for key in keys { self.entries[key] = nil }
-                self.order.removeAll { keys.contains($0) }
-                self.persistLocked()
+                if !keys.isEmpty {
+                    let removed = Set(keys)
+                    for key in keys { self.entries[key] = nil }
+                    self.order.removeAll { removed.contains($0) }
+                    self.persistLocked()
+                }
                 continuation.resume()
             }
         }
@@ -855,9 +886,14 @@ public final class DebridLinkCache: @unchecked Sendable {
     // MARK: Queue-confined helpers
 
     private func loadIfNeeded() {
-        guard !loaded else { return }
-        loaded = true
-        guard let data = try? Data(contentsOf: fileURL),
+        let override = directory ?? StoreLocation.overrideDirectory
+        guard loadedFile == nil || override != loadedOverride else { return }
+        let file = (override ?? StoreLocation.directory).appendingPathComponent("debrid-links.json")
+        loadedFile = file
+        loadedOverride = override
+        entries.removeAll()
+        order.removeAll()
+        guard let data = try? Data(contentsOf: file),
               let decoded = try? JSONDecoder().decode([String: DebridLinkEntry].self, from: data) else {
             return
         }
@@ -872,10 +908,7 @@ public final class DebridLinkCache: @unchecked Sendable {
     /// link is still used once it provably names the same episode: by its
     /// playback key, or (without one) by a provider ID equal to the index.
     private func lookupLocked(_ key: String, playbackKey: String?) -> DebridLinkEntry? {
-        if let value = entries[key] {
-            touch(key)
-            return value
-        }
+        if let value = entries[key] { return value }
         let parts = key.split(separator: "|", omittingEmptySubsequences: false)
         guard parts.count == 4, parts[3] == "f3" else { return nil }
         let indexed = parts[2] != "auto"
@@ -887,11 +920,11 @@ public final class DebridLinkCache: @unchecked Sendable {
                 ?? false
             guard matches else { return nil }
         }
-        touch(legacyKey)
         return legacy
     }
 
     private func touch(_ key: String) {
+        guard order.last != key else { return }
         if let index = order.firstIndex(of: key) { order.remove(at: index) }
         order.append(key)
     }
@@ -904,9 +937,8 @@ public final class DebridLinkCache: @unchecked Sendable {
     }
 
     private func persistLocked() {
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: fileURL, options: .atomic)
+        guard let loadedFile else { return }
+        writer.write(entries, to: loadedFile)
     }
 }
 

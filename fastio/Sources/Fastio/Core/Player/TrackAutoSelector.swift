@@ -105,6 +105,18 @@ final class TrackAutoSelector {
         connection.start(deadline: Date().addingTimeInterval(5))
     }
 
+    var availableTracks: [MpvTrack] {
+        (state?.tracks ?? []).filter { $0.kind == .audio || $0.kind == .sub }
+    }
+
+    func choose(_ kind: MpvTrack.Kind, id: Int) -> Bool {
+        guard let ipc, kind != .video,
+              (kind == .sub && id == 0) || (id > 0 && availableTracks.contains { $0.id == id && $0.kind == kind })
+        else { return false }
+        ipc.command(["set_property", kind == .audio ? "aid" : "sid", id == 0 ? "no" : String(id)])
+        return true
+    }
+
     func detach() {
         generation = UUID()
         ipc?.close()

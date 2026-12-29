@@ -2,20 +2,19 @@ import SwiftUI
 
 /// An empty state's picture: three blank mockups of what will fill the space,
 /// dropped into a loose pile. The back two lean and dim, the front sits nearly
-/// upright. They settle in one after another when the screen opens and fan a
-/// little wider under the pointer; otherwise they stay still.
+/// upright. They fan a little wider under the pointer when motion is enabled.
 /// After the mock stacks in keshav-exe/clove (MIT), reworked for Fastio.
 struct GhostPile: View {
     enum Kind { case posters, wide, files }
 
     var kind: Kind = .posters
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var settled = false
+    @Environment(\.motionPolicy) private var motion
     @State private var hovered = false
 
     private struct Pose { let x: CGFloat; let y: CGFloat; let turn: Double; let scale: CGFloat; let dim: Double }
     private var poses: [Pose] {
+        let hovered = self.hovered && motion.allowsMotion
         let spread: CGFloat = hovered ? 1.18 : 1
         return [Pose(x: -46 * spread, y: -18, turn: hovered ? -10 : -7, scale: 0.92, dim: 0.5),
                 Pose(x: 48 * spread, y: -8, turn: hovered ? 9 : 6, scale: 0.94, dim: 0.65),
@@ -29,20 +28,16 @@ struct GhostPile: View {
                 card
                     .opacity(pose.dim)
                     .scaleEffect(pose.scale)
-                    .rotationEffect(.degrees(settled ? pose.turn : 0))
-                    .offset(x: settled ? pose.x : 0, y: settled ? pose.y : 30)
-                    .opacity(settled ? 1 : 0)
-                    .animation(reduceMotion ? .easeOut(duration: 0.12)
-                               : .spring(duration: 0.6, bounce: 0.22).delay(Double(index) * 0.08),
-                               value: settled)
-                    .animation(.spring(duration: 0.45, bounce: 0.25), value: hovered)
+                    .rotationEffect(.degrees(pose.turn))
+                    .offset(x: pose.x, y: pose.y)
+                    .animation(motion.movement(Motion.lift), value: hovered)
             }
         }
         .frame(height: kind == .posters ? 190 : 150)
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
-        .onHover { hovered = $0 && !reduceMotion }
-        .onAppear { settled = true }
+        .onHover { hovered = $0 && motion.allowsMotion }
+        .onChange(of: motion.allowsMotion) { _, allowed in if !allowed { hovered = false } }
         .accessibilityHidden(true)
     }
 

@@ -14,7 +14,8 @@ struct SceneTimeline: Decodable, Sendable {
     }
 
     func index(at time: Double) -> Int? {
-        guard let first = times.first, first <= time, time < duration else { return nil }
+        guard let first = times.first, first >= 0, first <= time, time < duration,
+              duration.isFinite, duration <= 604800 else { return nil }
         var left = 0, right = times.count
         while left + 1 < right {
             let mid = (left + right) / 2
@@ -26,7 +27,19 @@ struct SceneTimeline: Decodable, Sendable {
     func cue(_ index: Int) -> Range<Double>? {
         guard times.indices.contains(index) else { return nil }
         let start = times[index], end = index + 1 == times.count ? duration : times[index + 1]
-        guard start < end, end - start <= 15 else { return nil }
+        guard end <= duration else { return nil }
+        return Self.interval(from: start, to: end, containing: start)
+    }
+
+    func cue(at time: Double) -> Range<Double>? {
+        guard let index = index(at: time), let span = cue(index), span.contains(time) else { return nil }
+        return span
+    }
+
+    /// Validate before constructing a Range. A malformed packet or archive
+    /// entry must never silently become an unindexed, single-position hit.
+    static func interval(from start: Double, to end: Double, containing time: Double) -> Range<Double>? {
+        guard start >= 0, start <= time, time < end, end <= 604800, end - start <= 15 else { return nil }
         return start..<end
     }
 

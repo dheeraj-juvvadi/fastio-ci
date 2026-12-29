@@ -70,10 +70,10 @@ enum SnapshotHarness {
             "posters", "meta", "downloads", "advanced", "backup", "tracking", "licenses"
         ]
         static let allowed = [
-            "home", "home-for-you", "home-for-you-rows", "home-for-you-spotlight", "search", "search-query", "movies", "series", "library", "release-calendar", "downloads"
+            "home", "home-for-you", "home-for-you-rows", "home-for-you-spotlight", "search", "search-query", "movies", "series", "library", "release-calendar", "downloads", "collections", "collection-editor"
         ] + sections.map { "settings-\($0)" } + [
             "window-resize", "account", "profiles", "profile-switcher", "app-gate", "person", "catalog-grid", "details-movie",
-            "details-movie-scrolled", "details-movie-cast", "details-movie-info", "details-series", "entity-catalog",
+            "details-movie-scrolled", "details-movie-cast", "details-movie-info", "details-series", "details-sources", "details-sources-empty", "entity-catalog",
             "home-scrolled", "party", "party-entry", "party-chat", "stats", "stats-year", "stats-empty", "home-rail-raised", "home-flight", "art-states", "poster-depth", "poster-hover-preview", "addon-activity-review", "language-picker", "trakt-auth", "pin-entry", "profile-editor",
             "stream-info", "home-shuffle", "player-subtitles", "player-audio", "player-speed",
             "settings-overview", "home-gallery", "home-gallery-scrolled", "settings-home-gallery",
@@ -191,6 +191,17 @@ extension SnapshotHarness {
     )
     static let catalog = AddonCatalog(type: "movie", id: "snapshot", name: "Featured",
                                      extra: [CatalogExtra(name: "search"), CatalogExtra(name: "skip")])
+    private static let scrollSample = ProcessInfo.processInfo.environment["FASTIO_SNAPSHOT_SCROLL_PROBE"]
+    private static let sampleCatalogs: [AddonCatalog] = {
+        var list = [catalog, AddonCatalog(type: "series", id: "snapshot", name: "Featured")]
+        if scrollSample == "deep", SnapshotSpotlightFixture.fullCatalogRequested {
+            for index in 1...SnapshotSpotlightFixture.extraShelves {
+                list.append(AddonCatalog(type: index.isMultiple(of: 2) ? "series" : "movie",
+                                         id: "scroll-\(index)", name: "Shelf \(index)"))
+            }
+        }
+        return list
+    }()
     static let addon = InstalledAddon(
         id: UUID(uuidString: "FA571000-0000-4000-8000-000000000010")!, name: "Snapshot catalog",
         manifestURL: "https://fastio-snapshot.invalid/manifest.json",
@@ -198,7 +209,7 @@ extension SnapshotHarness {
             id: "fastio.snapshot", name: "Snapshot catalog", version: "1.0.0",
             types: ["movie", "series"],
             resources: [AddonResource(name: "catalog"), AddonResource(name: "meta")],
-            catalogs: [catalog, AddonCatalog(type: "series", id: "snapshot", name: "Featured")]
+            catalogs: sampleCatalogs
         )
     )
     static var stream: ScoredStream {
@@ -213,6 +224,28 @@ extension SnapshotHarness {
         )
     }
 
+    private static var sourceChoices: [ScoredStream] {
+        let copies: [(String, String, String, Int64)] = [
+            ("Orion", "2160p", "BluRay REMUX · Dolby Vision · TrueHD Atmos", 91_668_692_116),
+            ("Orion", "2160p", "BluRay · HDR10 · English 7.1", 38_041_920_000),
+            ("Nebula", "2160p", "WEB-DL · Dolby Vision · Atmos", 24_800_000_000),
+            ("Nebula", "1080p", "BluRay · DTS-HD MA · English", 14_300_000_000),
+            ("Orion", "1080p", "WEB-DL · EAC3 5.1", 8_200_000_000),
+            ("Nebula", "720p", "WEB-DL · AAC stereo", 3_700_000_000)
+        ]
+        return copies.enumerated().map { index, copy in
+            let (provider, quality, format, bytes) = copy
+            var hints = BehaviorHints()
+            hints.cached = index < 4
+            hints.filename = "Dune.Part.Two.2024.\(quality).\(provider).mkv"
+            hints.videoSize = bytes
+            let title = String(format: "Dune: Part Two (2024) · %.1f GB\n%@", Double(bytes) / 1e9, format)
+            let source = Stream(url: "https://media.example.invalid/\(index)", name: quality, title: title,
+                                behaviorHints: hints)
+            return ScoredStream(stream: source, addonName: provider, addonLogo: nil, sourceOrder: index)
+        }
+    }
+
     @MainActor private static func installFixtures(in directory: URL) throws {
         // The shared HTTP transport is intercepted; only fixture responses
         // are returned. Artwork continues through the existing image pipeline.
@@ -223,10 +256,11 @@ extension SnapshotHarness {
         ResponseCache.diskDirectoryOverride = directory.appendingPathComponent("responses", isDirectory: true)
         // This sentinel enables the real TMDB decoder against our intercepted
         // responses. It is not a credential and never leaves this process.
-        try JSONEncoder().encode(EnrichmentSettings(tmdbAPIKey: "fixture"))
+        try JSONEncoder().encode(EnrichmentSettings(tmdbAPIKey: "snapshot-fixture-no-credential"))
             .write(to: directory.appendingPathComponent("enrichment.json"), options: .atomic)
         var data = ProfileData(addons: [addon])
-        var home = HomePreferences()
+        let oldInterface = ProcessInfo.processInfo.environment["FASTIO_SNAPSHOT_INTERFACE"] == "fastio"
+        var home = oldInterface ? HomePreferences() : HomePreferences.nuvioDefaults
         home.shelves = HomeCatalogSection.sections(addons: [addon]).map {
             HomeShelfPreference(id: $0.id, hero: true)
         }
@@ -239,13 +273,64 @@ extension SnapshotHarness {
             }
             home.heroStyle = style
         }
+        let env = ProcessInfo.processInfo.environment
+        var appearance = AppearanceSettings()
+        appearance.appearanceProfileID = profile.id
+        if let raw = env["FASTIO_SNAPSHOT_INTERFACE"] {
+            guard let theme = InterfaceTheme(rawValue: raw) else {
+                throw Failure(message: "FASTIO_SNAPSHOT_INTERFACE must be nuvio or fastio.")
+            }
+            appearance.interfaceTheme = theme
+        }
+        if let raw = env["FASTIO_SNAPSHOT_LANGUAGE"] {
+            guard NuvioLanguage.supported.contains(raw) else { throw Failure(message: "Unknown snapshot language.") }
+            appearance.appLanguage = raw
+        }
+        if let raw = env["FASTIO_SNAPSHOT_ACCENT"] {
+            guard ThemePreset(rawValue: raw) != nil else { throw Failure(message: "Unknown snapshot accent.") }
+            appearance.activeThemePreset = raw
+        }
+        if let raw = env["FASTIO_SNAPSHOT_AMOLED"] {
+            guard raw == "0" || raw == "1" else { throw Failure(message: "Snapshot AMOLED must be 0 or 1.") }
+            appearance.activeAMOLED = raw == "1"
+        }
+        if let raw = env["FASTIO_SNAPSHOT_NAVIGATION"] {
+            guard let style = NavBarStyle(rawValue: raw) else { throw Failure(message: "Unknown snapshot navigation style.") }
+            appearance.activeNavBarStyle = style
+        }
+        if let raw = env["FASTIO_SNAPSHOT_BACKGROUND"] {
+            guard let mode = MetaBackgroundMode(rawValue: raw) else { throw Failure(message: "Unknown snapshot background mode.") }
+            home.desktopBackground = mode
+        }
+        if let raw = env["FASTIO_SNAPSHOT_CONTINUE_STYLE"] {
+            guard let value = ContinueWatchingStyle.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) else {
+                throw Failure(message: "Unknown snapshot continue watching style.")
+            }
+            home.continueWatchingStyle = value
+        }
+        var poster = PosterCustomization()
+        if let raw = env["FASTIO_SNAPSHOT_POSTER_WIDTH"] {
+            guard let width = Double(raw), (90...180).contains(width) else { throw Failure(message: "Invalid snapshot poster width.") }
+            poster.cardWidth = width
+        }
+        if let raw = env["FASTIO_SNAPSHOT_POSTER_RADIUS"] {
+            guard let radius = Double(raw), (0...16).contains(radius) else { throw Failure(message: "Invalid snapshot poster radius.") }
+            poster.desktopCornerRadius = radius
+        }
+        if let raw = env["FASTIO_SNAPSHOT_POSTER_SHAPE"] {
+            guard let shape = PosterShape.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) else {
+                throw Failure(message: "Unknown snapshot poster shape.")
+            }
+            poster.shape = shape
+        }
+        data.posters = poster
         data.home = home
         let profiles = [profile, Profile(name: "Mira", avatarEmoji: "🌙", avatarColorHex: "#D81B60",
                                          pin: String(repeating: "1", count: 4)),
                         Profile(name: "Nani", avatarEmoji: "🚀", avatarColorHex: "#43A047"),
                         Profile(name: "Guest", avatarEmoji: "🎧", avatarColorHex: "#3949AB")]
         let document = AppData(profiles: profiles, activeProfileID: profile.id,
-                               perProfile: [profile.id.uuidString: data])
+                               perProfile: [profile.id.uuidString: data], appearance: appearance)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(document).write(to: directory.appendingPathComponent("settings.json"), options: .atomic)
@@ -288,6 +373,10 @@ extension SnapshotHarness {
         if configuration?.names.contains(SnapshotSpotlightFixture.episode.rawValue) == true
             || SnapshotSpotlightFixture.fullCatalogRequested {
             history.append(SnapshotSpotlightFixture.previousEpisode)
+        }
+        if configuration?.names.contains("details-sources") == true {
+            history.append(row(movie.id, "movie", movie.name, poster: movie.poster,
+                               background: movie.background, at: 3700, of: 10020, age: 540))
         }
         let historyDirectory = directory.appendingPathComponent("history", isDirectory: true)
         try FileManager.default.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
@@ -366,7 +455,7 @@ private final class SnapshotProtocol: URLProtocol, @unchecked Sendable {
                 let series = url.path.contains("/series/")
                 if url.path.contains("/catalog/") {
                     var titles = SnapshotSpotlightFixture.fullCatalogRequested
-                        ? SnapshotSpotlightFixture.catalog(series: series)
+                        ? SnapshotSpotlightFixture.catalog(series: series, path: url.path)
                         : SnapshotHarness.titles.filter { ($0.type == .series) == series }
                     if url.path.contains("search=") { titles = titles.filter { $0.name.lowercased().contains("dune") } }
                     if url.path.contains("skip=") { titles = [] }
@@ -572,6 +661,8 @@ extension SnapshotHarness {
             .environment(\.displayScale, 2)
             .environment(\.locale, Locale(identifier: "en_US"))
             .environment(\.screenIsActive, true)
+            .environment(\.catalogCardStyle, Settings.shared.posters)
+            .modifier(NuvioLanguageHost())
             .allowsHitTesting(false)
             .frame(width: size.width, height: size.height)
             .background(Theme.canvas)
@@ -602,7 +693,7 @@ extension SnapshotHarness {
                                               atomically: true, encoding: .utf8)
         try await Task.sleep(nanoseconds: 2_500_000_000)
         // Bound the image grace period; a stalled image never blocks the batch.
-        if ["home", "search-query", "movies", "series", "library", "person", "catalog-grid",
+        if ["home", "search", "search-query", "movies", "series", "library", "person", "catalog-grid",
             "details-movie", "details-movie-scrolled", "details-movie-cast", "details-movie-info",
             "details-series", "home-scrolled", "home-gallery", "home-gallery-scrolled",
             "stats", "stats-year", "stats-empty", "home-rail-raised", "home-flight", "art-states"].contains(name) {
@@ -626,10 +717,14 @@ extension SnapshotHarness {
             }
         }
         if let spotlight {
-            // Align the full row and individual treatments with the same
-            // Keep watching position for direct comparison.
+            if name == "home-spotlight-shelf", scrollSample == "1" || scrollSample == "deep" {
+                try await measureScrolling(in: hosting, directory: directory, deep: scrollSample == "deep")
+            }
+            // Keep the comparison captures aligned. The lower capture starts
+            // at the wide cards. A further 110 pt used to hit the end stop
+            // on tall windows and clip that whole row on smaller displays.
             hosting.layoutSubtreeIfNeeded()
-            let offset: CGFloat = spotlight == .posters ? 490 : 180
+            let offset: CGFloat = spotlight == .posters ? 380 : 180
             scroll(hosting, by: HeroMetrics.height(viewport: size.height) + offset)
             try await Task.sleep(for: .seconds(2))
         }
@@ -696,7 +791,11 @@ extension SnapshotHarness {
                 throw Failure(message: "Missing shelf artwork: " + empty.joined(separator: ", "))
             }
         }
-        try await Task.sleep(nanoseconds: 1_500_000_000)
+        // A timing run has already settled and recorded its final frame.
+        // Keep the final dwell only for separate external capture clients.
+        if name != "home-spotlight-shelf" || (scrollSample != "deep" && scrollSample != "1") {
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+        }
         return missing
     }
 
@@ -762,7 +861,7 @@ extension SnapshotHarness {
     }
 }
 
-final class SnapshotWindow: NSWindow {
+final class SnapshotWindow: NSWindow, OffscreenPlaybackDestination {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
@@ -807,7 +906,7 @@ extension SnapshotHarness {
         if name.hasPrefix("settings-") { return .settings }
         switch name {
         case "home", "catalog-grid", "details-movie", "details-movie-scrolled", "details-movie-cast",
-             "details-movie-info", "details-series", "person": return .home
+             "details-movie-info", "details-series", "details-sources", "details-sources-empty", "person": return .home
         case "search", "search-query": return .search
         case "movies": return .movies
         case "series": return .series
@@ -853,6 +952,10 @@ extension SnapshotHarness {
         case "party-entry": return AnyView(PartyScreen(previewsSignedIn: true))
         case "release-calendar":
             return AnyView(LibraryReleaseCalendar(initialDate: Date(timeIntervalSince1970: 1_200_825_000)))
+        case "collections": return AnyView(NuvioCollectionsPage(scale: 1.1, onBack: {}))
+        case "collection-editor":
+            return AnyView(NuvioCollectionEditor(draft: UserCollection(title: ""), creating: true,
+                storageFile: CollectionStore.fileURL, scale: 1.1, onBack: {}))
         case "library": return AnyView(LibraryScreen())
         case "downloads": return AnyView(DownloadsScreen())
         case "account": return AnyView(AccountScreen())
@@ -913,6 +1016,10 @@ extension SnapshotHarness {
         case "details-movie", "details-movie-scrolled", "details-movie-cast", "details-movie-info":
             return AnyView(DetailScreen(item: movie))
         case "details-series": return AnyView(DetailScreen(item: series))
+        case "details-sources", "details-sources-empty":
+            let request = DetailSourceRequest(video: nil, startOver: false)
+            return AnyView(DetailScreen(item: movie, sources: request,
+                snapshotStreams: name == "details-sources" ? sourceChoices : []))
         case "profile-editor": return AnyView(ProfileEditorSnapshotView())
         case "home-shuffle":
             return AnyView(HomeShuffleSheet(target: HomeShuffleTarget(item: movie), snapshotStreams: [stream]))
@@ -972,7 +1079,41 @@ private struct SnapshotRailRoot: View {
     let tab: AppTab
     let content: AnyView
     @State private var overArt = false
+    @State private var expanded = false
     var body: some View {
+        if Theme.isNuvio {
+            GeometryReader { geometry in
+                let appearance = AppearanceStore.shared.settings
+                let metrics = NuvioNavigationMetrics(size: geometry.size, layout: appearance.desktopNavigationLayout,
+                                                     style: appearance.activeNavBarStyle)
+                let hidden = expanded || tab.isNuvioUtility
+                ZStack(alignment: .leading) {
+                    content.shellViewport()
+                        .onPreferenceChange(NuvioDestinationKey.self) { value in
+                            if expanded != value { expanded = value }
+                        }
+                        .safeAreaPadding(.leading, hidden ? 0 : metrics.leading)
+                        .environment(\.railWidth, hidden ? 0 : metrics.leading)
+                        .environment(\.nuvioTopNavigation, !hidden && metrics.top)
+                        .environment(\.nuvioDesktopScale, metrics.scale)
+                        .environment(\.selectAppTab, SelectAppTabAction { _ in })
+                    if !hidden {
+                        NuvioNavigation(tab: tab, metrics: metrics, profile: Settings.shared.activeProfile,
+                            glow: appearance.activeNavBarGlow, select: { _ in }, manage: {}, account: {})
+                    }
+                }
+                .background(Theme.canvas)
+                .background { NuvioMembershipHost(enabled: tab != .settings) }
+                .modifier(NuvioOptionsHost(enabled: true, profile: Settings.shared.activeProfileID,
+                                           tab: tab, scale: metrics.scale))
+            }
+            .ignoresSafeArea(edges: .top)
+        } else {
+            legacyRail
+        }
+    }
+
+    private var legacyRail: some View {
         ZStack(alignment: .leading) {
             content.shellViewport()
                 .safeAreaPadding(.leading, RailMetrics.width)
@@ -1095,10 +1236,13 @@ private struct SnapshotPlayerMenuRoot: View {
                         ["id": "2", "name": "English audio description", "meta": "Stereo", "selected": false]
                     ],
                     "speeds": [
+                        ["id": "0.25", "name": "0.25×", "meta": "", "selected": false],
+                        ["id": "0.5", "name": "0.5×", "meta": "", "selected": false],
                         ["id": "0.75", "name": "0.75×", "meta": "", "selected": false],
                         ["id": "1", "name": "1× · Normal", "meta": "", "selected": true],
                         ["id": "1.25", "name": "1.25×", "meta": "", "selected": false],
                         ["id": "1.5", "name": "1.5×", "meta": "", "selected": false],
+                        ["id": "1.75", "name": "1.75×", "meta": "", "selected": false],
                         ["id": "2", "name": "2×", "meta": "", "selected": false]
                     ],
                     "scale": 1, "boxed": false, "delay": 0.2

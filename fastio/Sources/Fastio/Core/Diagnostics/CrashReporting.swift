@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import MetricKit
+import AppKit
 
 private final class CrashRedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -26,14 +27,18 @@ private final class CrashRedirectPolicy: NSObject, URLSessionTaskDelegate, @unch
     }
     static let shared = CrashReporting(
         endpoint: validatedEndpoint(Bundle.main.object(forInfoDictionaryKey: "FastioCrashReportURL") as? String),
-        file: StoreLocation.directory.appending(path: "crash-reporting.json"))
+        file: StoreLocation.directory.appending(path: "crash-reporting.json"),
+        localDiagnostics: .live)
     let endpoint: URL?
     @Published private(set) var enabled = false
     @Published private(set) var notice: String?
+    @Published private(set) var previousRun: PreviousRunSummary?
+    private let localDiagnostics: NativeLaunchDiagnostics?
+    private var termination: AnyCancellable?
     private let file: URL
     private let now: () -> Date
-    private let sleep: (TimeInterval) async throws -> Void
-    private let send: (URLRequest) async throws -> Delivery
+    private let sleep: @MainActor (TimeInterval) async throws -> Void
+    private let send: @MainActor (URLRequest) async throws -> Delivery
     private let useMetricKit: Bool
     private var state: State?
     private var generation = UUID()
@@ -51,10 +56,12 @@ private final class CrashRedirectPolicy: NSObject, URLSessionTaskDelegate, @unch
     }
 
     init(endpoint: URL?, file: URL, now: @escaping () -> Date = Date.init,
-         sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-         send: ((URLRequest) async throws -> Delivery)? = nil) {
+         sleep: @escaping @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+         localDiagnostics: NativeLaunchDiagnostics? = nil,
+         send: (@MainActor (URLRequest) async throws -> Delivery)? = nil) {
         self.endpoint = Self.validatedEndpoint(endpoint?.absoluteString)
         self.file = file; self.now = now; self.sleep = sleep
+        self.localDiagnostics = localDiagnostics
         useMetricKit = send == nil
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil; config.httpShouldSetCookies = false
@@ -71,6 +78,13 @@ private final class CrashRedirectPolicy: NSObject, URLSessionTaskDelegate, @unch
     func start() {
         guard !started else { return }
         started = true
+        // Local detection works in manual builds and never enters the
+        // optional publisher queue, even when sharing is enabled.
+        if let localDiagnostics {
+            termination = NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+                .sink { _ in localDiagnostics.finish() }
+            localDiagnostics.start { [weak self] summary in self?.previousRun = summary }
+        }
         guard let endpoint, let raw = try? Data(contentsOf: file), raw.count < 2_000_000,
               let restored = try? JSONDecoder().decode(State.self, from: raw),
               restored.endpoint == endpoint else {
@@ -85,6 +99,8 @@ private final class CrashRedirectPolicy: NSObject, URLSessionTaskDelegate, @unch
         subscribe()
         schedule()
     }
+
+    func dismissPreviousRun() { previousRun = nil }
 
     func setEnabled(_ value: Bool) {
         guard let endpoint else { return }

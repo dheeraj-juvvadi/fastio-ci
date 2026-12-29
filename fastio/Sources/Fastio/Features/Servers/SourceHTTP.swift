@@ -55,7 +55,7 @@ enum SourceHTTP {
             guard let response = response as? HTTPURLResponse else { throw SourceServiceError.invalidResponse }
             if response.statusCode == 429 || response.statusCode >= 500 {
                 await RateLimiter.shared.recordFailure(host: host, status: response.statusCode,
-                    retryAfter: RetryAfterParser.seconds(from: response), kind: .general)
+                    retryAfter: RetryAfterParser.advertised(by: response), kind: .general)
             }
             if response.statusCode == 401 || response.statusCode == 403 { throw SourceServiceError.authentication }
             guard (200..<300).contains(response.statusCode) else { throw SourceServiceError.http(response.statusCode) }

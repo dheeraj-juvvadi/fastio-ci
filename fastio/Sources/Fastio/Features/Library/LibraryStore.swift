@@ -1,9 +1,41 @@
-import Foundation
 import Combine
+import Dispatch
+import Foundation
+import os
+
+/// Keep only the newest queued snapshot for each profile. A quick switch
+/// back to a profile can read its edits before the atomic write finishes.
+final class PendingLibrarySaves: Sendable {
+    private struct Save: Sendable {
+        let id: UUID
+        let items: [LibraryItem]
+    }
+
+    private let files = OSAllocatedUnfairLock(initialState: [URL: Save]())
+
+    func enqueue(_ items: [LibraryItem], at url: URL) -> UUID {
+        let id = UUID()
+        files.withLock { $0[url] = Save(id: id, items: items) }
+        return id
+    }
+
+    func snapshot(at url: URL, matching id: UUID? = nil) -> [LibraryItem]? {
+        files.withLock { files in
+            guard let save = files[url], id == nil || save.id == id else { return nil }
+            return save.items
+        }
+    }
+
+    func finish(_ id: UUID, at url: URL) {
+        files.withLock { files in
+            if files[url]?.id == id { files[url] = nil }
+        }
+    }
+}
 
 // MARK: - Library store (port of features/library/LibraryRepository.kt, local source)
 //
-// One JSON document at ~/Library/Application Support/fastio/library.json. Local
+// One JSON document per profile under profiles/<uuid>/library.json. Local
 // membership is a flat saved-item list; sections are derived by grouping on
 // `type` exactly like the source's LOCAL publish path (items sorted by
 // `savedAtEpochMs` desc, then grouped by type, sections sorted by display title).
@@ -13,19 +45,44 @@ public final class LibraryStore: ObservableObject {
 
     @Published public private(set) var items: [LibraryItem] = []
 
-    public static var fileURL = ProfileLibraryStorage.file("library", profileID: nil)
+    private let document = ProfileLibraryDocument("library", empty: [LibraryItem](), key: \.library)
+    private var profileID: UUID?
+    var currentFile: URL { document.file }
+    var isHydrated: Bool { document.isHydrated }
+    public static var fileURL: URL {
+        get { shared.currentFile }
+        set {
+            if newValue == ProfileLibraryStorage.file("library", profileID: nil) {
+                shared.bind(nil)
+            } else {
+                let id = UUID(uuidString: newValue.deletingLastPathComponent().lastPathComponent)
+                shared.open(newValue, profileID: id, migrateLegacy: false)
+            }
+        }
+    }
 
     private let saveQueue = DispatchQueue(label: "com.fastio.library.save", qos: .utility)
+    let pending = PendingLibrarySaves()
 
-    private init() { load() }
+    func bind(_ batch: ProfileLibraryBootstrap?) {
+        profileID = batch?.profileID
+        document.bind(batch)
+        if !items.isEmpty { items = [] }
+    }
+
+    @discardableResult
+    func hydrate(_ batch: ProfileLibraryBootstrap? = nil) -> Bool {
+        document.hydrate(batch) { items = $0 }
+    }
 
     public func syncProfile(_ profileID: UUID?, migrateLegacy: Bool) {
-        let file = ProfileLibraryStorage.file("library", profileID: profileID)
-        guard Self.fileURL != file else { return }
-        ProfileLibraryStorage.prepare(file, legacyName: "library", migrateLegacy: migrateLegacy)
-        Self.fileURL = file
-        items = []
-        load()
+        guard let profileID else { bind(nil); return }
+        open(ProfileLibraryStorage.file("library", profileID: profileID), profileID: profileID, migrateLegacy: migrateLegacy)
+    }
+
+    private func open(_ file: URL, profileID: UUID?, migrateLegacy: Bool) {
+        self.profileID = profileID
+        document.open(file, migrateLegacy: migrateLegacy, queued: pending.snapshot(at: file)) { items = $0 }
     }
 
     // MARK: Queries
@@ -68,6 +125,7 @@ public final class LibraryStore: ObservableObject {
 
     @discardableResult
     public func toggle(_ item: MediaItem) -> Bool {
+        guard hydrate() else { return false }
         if isSaved(id: item.id, type: item.type.rawValue) {
             remove(id: item.id, type: item.type.rawValue)
             return false
@@ -77,31 +135,33 @@ public final class LibraryStore: ObservableObject {
     }
 
     public func save(_ item: MediaItem, notifyAddons: Bool = true) {
+        guard hydrate() else { return }
         let key = "\(item.type.rawValue.lowercased()):\(item.id)"
         if let index = items.firstIndex(where: { $0.displayKey == key }) {
             items[index].name = item.name
             items[index].poster = item.poster
         } else {
             items.append(item.toLibraryItem())
-            if notifyAddons {
+            if notifyAddons, profileID != nil {
                 AddonActivityCenter.record(.init(kind: .library, type: item.type.rawValue, id: item.id, action: "libraryAdd"),
-                                           ownerFile: Self.fileURL, library: true)
+                                           ownerFile: currentFile, library: true)
             }
         }
         save()
     }
 
     public func remove(id: String, type: String? = nil, notifyAddons: Bool = true) {
+        guard hydrate() else { return }
         let removedTypes = Set(items.filter { $0.id == id && (type == nil || $0.type.lowercased() == type?.lowercased()) }.map(\.type))
         if let type {
             items.removeAll { $0.id == id && $0.type.lowercased() == type.lowercased() }
         } else {
             items.removeAll { $0.id == id }
         }
-        if notifyAddons {
+        if notifyAddons, profileID != nil {
             for type in removedTypes {
                 AddonActivityCenter.record(.init(kind: .library, type: type, id: id, action: "libraryRemove"),
-                                           ownerFile: Self.fileURL, library: true)
+                                           ownerFile: currentFile, library: true)
             }
         }
         save()
@@ -110,6 +170,7 @@ public final class LibraryStore: ObservableObject {
     /// Add missing imported memberships once; existing artwork, folder choices
     /// and save dates remain authoritative. Imports do not broadcast addon events.
     func importMissing(_ incoming: [LibraryItem]) -> Int {
+        guard hydrate() else { return 0 }
         var known = Set(items.map(\.displayKey))
         let added = incoming.filter { known.insert($0.displayKey).inserted }
         guard !added.isEmpty else { return 0 }
@@ -118,10 +179,18 @@ public final class LibraryStore: ObservableObject {
         return added.count
     }
 
+    func setStatus(_ value: LibraryWatchStatus?, for item: MediaItem, profile: UUID?) {
+        guard profile == profileID, profile == Settings.shared.activeProfileID, hydrate(),
+              let index = items.firstIndex(where: { $0.id == item.id && $0.type.lowercased() == item.type.rawValue }),
+              value?.supports(item.type.rawValue) != false, items[index].status != value else { return }
+        items[index].status = value
+        save()
+    }
+
     // MARK: Collection membership
 
     public func setListKeys(_ listKeys: Set<String>, id: String, type: String) {
-        guard let index = items.firstIndex(where: {
+        guard hydrate(), let index = items.firstIndex(where: {
             $0.id == id && $0.type.lowercased() == type.lowercased()
         }) else { return }
         items[index].listKeys = listKeys
@@ -129,7 +198,7 @@ public final class LibraryStore: ObservableObject {
     }
 
     public func addToList(listKey: String, id: String, type: String) {
-        guard let index = items.firstIndex(where: {
+        guard hydrate(), let index = items.firstIndex(where: {
             $0.id == id && $0.type.lowercased() == type.lowercased()
         }) else { return }
         items[index].listKeys.insert(listKey)
@@ -137,7 +206,7 @@ public final class LibraryStore: ObservableObject {
     }
 
     public func removeFromList(listKey: String, id: String, type: String) {
-        guard let index = items.firstIndex(where: {
+        guard hydrate(), let index = items.firstIndex(where: {
             $0.id == id && $0.type.lowercased() == type.lowercased()
         }) else { return }
         items[index].listKeys.remove(listKey)
@@ -149,9 +218,12 @@ public final class LibraryStore: ObservableObject {
     private func save() {
         // Snapshot on the caller (main) but encode and write off it: a large
         // library must not stall a save/unsave tap.
-        let snapshot = items.sorted { $0.savedAt > $1.savedAt }
-        let url = Self.fileURL
-        saveQueue.async {
+        guard document.isHydrated else { return }
+        let url = currentFile
+        let id = pending.enqueue(items, at: url)
+        saveQueue.async { [pending] in
+            guard let snapshot = pending.snapshot(at: url, matching: id) else { return }
+            defer { pending.finish(id, at: url) }
             do {
                 try FileManager.default.createDirectory(
                     at: url.deletingLastPathComponent(),
@@ -160,7 +232,7 @@ public final class LibraryStore: ObservableObject {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                 encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(snapshot)
+                let data = try encoder.encode(snapshot.sorted { $0.savedAt > $1.savedAt })
                 try data.write(to: url, options: .atomic)
             } catch {
                 print("[fastio] library save failed: \(error.localizedDescription)")
@@ -168,16 +240,10 @@ public final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Test-only: waits until every queued save completed.
-    func flushSavesForTests() {
+    /// Drain captured edits only. A pending launch read is never a save.
+    func flushSaves() {
         saveQueue.sync {}
     }
 
-    private func load() {
-        guard let raw = try? Data(contentsOf: LibraryStore.fileURL) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        do { items = try decoder.decode([LibraryItem].self, from: raw) }
-        catch { ProfileLibraryStorage.preserveUnreadable(Self.fileURL) }
-    }
+    func flushSavesForTests() { flushSaves() }
 }

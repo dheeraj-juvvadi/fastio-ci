@@ -60,7 +60,7 @@ struct CatalogArtworkFrames<Content: View>: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        if let animation = box.animation, CatalogAnimation.canAnimate(permitted: permitted,
+        if let animation = box.animation, !ArtworkVisibility.shared.suspended, CatalogAnimation.canAnimate(permitted: permitted,
             tabActive: active, sceneActive: phase == .active, reduceMotion: reduceMotion) {
             VisibleAnimation(box: box, animation: animation, content: content).id(ObjectIdentifier(box))
         } else { content(box.image) }

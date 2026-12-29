@@ -1,11 +1,30 @@
 import Foundation
 import OSLog
+import os
+
+/// Use monotonic time so clock corrections cannot suppress progress.
+/// A terminal sample is always eligible, including a sub-second transfer.
+struct DownloadProgressGate: Sendable {
+    private var last: (time: TimeInterval, received: Int64, total: Int64?)?
+
+    mutating func admit(received: Int64, total: Int64?, final: Bool = false,
+                        at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard now.isFinite, received >= 0 else { return false }
+        if let last {
+            guard received != last.received || total != last.total else { return false }
+            guard final || received == total || now - last.time >= 1 else { return false }
+        }
+        last = (now, received, total)
+        return true
+    }
+}
 
 struct DownloadByteRange: Sendable {
     let lower: Int64
     let upper: Int64
     let total: Int64
     let etag: String
+    var length: Int64 { upper - lower + 1 }
 }
 
 enum RangeTransferError: Error { case unsupported, yielded }
@@ -35,7 +54,9 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var expectedTotal: Int64?
     private var continuation: CheckedContinuation<Int64?, Error>?
     private var finished = false
-    private var cancelled = false
+    private let lifecycle = OSAllocatedUnfairLock(initialState: (started: false, cancelled: false))
+    private var cancelled: Bool { lifecycle.withLock { $0.cancelled } }
+    private var responseLimit: Int64?
 
     init(url: URL, fileURL: URL, startOffset: Int64,
          requestHeaders: [String: String] = [:], range: DownloadByteRange? = nil, slotDirectory: URL? = nil,
@@ -56,12 +77,34 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
 
     @discardableResult
     func run() async throws -> Int64? {
+        let first = lifecycle.withLock { state in
+            guard !state.started else { return false }
+            state.started = true
+            return true
+        }
+        guard first else { throw DownloadError.message("This transfer has already started.") }
+        return try await withTaskCancellationHandler {
+            try await transfer()
+        } onCancel: { self.cancel() }
+    }
+
+    private func transfer() async throws -> Int64? {
+        try Task.checkCancellation()
+        guard !cancelled else { throw CancellationError() }
+        guard startOffset >= 0 else { throw DownloadError.message("Invalid download offset.") }
+        if let range {
+            guard range.lower >= 0, range.upper >= range.lower, range.upper < range.total,
+                  startOffset <= range.upper - range.lower,
+                  ParallelFileTransfer.strongETag(range.etag) != nil else { throw RangeTransferError.unsupported }
+        }
         let lease: MediaConnectionSlot?
-        if let slotDirectory { lease = try await MediaConnectionSlot.acquire(in: slotDirectory, for: url) } else { lease = nil }
+        if let slotDirectory {
+            lease = try await MediaConnectionSlot.acquireForDownload(in: slotDirectory, for: url) { self.cancelled }
+        } else { lease = nil }
         try Task.checkCancellation()
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int64?, Error>) in
-            // Every field below is only touched on `queue`: cancel() hops here
-            // instead of writing `cancelled` from the caller's thread.
+            // The serial delegate queue owns the session, handle and
+            // continuation. The cancellation flag also covers slot waits.
             queue.addOperation { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: CancellationError())
@@ -115,7 +158,7 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     }
 
     static func sanitizedHeaders(_ headers: [String: String]) -> [String: String] {
-        let blocked = Set(["range", "accept-encoding", "host", "content-length", "connection", "transfer-encoding"])
+        let blocked = Set(["range", "if-range", "accept-encoding", "host", "content-length", "connection", "transfer-encoding"])
         let tokenCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~")
         var result: [String: String] = [:]
         for (rawKey, rawValue) in headers {
@@ -130,9 +173,14 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     }
 
     func cancel() {
+        let first = lifecycle.withLock { state in
+            guard !state.cancelled else { return false }
+            state.cancelled = true
+            return true
+        }
+        guard first else { return }
         queue.addOperation { [weak self] in
             guard let self else { return }
-            self.cancelled = true
             if self.continuation != nil {
                 self.finish(.failure(CancellationError()))
             }
@@ -159,7 +207,7 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard !finished else { completionHandler(.cancel); return }
+        guard !finished, !cancelled else { completionHandler(.cancel); return }
         guard let http = response as? HTTPURLResponse else {
             finish(.failure(DownloadError.message("The server returned an unreadable response.")))
             completionHandler(.cancel)
@@ -182,6 +230,12 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
                 report(); completionHandler(.allow); return
             }
         }
+        if (http.statusCode == 200 || http.statusCode == 206),
+           (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() != "identity" {
+            finish(.failure(DownloadError.message("The server changed the file encoding. Choose a different source.")))
+            completionHandler(.cancel)
+            return
+        }
         switch http.statusCode {
         case 206:
             if let tag = resumeTag, http.value(forHTTPHeaderField: "ETag") != tag {
@@ -196,6 +250,7 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
                 return
             }
             expectedTotal = range.total
+            responseLimit = range.end + 1
             guard openHandle(offset: startOffset) else { completionHandler(.cancel); return }
             saveValidator(http)
             report()
@@ -212,7 +267,10 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             report()
             completionHandler(.allow)
         case 416:
-            if let total = Self.total(from: http), total > 0, fileSize() >= total {
+            let tag = http.value(forHTTPHeaderField: "ETag")
+            if let total = Self.unsatisfiedRangeLength(http.value(forHTTPHeaderField: "Content-Range")),
+               total > 0, startOffset >= total, fileSize() == startOffset,
+               resumeTag == nil || tag == nil || tag == resumeTag {
                 expectedTotal = total
                 finish(.success(()))
             } else {
@@ -225,6 +283,7 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
                 failure.retryAfter = delay
                 if let slotDirectory, let key = MediaCooldown.hostKey(http.url ?? url) {
                     MediaCooldown.record(in: slotDirectory, key: key, seconds: delay)
+                    MediaCooldown.record(in: slotDirectory, key: "download-queue", seconds: delay)
                 }
             }
             finish(.failure(failure))
@@ -233,10 +292,14 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !finished, let handle else { return }
+        guard !finished, !cancelled, let handle else { return }
         do {
             if range != nil, let expectedTotal, Int64(data.count) > expectedTotal - received {
                 finish(.failure(RangeTransferError.unsupported)); return
+            }
+            if let responseLimit, Int64(data.count) > responseLimit - received {
+                finish(.failure(DownloadError.message("The server sent bytes outside the requested range.")))
+                return
             }
             try handle.write(contentsOf: data)
             received += Int64(data.count)
@@ -255,7 +318,7 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             finish(.failure(CancellationError()))
         } else if let error {
             finish(.failure(error))
-        } else if range != nil, received != expectedTotal {
+        } else if (range != nil && received != expectedTotal) || (responseLimit != nil && received != responseLimit) {
             finish(.failure(DownloadError.message("The range ended early. Resume to continue.")), responseComplete: true)
         } else {
             finish(.success(()), responseComplete: true)
@@ -323,19 +386,18 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
-    private var lastReport = Date.distantPast
-    private func report() {
-        let now = Date()
-        guard now.timeIntervalSince(lastReport) >= 0.1 || received == expectedTotal else { return }
-        lastReport = now
+    private var reports = DownloadProgressGate()
+    private func report(final: Bool = false) {
+        guard reports.admit(received: received, total: expectedTotal, final: final) else { return }
         let received = received
         let total = expectedTotal
-        Task { @MainActor in self.onProgress(received, total) }
+        Task { @MainActor [onProgress] in onProgress(received, total) }
     }
 
     private func finish(_ result: Result<Void, Error>, responseComplete: Bool = false) {
         guard !finished else { return }
         finished = true
+        if case .success = result, handle != nil { report(final: true) }
         preemption?.cancel()
         preemption = nil
         terminal = result.map { expectedTotal }
@@ -369,20 +431,26 @@ final class DownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     }
 
     private static func range(from response: HTTPURLResponse) -> (start: Int64, end: Int64, total: Int64)? {
-        guard let raw = response.value(forHTTPHeaderField: "Content-Range"), raw.hasPrefix("bytes ") else { return nil }
-        let pieces = raw.dropFirst(6).split(separator: "/")
-        guard pieces.count == 2, let total = Int64(pieces[1]), total > 0 else { return nil }
+        guard let raw = response.value(forHTTPHeaderField: "Content-Range")?.trimmingCharacters(in: .whitespaces),
+              raw.lowercased().hasPrefix("bytes ") else { return nil }
+        func number(_ digits: Substring) -> Int64? {
+            guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int64(digits)
+        }
+        let pieces = raw.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard pieces.count == 2, let total = number(pieces[1]), total > 0 else { return nil }
         let bounds = pieces[0].split(separator: "-", omittingEmptySubsequences: false)
-        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]),
+        guard bounds.count == 2, let start = number(bounds[0]), let end = number(bounds[1]),
               start >= 0, end >= start, end < total else { return nil }
         return (start, end, total)
     }
 
-    private static func total(from response: HTTPURLResponse) -> Int64? {
-        guard let value = response.value(forHTTPHeaderField: "Content-Range"),
-              let total = value.split(separator: "/").last,
-              let bytes = Int64(total.trimmingCharacters(in: .whitespaces)) else { return nil }
-        return bytes
+    static func unsatisfiedRangeLength(_ header: String?) -> Int64? {
+        guard let value = header?.trimmingCharacters(in: .whitespaces),
+              value.lowercased().hasPrefix("bytes */") else { return nil }
+        let length = value.dropFirst("bytes */".count)
+        guard !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int64(length)
     }
 }
 

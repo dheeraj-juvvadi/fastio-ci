@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import AppKit
 import Combine
@@ -17,6 +18,13 @@ struct StreamListView: View {
     var roomRelease: PartyReleaseHint? = nil
     var originalLanguage: String? = nil
     let episodeRuntime: Double?
+    /// A source chosen from the active player's side panel must still belong
+    /// to that session at selection time, including after delayed responses.
+    private let playerPanel: PlayerCatalogPresentation?
+    private let desktopSourceScale: CGFloat?
+    private let snapshotStreams: [ScoredStream]?
+    private let detailVisit: DetailSourceVisit?
+    @State private var bookmark: DetailSourceBookmark
 
     @ObservedObject private var settings = Settings.shared
     private let player = PlayerBridge.shared
@@ -27,6 +35,7 @@ struct StreamListView: View {
     @StateObject private var loader: StreamsLoader
     @State private var projection = DetailSourceProjection()
     @State private var memoryReady = false
+    @State private var pickerTimelineID: UUID?
     @State private var retryTask: Task<Void, Never>?
     @State private var startingTask: Task<Void, Never>?
     @State private var hasInteracted = false
@@ -43,6 +52,7 @@ struct StreamListView: View {
 
     @State private var startingID: String?
     @State private var warmTask: Task<Void, Never>?
+    @State private var warmingRow: String?
     @State private var autoPlayTask: Task<Void, Never>?
     @State private var discoveryTimer: Task<Void, Never>?
     @State private var discoveryElapsed = false
@@ -51,18 +61,37 @@ struct StreamListView: View {
     @State private var infoStream: ScoredStream?
     @State private var startFromBeginning = false
     @State private var autoplayCountdown: Int?
-    @State private var selectedProviderID: String?
-    @State private var showingAllStreams = false
     @State private var rememberedSource: RememberedStreamSource?
-    @State private var selectedResolution: String?
-    @State private var searchText = ""
-    @State private var showsSearch = false
+    @State private var focusRestored = false
+    @State private var restoringRow: String?
+    @FocusState private var providerFocus: DetailSourceBookmark.Focus?
     @FocusState private var focusedStream: String?
     @FocusState private var searchFocused: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.screenIsActive) private var screenIsActive
+    @Environment(\.detailContentVisible) private var detailVisible
+
+    // An embedded catalogue belongs to the player even while the browse
+    // surface is suspended. Only the Details picker follows tab visibility.
+    private var contentVisible: Bool {
+        guard let detailVisit else { return playerPanel == nil ? detailVisible : screenIsActive }
+        return detailVisible && detailVisit.active && detailVisit.target == target
+    }
+
+    private var acceptsPlayback: Bool {
+        screenIsActive && contentVisible && detailVisit?.acceptsPlayback != false
+    }
+
+    private struct Work<Input: Equatable>: Equatable {
+        let input: Input
+        let visit: ObjectIdentifier?
+    }
+
+    private func work<Input: Equatable>(_ input: Input) -> Work<Input>? {
+        contentVisible ? Work(input: input, visit: detailVisit.map { ObjectIdentifier($0) }) : nil
+    }
 
     /// `loader`: the list the page behind already holds for this same title or
     /// episode. Without one the picker asks the addons itself.
@@ -72,7 +101,9 @@ struct StreamListView: View {
          resumeRepair: ResumeRepairAttempt? = nil, sheetHeight: CGFloat = 620,
          containerWidth: CGFloat = 1440, roomRelease: PartyReleaseHint? = nil,
          originalLanguage: String? = nil, episodeRuntime: Double? = nil, loader: StreamsLoader? = nil,
-         reloadShared: (() -> Void)? = nil) {
+         reloadShared: (() -> Void)? = nil, playerPanel: PlayerCatalogPresentation? = nil,
+         desktopSourceScale: CGFloat? = nil, snapshotStreams: [ScoredStream]? = nil,
+         detailVisit: DetailSourceVisit? = nil) {
         self.item = item
         self.video = video
         self.onClose = onClose
@@ -86,6 +117,11 @@ struct StreamListView: View {
         self.roomRelease = roomRelease
         self.originalLanguage = originalLanguage
         self.episodeRuntime = episodeRuntime
+        self.playerPanel = playerPanel
+        self.desktopSourceScale = desktopSourceScale
+        self.detailVisit = detailVisit
+        _bookmark = State(initialValue: detailVisit?.bookmark ?? DetailSourceBookmark())
+        self.snapshotStreams = SnapshotHarness.isActive ? snapshotStreams : nil
         sharesLoader = loader != nil
         self.reloadShared = reloadShared
         _loader = StateObject(wrappedValue: loader ?? StreamsLoader())
@@ -104,32 +140,62 @@ struct StreamListView: View {
     }
 
     private var query: DetailSourceQuery {
-        DetailSourceQuery(target: target, version: loader.streamsVersion, selection: settings.streamSelection,
-                          displaySelection: displaySelection, provider: selectedProviderID, showAll: showingAllStreams,
-                          remembered: rememberedSource, resolution: selectedResolution, search: searchText,
-                          roomRelease: roomRelease)
+        bookmark.applyFilters(to: DetailSourceQuery(target: target, version: loader.streamsVersion,
+            selection: settings.streamSelection, displaySelection: displaySelection, remembered: rememberedSource,
+            roomRelease: roomRelease, groupByProvider: desktopSourceScale != nil || playerPanel != nil))
     }
 
     var body: some View {
-        lifecycle
-            .task(id: screenIsActive ? target : nil) { if screenIsActive { await loadPicker() } }
-            .task(id: screenIsActive ? query : nil) { if screenIsActive { await prepareRows() } }
+        pickerCommands
+            .task(id: work(target)) { if contentVisible { await loadPicker() } }
+            .task(id: work(query)) { if contentVisible { await prepareRows() } }
             .onChange(of: loader.settledTarget) { _, settled in
                 if screenIsActive, settled == target, memoryReady { finishLookup() }
             }
             .onReceive(WatchHistory.shared.$entries) { entries in
-                if screenIsActive { updateHistory(entries) }
+                if contentVisible { updateHistory(entries) }
             }
             .onChange(of: settings.streamSelection) { _, _ in cancelAutoplay() }
             .onChange(of: settings.playback.upNext) { _, _ in cancelAutoplay() }
-            .onChange(of: screenIsActive) { _, active in if !active { stopTasks() } }
+            .onChange(of: contentVisible) { _, visible in if !visible { stopTasks() } }
+            .onChange(of: acceptsPlayback) { _, active in
+                if !active {
+                    warmTask?.cancel()
+                    suspendAutoplay()
+                    focusRestored = false
+                } else if memoryReady && (discoveryElapsed || loader.settledTarget == target) {
+                    scheduleAutoPlay()
+                }
+            }
             .onDisappear(perform: stopTasks)
             .sheet(isPresented: $showingSettings) { StreamsSettingsScreen(onBack: { showingSettings = false }) }
             .sheet(item: $infoStream) { StreamInfoSheet(scored: $0) }
     }
 
+    // Embedded pickers let the owning Details or player route consume Back.
+    // A standalone sheet needs its own command handler.
+    @ViewBuilder private var pickerCommands: some View {
+        if detailVisit != nil || playerPanel != nil {
+            lifecycle
+        } else {
+            lifecycle
+                .onKeyPress(keys: [.escape], phases: .down) { _ in closePicker(); return .handled }
+                .onExitCommand(perform: closePicker)
+        }
+    }
+
     private var lifecycle: some View {
         panelBody
+            .task(id: focusDestination) { await restorePickerFocus() }
+            .onChange(of: focusedStream) { _, id in
+                if acceptsPlayback, let id { bookmark.focus = .stream(id) }
+            }
+            .onChange(of: searchFocused) { _, focused in
+                if acceptsPlayback, focused { bookmark.focus = .search }
+            }
+            .onChange(of: providerFocus) { _, focus in
+                if acceptsPlayback, let focus { bookmark.focus = focus }
+            }
             .background {
                 if screenIsActive {
                     // Ignore frame and telemetry publishes. Only these two
@@ -147,21 +213,257 @@ struct StreamListView: View {
                 }
             }
             .simultaneousGesture(TapGesture().onEnded { cancelAutoplay() })
-            .onKeyPress(.escape) { closePicker(); return .handled }
             .onKeyPress { _ in cancelAutoplay(); return .ignored }
-            .onExitCommand(perform: closePicker)
+    }
+
+    private var focusDestination: DetailSourceBookmark.Focus? {
+        guard detailVisit != nil, acceptsPlayback, !focusRestored, !showingSettings, infoStream == nil,
+              desktopSourceScale != nil || showsRows else { return nil }
+        let settled = loader.settledTarget == target && (loader.streams.isEmpty || projection.request == query)
+        return bookmark.restoredFocus(in: projection, settled: settled, desktop: desktopSourceScale != nil)
+    }
+
+    private func restorePickerFocus() async {
+        guard let destination = focusDestination else { return }
+        if case .stream = destination, desktopSourceScale == nil { rowBudget = .max }
+        await BrowseMount.afterLayout()
+        guard !Task.isCancelled, focusDestination == destination else { return }
+        switch destination {
+        case .search: searchFocused = true
+        case .provider, .resolution: providerFocus = destination
+        case .stream(let id):
+            restoringRow = id
+            focusedStream = id
+        }
+        focusRestored = true
     }
 
     private func stopTasks() {
+        focusRestored = false
+        if let pickerTimelineID {
+            player.dismissPickerTimeline(pickerTimelineID)
+            self.pickerTimelineID = nil
+        }
         if !sharesLoader { loader.cancelPending() }
         warmTask?.cancel()
         retryTask?.cancel()
         startingTask?.cancel()
         if startingID != nil { startingID = nil }
-        cancelAutoplay()
+        suspendAutoplay()
     }
 
-    private var panelBody: some View {
+    @ViewBuilder private var panelBody: some View {
+        if let playerPanel {
+            playbackSources(playerPanel)
+        } else if let desktopSourceScale {
+            desktopSources(desktopSourceScale)
+        } else {
+            detailsSources
+        }
+    }
+
+    /// Both presentations use the same source request, preference projection
+    /// and selection path. The player never warms a hovered alternative or
+    /// automatically changes source while the viewer is choosing.
+    private func playbackSources(_ panel: PlayerCatalogPresentation) -> some View {
+        let scale = NuvioDesktop.scale(width: 1_600, height: sheetHeight)
+        let rows = projection.streams
+        return VStack(alignment: .leading, spacing: 16 * scale) {
+            PlayerPanelHeader(text: panel.selection == nil ? "Sources" : "Streams",
+                              scale: scale, close: { panel.close() })
+            HStack(spacing: 12 * scale) {
+                if panel.selection != nil {
+                    Button { panel.back() } label: { Image(systemName: "chevron.backward") }
+                        .buttonStyle(.plain).accessibilityLabel(NuvioText.string("Back"))
+                }
+                Text(playbackTitle).font(NuvioDesktop.font(16 * scale)).lineLimit(1).foregroundStyle(Theme.ink2)
+            }
+            HStack(spacing: 10 * scale) {
+                providerFilters(scale)
+                Button { if panel.route.current { refresh() } } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 40 * scale, height: 40 * scale)
+                }
+                .buttonStyle(.plain).disabled(loader.isLoading).accessibilityLabel(NuvioText.string("Refresh"))
+            }.fixedSize(horizontal: false, vertical: true)
+            if !showsRows {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if rows.isEmpty {
+                Text(loader.errorMessage ?? loader.emptyMessage ?? NuvioText.string("No streams found"))
+                    .foregroundStyle(Theme.ink2).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                nuvioResults(scale, inPlayer: true)
+            }
+        }
+        .padding(24 * scale)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func providerFilters(_ scale: CGFloat) -> some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12 * scale) {
+                    PlayerPanelChip(title: NuvioText.string("All"), selected: bookmark.provider == nil, scale: scale) {
+                        if bookmark.provider != nil { selectProvider(nil) }
+                    }
+                    .focused($providerFocus, equals: .provider(nil))
+                    .id(DetailSourceBookmark.Focus.provider(nil))
+                    ForEach(allProviderGroups) { group in
+                        PlayerPanelChip(title: group.name, selected: bookmark.provider == group.id, scale: scale) {
+                            if bookmark.provider != group.id { selectProvider(group.id) }
+                        }
+                        .focused($providerFocus, equals: .provider(group.id))
+                        .id(DetailSourceBookmark.Focus.provider(group.id))
+                    }
+                }
+                .padding(.vertical, 4 * scale)
+            }
+            .onChange(of: providerFocus) { _, focus in
+                if let focus { reader.scrollTo(focus) }
+            }
+        }
+        .frame(height: 48 * scale)
+    }
+
+    private func desktopSources(_ scale: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 12 * scale) {
+            desktopSourceHeader(scale)
+            providerFilters(scale)
+            if bookmark.showsSearch {
+                TextField("Find a source", text: $bookmark.search)
+                    .textFieldStyle(.roundedBorder)
+                    .font(NuvioDesktop.font(14 * scale))
+                    .focused($searchFocused)
+                    .onSubmit { focusedStream = visibleStreams.first?.id }
+            }
+            resumeBanner
+            nuvioResults(scale, inPlayer: false)
+        }
+        .padding(.horizontal, 20 * scale)
+        .padding(.top, 18 * scale)
+        .frame(width: containerWidth, height: sheetHeight, alignment: .topLeading)
+    }
+
+    private func desktopSourceHeader(_ scale: CGFloat) -> some View {
+        HStack(spacing: 8 * scale) {
+            Text(NuvioText.string("Sources"))
+                .font(NuvioDesktop.font(22 * scale, .semibold)).foregroundStyle(Theme.ink)
+                .lineLimit(1).minimumScaleFactor(0.75).accessibilityAddTraits(.isHeader)
+            if loader.isLoading || loader.pendingPlugins > 0 { FLoader() }
+            Spacer(minLength: 0)
+            Droplet(icon: "magnifyingglass", size: 36 * scale, isOn: bookmark.showsSearch,
+                    accessibilityTitle: "Find a source") {
+                cancelAutoplay()
+                bookmark.showsSearch.toggle()
+                if bookmark.showsSearch { searchFocused = true }
+                else { bookmark.search = "" }
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            Droplet(icon: "arrow.clockwise", size: 36 * scale, accessibilityTitle: "Refresh sources", action: refresh)
+                .disabled(loader.isLoading)
+            Menu {
+                Button("Source settings") { cancelAutoplay(); showingSettings = true }
+                Divider()
+                ForEach(["All resolutions", "2160p", "1080p", "720p"], id: \.self) { label in
+                    let quality: String? = label == "All resolutions" ? nil : label
+                    Button {
+                        cancelAutoplay()
+                        bookmark.resolution = quality
+                    } label: {
+                        if bookmark.resolution == quality { Label(label, systemImage: "checkmark") }
+                        else { Text(label) }
+                    }
+                }
+                Divider()
+                Button("Clear filters", action: clearFilters)
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .frame(width: 36 * scale, height: 36 * scale).contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            .accessibilityLabel("Source filters and settings")
+        }
+        .frame(height: 40 * scale)
+    }
+
+    private func nuvioResults(_ scale: CGFloat, inPlayer: Bool) -> some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12 * scale) {
+                    if !inPlayer { statusBanner }
+                    if !showsRows {
+                        desktopLoading(scale)
+                    } else if loader.streams.isEmpty {
+                        emptySources
+                    } else if projection.streams.isEmpty {
+                        Text(NuvioText.string("No streams found"))
+                            .font(NuvioDesktop.font(15 * scale)).foregroundStyle(Theme.ink2)
+                        Button(NuvioText.string("Clear filters"), action: clearFilters)
+                    } else {
+                        ForEach(projection.streams) { row in
+                            nuvioCard(row, scale: scale, inPlayer: inPlayer)
+                                .id(row.id)
+                        }
+                    }
+                    if hiddenStreamCount > 0 && !bookmark.showAll {
+                        Button(NuvioText.string("Show all")) { cancelAutoplay(); bookmark.showAll = true }
+                    }
+                    if !inPlayer && !loader.streams.isEmpty { addonErrors }
+                }
+                .padding(.bottom, 16 * scale)
+                .nuvioStickScrollTarget()
+            }
+            .modifier(DetailSourceScroll(memory: detailVisit?.bookmark.scroll, active: acceptsPlayback))
+            .onChange(of: focusedStream) { _, id in
+                if let id, id != restoringRow { reader.scrollTo(id) }
+                restoringRow = nil
+            }
+        }
+    }
+
+    private func nuvioCard(_ row: ScoredStream, scale: CGFloat, inPlayer: Bool) -> some View {
+        let info = { cancelAutoplay(); infoStream = row }
+        return NuvioSourceCard(scored: row, scale: scale, isStarting: startingID == row.id,
+                               onSelect: { play(row) }, focus: $focusedStream,
+                               onMove: { moveFocus($0, from: row) }, onInfo: info) {
+            if inPlayer {
+                Button(action: info) {
+                    Image(systemName: "info.circle").frame(width: 32 * scale, height: 32 * scale)
+                }
+                .buttonStyle(.plain).accessibilityLabel("Stream info")
+            } else {
+                streamMenu(row, providers: allProviderGroups)
+            }
+        }
+        .contextMenu {
+            if inPlayer { Button("Stream info", action: info) }
+            else { streamActions(row, providers: allProviderGroups) }
+        }
+        .onHomeHover { hot in
+            // A stationary pointer on a newly mounted card must not cancel
+            // a pending automatic selection. The player panel never warms.
+            guard !inPlayer, !hot || explicitSelection || userPickedStream || pickerAutoplay.autoplayMode == .manual
+            else { return }
+            scheduleWarm(row, hot: hot)
+        }
+    }
+
+    private func desktopLoading(_ scale: CGFloat) -> some View {
+        ForEach(0..<4, id: \.self) { index in
+            VStack(alignment: .leading, spacing: 10 * scale) {
+                if loader.pendingAddonNames.indices.contains(index) {
+                    Text(loader.pendingAddonNames[index]).font(NuvioDesktop.font(14 * scale)).foregroundStyle(Theme.ink2)
+                } else { placeholderBar(68 * scale) }
+                placeholderBar()
+                placeholderBar(120 * scale)
+            }
+            .padding(16 * scale)
+            .frame(maxWidth: .infinity, minHeight: 100 * scale, alignment: .leading)
+            .background(Theme.backgroundCard, in: RoundedRectangle(cornerRadius: 12 * scale))
+            .accessibilityElement(children: .ignore).accessibilityLabel("Loading sources")
+        }
+    }
+
+    private var detailsSources: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .padding(.horizontal, 22)
@@ -211,7 +513,9 @@ struct StreamListView: View {
             if rowBudget == 0 { rowBudget = 1 }
             if memoryReady && (discoveryElapsed || loader.settledTarget == target) { scheduleAutoPlay() }
         }
-        guard rowBudget != .max else { return }
+        // The desktop rows are mounted lazily and construct no per-row
+        // platform popups. They can be interactive on the first layout.
+        guard playerPanel == nil, desktopSourceScale == nil, rowBudget != .max else { return }
         // Real rows and their stand-ins share one 48 pt slot. Give the best
         // match and each small pair of native menus separate layout turns.
         let limit = min(Self.stagedRowCount, projection.visible.count) + 1
@@ -232,24 +536,35 @@ struct StreamListView: View {
     }
 
     private func loadPicker() async {
-        guard screenIsActive, !SnapshotHarness.isActive else { return }
+        guard contentVisible else { return }
         updateHistory(WatchHistory.shared.entries)
+        if SnapshotHarness.isActive {
+            if let snapshotStreams { loader.presentSnapshot(snapshotStreams, target: target) }
+            return
+        }
         let request = target
         if memoryReady { memoryReady = false }
         if !sharesLoader {
-            _ = player.beginTimeline(playbackKey: WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode))
+            let key = WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode)
+            pickerTimelineID = player.beginPickerTimeline(playbackKey: key)
         }
         let initial = initialStartFromBeginning ?? !settings.playback.alwaysResume
         if !hasInteracted && startFromBeginning != initial { startFromBeginning = initial }
+        // Standalone pickers own discovery. Start it while the memory actor
+        // reads the profile, but keep autoplay gated on memoryReady. Shared
+        // Details loaders remain exclusively owned by the page.
+        let ownedLoader = loader, media = item, episode = video, shared = sharesLoader
+        async let discovery: Void = Self.loadSources(ownedLoader, item: media, video: episode,
+                                                     shared: shared, profile: request.profile)
         let saved: RememberedStreamSource?
         if let profileID = request.profile {
             saved = await StreamSourceMemory.shared.selectedSource(itemID: item.id, mediaType: item.type.rawValue, profileID: profileID)
         } else { saved = nil }
-        guard !Task.isCancelled, request == target else { return }
+        guard !Task.isCancelled, contentVisible, request == target else { return }
         if rememberedSource != saved { rememberedSource = saved }
         memoryReady = true
         let wait = settings.streamSelection.discoveryWait
-        if wait >= 0, !userPickedStream, pickerAutoplay.autoplayMode != .manual, !explicitSelection,
+        if screenIsActive, wait >= 0, !userPickedStream, pickerAutoplay.autoplayMode != .manual, !explicitSelection,
            !choosingReplacement, roomRelease == nil {
             discoveryTimer = Task {
                 do { try await Task.sleep(for: .seconds(wait)) } catch { return }
@@ -263,11 +578,17 @@ struct StreamListView: View {
             // completion signal covers both "already ready" and late results.
             if loader.settledTarget == request { finishLookup() }
         } else {
-            await loader.load(item: item, video: video, settings: settings)
-            guard !Task.isCancelled, request == target else { return }
+            await discovery
+            guard !Task.isCancelled, contentVisible, request == target else { return }
             player.streamsReady(playbackKey: WatchHistory.key(itemID: item.id, season: video?.season, episode: video?.episode))
             finishLookup()
         }
+    }
+
+    @MainActor private static func loadSources(_ loader: StreamsLoader, item: MediaItem, video: Video?,
+                                               shared: Bool, profile: UUID?) async {
+        guard !shared, !Task.isCancelled, Settings.shared.activeProfileID == profile else { return }
+        await loader.load(item: item, video: video, settings: Settings.shared)
     }
 
     private func finishLookup() {
@@ -275,7 +596,7 @@ struct StreamListView: View {
         scheduleAutoPlay()
     }
 
-    private var pickerWidth: CGFloat { Self.width(in: containerWidth) }
+    private var pickerWidth: CGFloat { playerPanel == nil ? Self.width(in: containerWidth) : containerWidth }
 
     static func width(in container: CGFloat) -> CGFloat { DetailLayout.pickerWidth(in: container) }
 
@@ -320,17 +641,17 @@ struct StreamListView: View {
                     }
                 }
             }
-            if showsSearch && !loader.streams.isEmpty {
+            if bookmark.showsSearch && !loader.streams.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Theme.ink3)
-                    TextField("Find a source", text: $searchText)
+                    TextField("Find a source", text: $bookmark.search)
                         .textFieldStyle(.plain)
                         .font(FFont.body)
                         .focused($searchFocused)
                         .onSubmit { focusedStream = visibleStreams.first?.id }
-                    if !searchText.isEmpty {
+                    if !bookmark.search.isEmpty {
                         Droplet(icon: "xmark", size: 32, accessibilityTitle: "Clear source search") {
-                            searchText = ""
+                            bookmark.search = ""
                         }
                     }
                 }
@@ -347,9 +668,9 @@ struct StreamListView: View {
             if !loader.streams.isEmpty {
                 Droplet(icon: "magnifyingglass", size: 32, accessibilityTitle: "Find a source") {
                     cancelAutoplay()
-                    showsSearch.toggle()
-                    if showsSearch { searchFocused = true }
-                    else if !searchText.isEmpty { searchText = "" }
+                    bookmark.showsSearch.toggle()
+                    if bookmark.showsSearch { searchFocused = true }
+                    else if !bookmark.search.isEmpty { bookmark.search = "" }
                 }
                 .keyboardShortcut("f", modifiers: .command)
             }
@@ -456,8 +777,10 @@ struct StreamListView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
             }
+            .modifier(DetailSourceScroll(memory: detailVisit?.bookmark.scroll, active: acceptsPlayback))
             .onChange(of: focusedStream) { _, streamID in
-                if let streamID { proxy.scrollTo(streamID, anchor: .center) }
+                if let streamID, streamID != restoringRow { proxy.scrollTo(streamID, anchor: .center) }
+                restoringRow = nil
             }
         }
     }
@@ -628,10 +951,10 @@ struct StreamListView: View {
                 Spacer(minLength: 0)
                 PillButton(title: "Show all", height: 32) {
                     cancelAutoplay()
-                    selectedProviderID = nil
-                    selectedResolution = nil
-                    searchText = ""
-                    showingAllStreams = true
+                    bookmark.provider = nil
+                    bookmark.resolution = nil
+                    bookmark.search = ""
+                    bookmark.showAll = true
                 }
             }
             .padding(.horizontal, 22)
@@ -672,7 +995,10 @@ struct StreamListView: View {
         cancelAutoplay()
         let destination = min(max(0, index + delta), streams.count - 1)
         if rowBudget != .max { rowBudget = .max }
-        if focusedStream != streams[destination].id { focusedStream = streams[destination].id }
+        if focusedStream != streams[destination].id {
+            focusedStream = streams[destination].id
+            if desktopSourceScale != nil, playerPanel == nil { scheduleWarm(streams[destination], hot: true) }
+        }
     }
 
     private func closePicker() {
@@ -682,7 +1008,7 @@ struct StreamListView: View {
     }
 
     private func displayedGroups(for streams: [ScoredStream]) -> [StreamProviderGroup] {
-        StreamSelectionProjection.groups(streams, selection: displaySelection, showAll: showingAllStreams)
+        StreamSelectionProjection.groups(streams, selection: displaySelection, showAll: bookmark.showAll)
     }
 
     private var displaySelection: StreamSelectionSettings {
@@ -710,8 +1036,8 @@ struct StreamListView: View {
                     HStack { Spacer(); instantFilter }
                 }
             }
-            if selectedProviderID != nil {
-                PillButton(title: allProviderGroups.first(where: { $0.id == selectedProviderID })?.name ?? "Selected addon",
+            if bookmark.provider != nil {
+                PillButton(title: allProviderGroups.first(where: { $0.id == bookmark.provider })?.name ?? "Selected addon",
                            icon: "xmark", height: 32) { selectProvider(nil) }
             }
         }
@@ -720,16 +1046,18 @@ struct StreamListView: View {
     private var resolutionFilters: some View {
         let counts = projection.counts
         return HStack(spacing: 0) {
-            segment("All", note: "\(projection.total)", selected: selectedResolution == nil) {
+            segment("All", note: "\(projection.total)", selected: bookmark.resolution == nil) {
                 cancelAutoplay()
-                selectedResolution = nil
+                bookmark.resolution = nil
             }
+            .focused($providerFocus, equals: .resolution(nil))
             ForEach(["2160p", "1080p", "720p"], id: \.self) { quality in
                 segment(quality == "2160p" ? "4K" : quality, note: "\(counts[quality, default: 0])",
-                        selected: selectedResolution == quality) {
+                        selected: bookmark.resolution == quality) {
                     cancelAutoplay()
-                    selectedResolution = quality
+                    bookmark.resolution = quality
                 }
+                .focused($providerFocus, equals: .resolution(quality))
             }
         }
         .padding(3)
@@ -756,10 +1084,10 @@ struct StreamListView: View {
     }
 
     private var instantFilter: some View {
-        let enabled = settings.streamSelection.cachedOnly && !showingAllStreams
+        let enabled = settings.streamSelection.cachedOnly && !bookmark.showAll
         return Button {
             cancelAutoplay()
-            showingAllStreams = false
+            bookmark.showAll = false
             var selection = settings.streamSelection
             selection.cachedOnly = !enabled
             settings.streamSelection = selection
@@ -882,13 +1210,20 @@ struct StreamListView: View {
     private func selectProvider(_ providerID: String?) {
         cancelAutoplay()
         warmTask?.cancel()
-        selectedProviderID = providerID
-        showingAllStreams = false
+        bookmark.provider = providerID
+        if desktopSourceScale != nil { bookmark.focus = .provider(providerID) }
+        bookmark.showAll = false
     }
 
     private func cancelAutoplay() {
         if !hasInteracted { hasInteracted = true }
         if !userPickedStream { userPickedStream = true }
+        suspendAutoplay()
+    }
+
+    /// Switching apps is not a choice of source: stop the countdown, and let
+    /// it start again when the panel has focus.
+    private func suspendAutoplay() {
         discoveryTimer?.cancel()
         if discoveryTimer != nil { discoveryTimer = nil }
         if discoveryElapsed { discoveryElapsed = false }
@@ -898,6 +1233,7 @@ struct StreamListView: View {
     }
 
     private func refresh() {
+        guard !SnapshotHarness.isActive else { return }
         cancelAutoplay()
         warmTask?.cancel()
         if let reloadShared { reloadShared(); return }
@@ -907,11 +1243,11 @@ struct StreamListView: View {
 
     private func clearFilters() {
         cancelAutoplay()
-        selectedResolution = nil
-        selectedProviderID = nil
-        searchText = ""
+        bookmark.resolution = nil
+        bookmark.provider = nil
+        bookmark.search = ""
         // Empty search recovery should never erase the profile's exclusions.
-        if projection.hidden > 0 { showingAllStreams = true }
+        if projection.hidden > 0 { bookmark.showAll = true }
     }
 
     private func downloadURL(_ scored: ScoredStream) -> URL? {
@@ -939,7 +1275,7 @@ struct StreamListView: View {
             url: link,
             requestHeaders: scored.stream.behaviorHints?.proxyHeaders?.request ?? [:],
             infoHash: scored.stream.infoHash,
-            fileIdx: scored.stream.fileIdx,
+            fileIdx: scored.stream.debridFileIdx,
             sizeBytes: scored.stream.sizeBytes,
             itemID: item.id,
             mediaType: item.type.rawValue,
@@ -1060,42 +1396,39 @@ struct StreamListView: View {
 
     /// A5: the same pick the click will use, minted 300 ms after hover/focus.
     private func scheduleWarm(_ scored: ScoredStream, hot: Bool) {
+        guard hot || warmingRow == scored.id else { return }
         warmTask?.cancel()
+        warmingRow = hot ? scored.id : nil
         let scope = PlaybackSourceAttempt.Scope.current
-        guard screenIsActive, hot, !choosingReplacement, !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
+        guard !SnapshotHarness.isActive, acceptsPlayback, hot, !choosingReplacement, playerPanel == nil,
+              !player.isRunning, !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
         cancelAutoplay()
         if settings.playback.torrent.enabled && TorrentSource.identity(scored.stream) != nil { return }
         if scored.stream.url != nil {
             // A link row: nvp warms the exact link the click will open.
             warmTask = Task {
                 try? await Task.sleep(nanoseconds: 600_000_000)
-                guard !Task.isCancelled, PlaybackSourceAttempt.Scope.current == scope else { return }
+                guard !Task.isCancelled, acceptsPlayback, PlaybackSourceAttempt.Scope.current == scope else { return }
                 warmLink(scored)
             }
             return
         }
         guard settings.debrid.instantPlaybackLimit > 0 else { return }
-        guard let hash = scored.stream.infoHash?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !hash.isEmpty,
-              let provider = settings.makeDebridProvider() else { return }
         let season = video?.season
         let episode = video?.episode
+        guard scored.stream.availability.canStartAutomatically, !settings.playback.externalPlayerEnabled,
+              let selection = scored.stream.debridSelection(season: season, episode: episode),
+              let provider = settings.makeDebridProvider() else { return }
         let playbackKey = WatchHistory.key(itemID: item.id, season: season, episode: episode)
         warmTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            guard PlaybackSourceAttempt.Scope.current == scope, !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
-            await SpeculativeResolver.shared.prepare(
-                hash: hash,
-                fileIdx: scored.stream.fileIdx,
-                season: season,
-                episode: episode,
-                title: item.name,
-                playbackKey: playbackKey,
-                budgetKey: playbackKey,
-                sizeBytes: scored.stream.exactSizeBytes,
-                provider: provider
-            )
+            guard acceptsPlayback, PlaybackSourceAttempt.Scope.current == scope,
+                  !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
+            await SpeculativeResolver.shared.prepare(selection: selection, title: item.name,
+                playbackKey: playbackKey, budgetKey: playbackKey, startFromBeginning: startFromBeginning,
+                durationSeconds: episodeRuntime ?? DetailFormatting.runtimeMinutes(item.runtime).map { Double($0) * 60 },
+                provider: provider)
         }
     }
 
@@ -1118,7 +1451,7 @@ struct StreamListView: View {
     }
 
     private func scheduleAutoPlay() {
-        guard screenIsActive, memoryReady, projection.request == query,
+        guard acceptsPlayback, memoryReady, projection.request == query,
               autoPlayTask == nil, !explicitSelection, !choosingReplacement, roomRelease == nil,
               pickerAutoplay.canSelectSource(discoveryElapsed: discoveryElapsed,
                   loading: loader.isLoading, pendingPlugins: loader.pendingPlugins),
@@ -1140,11 +1473,11 @@ struct StreamListView: View {
         warmLink(first)
         autoPlayTask = Task {
             for remaining in (1...3).reversed() {
-                guard screenIsActive, !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
+                guard acceptsPlayback, !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
                 autoplayCountdown = remaining
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
             }
-            guard screenIsActive, !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
+            guard acceptsPlayback, !Task.isCancelled, !userPickedStream, !player.isRunning else { return }
             guard PlaybackSourceAttempt.Scope.current == scope else { return }
             let available = RejectedPlaybackSources.shared.eligible(matches, scope: scope)
             guard let next = available.first else { autoplayCountdown = nil; return }
@@ -1153,7 +1486,16 @@ struct StreamListView: View {
     }
 
     private func play(_ scored: ScoredStream, automatic: Bool = false, matches: [ScoredStream] = []) {
-        guard screenIsActive, projection.request == query, startingID == nil else { return }
+        guard !SnapshotHarness.isActive, acceptsPlayback, projection.request == query, startingID == nil,
+              detailVisit?.permitsPlayback(for: target, automatic: automatic) != false,
+              !automatic || (!explicitSelection && !choosingReplacement && roomRelease == nil) else { return }
+        if !automatic, let event = NSApp?.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        var selectedPosition = replacementPosition
+        if let panel = playerPanel {
+            guard !automatic, !panel.closing, panel.route.current, panel.route.identity.itemID == item.id else { return }
+            selectedPosition = panel.route.position(for: video, sample: player.playbackControlSample,
+                                                    profile: settings.activeProfileID)
+        }
         if !userPickedStream { userPickedStream = true }
         autoPlayTask?.cancel()
         autoplayCountdown = nil
@@ -1192,12 +1534,20 @@ struct StreamListView: View {
             PlayerBridge.shared.play(stream: scored.stream, title: playbackTitle, source: source,
                                      itemID: item.id, mediaType: item.type, poster: item.poster,
                                      season: video?.season, episode: video?.episode, videoID: video?.id, originalLanguage: originalLanguage,
+                                     displayDetails: NuvioPlaybackDetails(item: item, episode: video, provider: scored.addonName),
                                      startFromBeginning: startFromBeginning, resumeOverride: !startFromBeginning,
-                                     replacementPosition: replacementPosition,
+                                     replacementPosition: selectedPosition,
                                      resumeMatchProfile: !automatic && !startFromBeginning && roomRelease == nil && quick == nil ? profileID : nil,
                                      quickStart: quick.map { ($0.stream, playSource(for: $0)) }, startupFallback: fallback, onSourceConfirmed: remember)
         }
-        onClose?()
+        if desktopSourceScale != nil, detailVisit != nil, !settings.playback.externalPlayerEnabled,
+           scored.stream.url != nil || scored.stream.infoHash != nil {
+            // The native player covers this stage. Back from playback returns
+            // to the very same provider, row and offset. A second Back closes it.
+            bookmark.focus = .stream(scored.id)
+        } else {
+            onClose?()
+        }
         startingTask?.cancel()
         startingTask = Task {
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
@@ -1233,7 +1583,7 @@ struct StreamListView: View {
         let manifests = settings.addons
             .filter(\.enabled)
             .map(\.manifestURL)
-        return NextEpisodePlan.make(
+        return NextEpisodePlan.forPlayback(
             videos: videos, matchingID: current.id,
             season: current.season, episode: current.episode,
             item: item, manifests: manifests, otherProviders: PluginStore.shared.offersStreams(type: "series") || !MediaServerStore.shared.matches(item).isEmpty
@@ -1263,10 +1613,10 @@ struct StreamListView: View {
             matchToken: token,
             matchName: name,
             infoHash: scored.stream.infoHash,
-            fileIdx: scored.stream.fileIdx,
+            fileIdx: scored.stream.debridFileIdx,
             // Exact only: this reaches nvp as the file length.
             sizeBytes: scored.stream.exactSizeBytes,
-            durationSeconds: DetailFormatting.runtimeMinutes(item.runtime).map { Double($0) * 60 }
+            durationSeconds: episodeRuntime ?? DetailFormatting.runtimeMinutes(item.runtime).map { Double($0) * 60 }
         )
     }
 }

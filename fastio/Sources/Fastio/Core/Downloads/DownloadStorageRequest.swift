@@ -33,7 +33,9 @@ struct DownloadStorageRequest: Equatable, Sendable {
             var total: Int64 = 0
             for file in files {
                 guard !Task.isCancelled else { return nil }
-                total += file.bytes(in: folder)
+                let (next, overflow) = total.addingReportingOverflow(file.bytes(in: folder))
+                guard !overflow else { return nil }
+                total = next
             }
             return total
         }

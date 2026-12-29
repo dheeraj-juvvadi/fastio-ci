@@ -245,6 +245,7 @@ private struct GalleryPosters: View {
     let open: (MediaItem) -> Void
 
     @GestureState private var translation: CGFloat = 0
+    @Environment(\.homeScrollActivity) private var activity
     private var pitch: CGFloat { max(1, width * 0.944) }
 
     var body: some View {
@@ -283,8 +284,9 @@ private struct GalleryPosters: View {
 
     private var drag: some Gesture {
         DragGesture(minimumDistance: 5, coordinateSpace: .local)
+            .onChanged { _ in activity?.directInput() }
             .updating($translation) { event, amount, transaction in
-                guard entries.count > 1, abs(event.translation.width) > abs(event.translation.height) else { return }
+                guard !reduceMotion, entries.count > 1, abs(event.translation.width) > abs(event.translation.height) else { return }
                 transaction.animation = nil
                 let movingPastEnd = entries.count == 2
                     && ((position == 0 && event.translation.width > 0) || (position == 1 && event.translation.width < 0))
@@ -326,10 +328,14 @@ private struct GalleryWheel: NSViewRepresentable {
     let move: (Int) -> Void
 
     func makeNSView(context: Context) -> Surface { Surface() }
-    func updateNSView(_ view: Surface, context: Context) { view.move = move }
+    func updateNSView(_ view: Surface, context: Context) {
+        view.move = move
+        view.activity = context.environment.homeScrollActivity
+    }
 
     final class Surface: NSView {
         var move: ((Int) -> Void)?
+        weak var activity: HomeScrollActivity?
         private var lastScroll: TimeInterval?
         override func hitTest(_ point: NSPoint) -> NSView? {
             guard let event = NSApp.currentEvent, event.type == .scrollWheel,
@@ -338,6 +344,7 @@ private struct GalleryWheel: NSViewRepresentable {
         }
 
         override func scrollWheel(with event: NSEvent) {
+            activity?.scrollWheel(event)
             let dx = event.scrollingDeltaX
             guard abs(dx) > abs(event.scrollingDeltaY), !event.modifierFlags.contains(.control) else {
                 super.scrollWheel(with: event)

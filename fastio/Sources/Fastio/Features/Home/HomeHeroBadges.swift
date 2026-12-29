@@ -16,14 +16,11 @@ struct HomeHeroBadges: View {
         // a studio mark there overlapped title logos (v3 QA, 2026-10-23).
         HStack(spacing: 12) {
             if let raw = studio?.logoPath, let url = URL(string: raw) {
-                AsyncImage(url: url) { phase in
-                    if let image = phase.image {
-                        image.resizable().scaledToFit()
-                            .grayscale(1).colorInvert()
-                            .blendMode(.screen)
-                            .opacity(0.22)
-                    }
-                }
+                CachedImage(url: url, contentMode: .fit, targetSize: CGSize(width: 64, height: 18),
+                            placeholder: { Color.clear }, failure: { Color.clear })
+                .grayscale(1).colorInvert()
+                .blendMode(.screen)
+                .opacity(0.22)
                 .frame(maxWidth: 64, maxHeight: 18)
                 .accessibilityLabel(studio?.name ?? "")
             }

@@ -79,6 +79,13 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/fastio-build.log"
       - name: Build the playback helper for integration tests
         run: cargo build --locked --release --manifest-path player/Cargo.toml
+      - name: Upload macOS arm64 nvp binary for headless benchmarking
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvp-macos-arm64
+          path: player/target/release/nvp
+          retention-days: 1
+          if-no-files-found: error
       - name: Make a local video fixture
         run: |
           movie="$RUNNER_TEMP/synthetic.mp4"

@@ -13,7 +13,7 @@ struct RollingNumber: View {
     var weight: JBSWeight = .regular
     var duration: Double = 0.6
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
     @State private var mounted = false
 
     private struct Cell: Identifiable {
@@ -33,27 +33,28 @@ struct RollingNumber: View {
     }
 
     private var spring: Animation? {
-        reduceMotion ? nil : .spring(duration: max(0.01, min(duration, 60)), bounce: 0.18)
+        motion.movement(.spring(duration: max(0.01, min(duration, 60)), bounce: 0.18))
     }
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(cells) { cell in
                 Group {
-                    if let digit = cell.digit {
+                    if motion.allowsMotion, let digit = cell.digit {
                         DigitWheel(digit: digit, value: value, rollIn: mounted,
                                    size: size, weight: weight, spring: spring)
                     } else {
-                        Text(String(cell.char)).jbs(size, weight)
+                        Text(String(cell.char)).jbs(size, weight).monospacedDigit()
+                            .frame(height: (size * 1.5).rounded())
                     }
                 }
-                .transition(.opacity.animation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.18)))
+                .transition(motion.allowsMotion ? .opacity.animation(motion.fade(0.18)) : .identity)
             }
         }
         .animation(spring, value: text.count)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text)
-        .onAppear { mounted = true }
+        .onChange(of: motion.allowsMotion, initial: true) { _, enabled in mounted = enabled }
     }
 }
 

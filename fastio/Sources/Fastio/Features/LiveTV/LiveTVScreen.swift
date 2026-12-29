@@ -35,8 +35,9 @@ struct LiveTVScreen: View {
     private(set) var previous: IPTVChannel?
 
     private var observation: NSKeyValueObservation?
-    private var failureObserver: NSObjectProtocol?
+    private var failureObserver: AnyCancellable?
     private var otherPlayback: AnyCancellable?
+    private var registered = false
 
     func tune(_ channel: IPTVChannel) {
         let leaving = playback?.channel
@@ -50,27 +51,50 @@ struct LiveTVScreen: View {
                 Task { @MainActor [weak self] in self?.itemStatusChanged(item) }
             }
         }
-        failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
-            object: item, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.markFailed(item) }
+        failureObserver = NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            .sink { [weak self, weak item] _ in
+                Task { @MainActor [weak self, weak item] in
+                    if let item { self?.markFailed(item) }
+                }
             }
-        ForYouHost.shared.livePlayback(self, active: true)
+        if !registered {
+            registered = true
+            ForYouHost.shared.livePlayback(self, active: true)
+        }
         player.play()
     }
 
     /// Shows `channel` as playing with an empty player: no network, no
     /// playback registration. SnapshotHarness and tests only.
     func showPreview(_ channel: IPTVChannel, previous: IPTVChannel? = nil) {
-        releasePlayer()
+        stop()
         self.previous = previous
         playback = Playback(player: AVPlayer(), channel: channel, ready: true)
     }
 
     func stop(retiringPlayer: Bool = false) {
+        previous = nil
         guard playback != nil else { return }
         releasePlayer(retiringPlayer: retiringPlayer)
         playback = nil
-        ForYouHost.shared.livePlayback(self, active: false)
+        if registered {
+            registered = false
+            ForYouHost.shared.livePlayback(self, active: false)
+        }
+    }
+
+    /// A refresh may remove a channel or rotate its stream URL while
+    /// retaining the same favourite ID. Never retune a retired address.
+    func reconcile(with index: IPTVChannelIndex) {
+        guard let current = playback else { previous = nil; return }
+        guard let channel = index.channel(id: current.channel.id), channel.url == current.channel.url else {
+            stop(retiringPlayer: true)
+            return
+        }
+        let prior = previous.flatMap { index.channel(id: $0.id) }
+        guard channel != current.channel || prior != previous else { return }
+        previous = prior
+        playback = Playback(player: current.player, channel: channel, ready: current.ready, failed: current.failed)
     }
 
     func observeOtherPlayback(_ activity: Published<PlaybackState>.Publisher) {
@@ -99,7 +123,6 @@ struct LiveTVScreen: View {
     }
 
     private func releasePlayer(retiringPlayer: Bool = false) {
-        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
         failureObserver = nil
         observation?.invalidate()
         observation = nil
@@ -178,21 +201,27 @@ struct LiveTVScreen: View {
     /// A visible, non-key window still needs a moving guide. Only suspend
     /// the clock, leaving playback and the mounted scroll position intact.
     func activeInterval(hasGuide: Bool, cadence: TimeInterval) -> TimeInterval? {
-        guard hasGuide, !isFixed, !isSuspended() else { return nil }
+        guard hasGuide, cadence.isFinite, cadence > 0, !isFixed, !isSuspended() else { return nil }
         return cadence
     }
 
     func run(interval: TimeInterval) async {
-        guard !Task.isCancelled, !isFixed, !isSuspended() else { return }
+        await run(interval: interval) { _ in }
+    }
+
+    func run(interval: TimeInterval, tick: @MainActor (Date) async -> Void) async {
+        guard !Task.isCancelled, interval.isFinite, interval > 0, !isFixed, !isSuspended() else { return }
         let start = Date()
         if (start.timeIntervalSinceReferenceDate / interval).rounded(.down)
             != (date.timeIntervalSinceReferenceDate / interval).rounded(.down) { date = start }
-        while !Task.isCancelled {
+        await tick(start)
+        while !Task.isCancelled && !isSuspended() {
             let elapsed = Date().timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: interval)
             do { try await Task.sleep(for: .seconds(interval - elapsed)) }
             catch { return }
             guard !Task.isCancelled, !isSuspended() else { return }
             date = Date()
+            await tick(date)
         }
     }
 }
@@ -273,13 +302,13 @@ private struct VisibleLiveTV: View {
 
     var body: some View {
         let _ = probe?.evaluated(stage.rawValue)
-        let interval = clock.activeInterval(hasGuide: !store.guide.schedules.isEmpty, cadence: probe?.guideInterval ?? 60)
+        let interval = clock.activeInterval(hasGuide: store.usesGuideClock, cadence: probe?.guideInterval ?? 60)
         // Keep the lifecycle modifiers on one concrete view, independent of
         // the layout types for the source controls, status and listings.
         page
         .task {
             for next in LiveTVStage.allCases.dropFirst() {
-                await nextLayoutTurn()
+                await BrowseMount.afterLayout()
                 guard !Task.isCancelled else { return }
                 if next == .header {
                     playback.observeOtherPlayback(playbackActivity ?? PlayerBridge.shared.$state)
@@ -288,7 +317,11 @@ private struct VisibleLiveTV: View {
             }
         }
         .task(id: interval) {
-            if let interval { await clock.run(interval: interval) }
+            if let interval {
+                await clock.run(interval: interval) { now in
+                    if !SnapshotHarness.isActive { await store.maintainGuide(at: now) }
+                }
+            }
         }
         .task(id: Request(selected: store.document.selected, revision: revision)) {
             guard !SnapshotHarness.isActive else { return }
@@ -305,6 +338,14 @@ private struct VisibleLiveTV: View {
             playback.stop(retiringPlayer: true)
             guideTask?.cancel()
         }
+        .onChange(of: store.channelIndex.id) { _, _ in
+            let index = store.channelIndex
+            playback.reconcile(with: index)
+            if !filters.group.isEmpty, index.groupPosition(filters.group) == nil, !store.awaitingLineup {
+                filters.group = ""
+            }
+            if let result = filters.result, result.request.lineup != index.id { filters.invalidate() }
+        }
         .onDisappear {
             playback.stopObservingOtherPlayback()
             playback.stop(retiringPlayer: true)
@@ -312,14 +353,6 @@ private struct VisibleLiveTV: View {
             store.cancelLoads()
             let rows = filters
             store.retireLargeLineup { [weak rows] in rows?.invalidate() }
-        }
-    }
-
-    private func nextLayoutTurn() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue,
-                                                              false, .max) { _, _ in continuation.resume() }
-            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         }
     }
 
@@ -443,7 +476,7 @@ private struct LiveTVListings: View {
                        isFavorite: marks.contains(playing.id),
                        guideLoading: store.guideLoading, clock: clock, pictureLayout: picture,
                        toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } },
-                       tune: { channel in PlayerBridge.shared.stop(); playback.tune(channel) })
+                       tune: { tune($0) })
         } else {
             LiveTVIdlePicture(layout: picture)
         }
@@ -455,11 +488,17 @@ private struct LiveTVListings: View {
             LiveTVFilteredGuide(index: index, guide: store.guide, favorites: marks, playingID: playing?.id,
                                 clock: clock, probe: probe, rowLimit: stage == .rows ? .max : stage == .firstRows ? 4 : 0,
                                 filters: filters, loading: store.awaitingLineup, hasError: store.error != nil,
-                                play: { channel in PlayerBridge.shared.stop(); playback.tune(channel) },
+                                play: { tune($0) },
                                 toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } })
         } else {
             Spacer(minLength: 0)
         }
+    }
+
+    private func tune(_ channel: IPTVChannel) {
+        guard store.isCurrent(channel) else { return }
+        PlayerBridge.shared.stop()
+        playback.tune(channel)
     }
 
     private func apply(_ operation: () throws -> Void) { do { try operation() } catch { problem = error.localizedDescription } }
@@ -854,6 +893,7 @@ private struct LiveTVFilteredGuide: View {
                             probe: probe, rowLimit: rowLimit, state: state, resetKey: request,
                             play: play, toggleFavorite: toggleFavorite, size: size)
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .clipped()
         }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
             .task(id: scan) {
@@ -886,11 +926,11 @@ private struct LiveTVGuideGrid: View {
     var body: some View {
         let now = clock.date
         let window = LiveTVGuideWindow(now: now, shift: shift)
-        let column: CGFloat = width < 760 ? 176 : 248
+        let column = min(width, width < 760 ? 176 : 248)
         let timeline = max(0, width - column)
         let hasGuide = !guide.schedules.isEmpty
         let nowX = hasGuide && timeline > 0 && window.contains(now) ? window.x(now, width: timeline).rounded() : nil
-        let lineHeight = 3 + min(viewport, CGFloat(min(rows.count, rowLimit)) * Self.rowHeight)
+        let lineHeight = 3 + min(viewport, CGFloat(min(rows.count, max(0, rowLimit))) * Self.rowHeight)
         VStack(spacing: 0) {
             if hasGuide {
                 LiveTVGuideRuler(interval: window, now: now, column: column, nowX: nowX,
@@ -912,6 +952,7 @@ private struct LiveTVGuideGrid: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(verbatim: NSLocalizedString("Programme guide", comment: "Live TV guide")))
+        .onChange(of: resetKey.lineup) { _, _ in shift = 0 }
     }
 
     /// The first layout measures the ruler and reserves the final viewport.

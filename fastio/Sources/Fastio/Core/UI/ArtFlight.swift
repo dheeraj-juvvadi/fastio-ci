@@ -56,10 +56,11 @@ final class ArtFlight: ObservableObject {
 struct ArtFlightLayer: View {
     @ObservedObject private var flight = ArtFlight.shared
     @VisibleArtworkRevision private var revision
+    @Environment(\.motionPolicy) private var motion
 
     var body: some View {
         GeometryReader { proxy in
-            if let trip = flight.trip, let revision {
+            if motion.allowsMotion, let trip = flight.trip, let revision {
                 let origin = proxy.frame(in: .global).origin
                 FlyingArt(trip: trip, revision: revision,
                           from: trip.from.offsetBy(dx: -origin.x, dy: -origin.y),
@@ -70,6 +71,9 @@ struct ArtFlightLayer: View {
         }
         .onChange(of: revision) { _, _ in
             if let trip = flight.trip { flight.finish(trip.id) }
+        }
+        .onChange(of: motion.allowsMotion ? nil : flight.trip?.id, initial: true) { _, suppressed in
+            if let suppressed { flight.finish(suppressed) }
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { ArtFlight.shared.viewport = $0 }
         .allowsHitTesting(false)

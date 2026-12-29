@@ -37,71 +37,78 @@ public enum LibrarySortOption: String, Codable, CaseIterable, Sendable {
 public final class LibraryDisplaySettings: ObservableObject {
     public static let shared = LibraryDisplaySettings()
 
-    @Published public private(set) var layoutMode: LibraryLayoutMode
-    @Published public private(set) var sortOption: LibrarySortOption
+    @Published public private(set) var layoutMode: LibraryLayoutMode = .horizontal
+    @Published public private(set) var sortOption: LibrarySortOption = .default
 
-    public static var fileURL = ProfileLibraryStorage.file("library-display", profileID: nil)
-
-    private struct Stored: Codable {
-        var layoutMode: String
-        var sortOption: String
+    private let document = ProfileLibraryDocument("library-display", empty: Stored(), key: \.display)
+    var currentFile: URL { document.file }
+    var isHydrated: Bool { document.isHydrated }
+    public static var fileURL: URL {
+        get { shared.currentFile }
+        set { shared.open(newValue, migrateLegacy: false) }
     }
 
-    private init() {
-        let loaded = LibraryDisplaySettings.load()
-        layoutMode = LibraryLayoutMode(rawValue: loaded.layoutMode) ?? .horizontal
-        sortOption = LibrarySortOption(rawValue: loaded.sortOption) ?? .default
+    struct Stored: Codable, Sendable {
+        var layoutMode = LibraryLayoutMode.horizontal.rawValue
+        var sortOption = LibrarySortOption.default.rawValue
+    }
+
+    func bind(_ batch: ProfileLibraryBootstrap?) {
+        document.bind(batch)
+        apply(Stored())
+    }
+
+    @discardableResult
+    func hydrate(_ batch: ProfileLibraryBootstrap? = nil) -> Bool {
+        document.hydrate(batch, publish: apply)
     }
 
     public func syncProfile(_ profileID: UUID?, migrateLegacy: Bool) {
-        let file = ProfileLibraryStorage.file("library-display", profileID: profileID)
-        guard Self.fileURL != file else { return }
-        ProfileLibraryStorage.prepare(file, legacyName: "library-display", migrateLegacy: migrateLegacy)
-        Self.fileURL = file
-        let loaded = Self.load()
-        layoutMode = LibraryLayoutMode(rawValue: loaded.layoutMode) ?? .horizontal
-        sortOption = LibrarySortOption(rawValue: loaded.sortOption) ?? .default
+        guard let profileID else { bind(nil); return }
+        open(ProfileLibraryStorage.file("library-display", profileID: profileID), migrateLegacy: migrateLegacy)
+    }
+
+    private func open(_ file: URL, migrateLegacy: Bool) {
+        document.open(file, migrateLegacy: migrateLegacy, publish: apply)
+    }
+
+    private func apply(_ loaded: Stored) {
+        let layout = LibraryLayoutMode(rawValue: loaded.layoutMode) ?? .horizontal
+        let sort = LibrarySortOption(rawValue: loaded.sortOption) ?? .default
+        if layoutMode != layout { layoutMode = layout }
+        if sortOption != sort { sortOption = sort }
     }
 
     public func setLayoutMode(_ mode: LibraryLayoutMode) {
-        guard layoutMode != mode else { return }
+        guard hydrate(), layoutMode != mode else { return }
         layoutMode = mode
         save()
     }
 
     public func toggleLayoutMode() {
+        guard hydrate() else { return }
         setLayoutMode(layoutMode == .horizontal ? .vertical : .horizontal)
     }
 
     public func setSortOption(_ option: LibrarySortOption) {
-        guard sortOption != option else { return }
+        guard hydrate(), sortOption != option else { return }
         sortOption = option
         save()
     }
 
     private func save() {
+        guard isHydrated else { return }
         do {
-            try FileManager.default.createDirectory(at: Self.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: currentFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(Stored(layoutMode: layoutMode.rawValue, sortOption: sortOption.rawValue))
-            try data.write(to: LibraryDisplaySettings.fileURL, options: .atomic)
+            try data.write(to: currentFile, options: .atomic)
         } catch {
             print("[fastio] library display settings save failed: \(error.localizedDescription)")
         }
     }
 
-    private static func load() -> Stored {
-        guard let raw = try? Data(contentsOf: fileURL) else {
-            return Stored(layoutMode: LibraryLayoutMode.horizontal.rawValue,
-                          sortOption: LibrarySortOption.default.rawValue)
-        }
-        do { return try JSONDecoder().decode(Stored.self, from: raw) }
-        catch {
-            ProfileLibraryStorage.preserveUnreadable(fileURL)
-            return Stored(layoutMode: LibraryLayoutMode.horizontal.rawValue, sortOption: LibrarySortOption.default.rawValue)
-        }
-    }
 }
 
 // MARK: - Sort availability (source `availableLibrarySortOptions` / `effective…`)

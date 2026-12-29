@@ -23,9 +23,18 @@ enum SnapshotSpotlightFixture: String, Sendable {
         }
     }()
 
+    /// These modes are only reachable with a private, seeded snapshot.
+    /// Distinct identities ensure adjacent rows never share a decoded request.
+    private static let scrollFeed: String? = {
+        let environment = ProcessInfo.processInfo.environment
+        guard fullCatalogRequested, environment["FASTIO_SNAPSHOT_SCROLL_PROBE"] == "deep" else { return nil }
+        return environment["FASTIO_SNAPSHOT_SCROLL_FEED"]
+    }()
+    static var extraShelves: Int { scrollFeed == "long" || scrollFeed == "mixed" ? 46 : 14 }
+
     /// A separate, deterministic provider response for populated shelf screenshots.
     /// All IDs, dates, and artwork keys belong exclusively to the offline fixture.
-    static func catalog(series: Bool) -> [MediaItem] {
+    static func catalog(series: Bool, path: String = "") -> [MediaItem] {
         let names = series
             ? ["Severance", "One Piece", "Tulsa King", "Arcane", "The Terminal List", "Panchayat",
                "Crystal Lake", "MobLand", "VisionQuest", "Carrie", "Where the Mask Ends"]
@@ -35,10 +44,14 @@ enum SnapshotSpotlightFixture: String, Sendable {
                "Guardians of the Galaxy", "Sammohanam", "Whalefall", "Eternal Sunshine of the Spotless Mind",
                "Street Fighter", "Arrival"]
         let type: MediaType = series ? .series : .movie
-        let firstID = series ? 94_000_100 : 94_000_000
+        let shelf = path.split(separator: "/").first(where: { $0.hasPrefix("scroll-") })
+        let row = shelf.flatMap { Int($0.dropFirst(7).prefix(while: \.isNumber)) } ?? 0
+        let distinct = ["mixed", "long", "unique"].contains(scrollFeed) && (1...46).contains(row)
+        let prefix = distinct ? "row-\(row)/" : ""
+        let firstID = (series ? 94_000_100 : 94_000_000) + (distinct ? 200 * row : 0)
         return names.enumerated().map { index, name in
             MediaItem(id: "tmdb:\(firstID + index)", type: type, name: name,
-                      poster: "https://art.fastio-snapshot.invalid/home-spotlight-shelf/\(type.rawValue)-\(index)/poster")
+                      poster: "https://art.fastio-snapshot.invalid/home-spotlight-shelf/\(prefix)\(type.rawValue)-\(index)/poster")
         }
     }
 
@@ -132,6 +145,16 @@ enum SnapshotSpotlightFixture: String, Sendable {
         }
         let page = RecsPage(hero: nil, rows: [], spotlights: [3, 4, 0, 5, 1, 2, 6].map { cards[$0] })
         guard let result = page.cached(in: directory, now: now), result.spotlights.count == cards.count else { return nil }
-        return result
+        guard scrollFeed == "mixed" || scrollFeed == "picks" else { return result }
+        let sample = catalog(series: false)
+        let rows = (1...9).map { row in
+            let picks = sample.enumerated().map { index, item in
+                RecsPage.Card(id: TitleID(.movie, 95_000_000 + row * 100 + index), name: item.name,
+                    poster: "https://art.fastio-snapshot.invalid/home-spotlight-shelf/pick-\(row)/movie-\(index)/poster",
+                    backdrop: nil)
+            }
+            return RecsPage.Row(id: "test-\(row)", label: "Recommended \(row)", cards: picks)
+        }
+        return RecsPage(hero: nil, rows: rows, spotlights: result.spotlights)
     }
 }

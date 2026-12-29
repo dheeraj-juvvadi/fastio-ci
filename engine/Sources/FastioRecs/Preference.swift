@@ -131,7 +131,7 @@ struct Taste {
                 $0.episode != nil && ($0.signal == .finish || $0.signal == .progress && $0.value >= 0.6)
             }, by: { Int($0.date.timeIntervalSince1970 / 86_400) })
             let binge = watchedEpisodes.values.map {
-                Set($0.map { "\($0.season ?? 0):\($0.episode ?? 0)" }).count
+                Set($0.compactMap(\.regularEpisodeKey)).count
             }.max() ?? 0
             let releaseMoments = [title.release, title.theatricalIndia, title.digitalRelease].compactMap { $0 }
             let dayOne = watches.first.map { first in
@@ -273,7 +273,9 @@ struct Taste {
         industries = industryTotals
         self.positiveCredits = positiveCredits
         eventAffinity = eventTotals.mapValues { log1p($0) }
-        let learnedClusters = Self.cluster(sorted.filter { $0.score > 0.12 || $0.comfort > 0.35 }, now: now)
+        let learnedClusters = Self.cluster(sorted.filter {
+            ($0.score > 0.12 || $0.comfort > 0.35) && !snapshot.controls.mutes($0.title)
+        }, now: now)
         clusters = learnedClusters.filter { !snapshot.controls.mutedGroups.contains($0.label) }
         lastFinished = visible.last { $0.signal == .finish || $0.signal == .rewatch }.flatMap { snapshot.titles[$0.title] }
         let occasion = visible.filter { $0.signal == .finish && Self.weekend($0.date, offset: $0.timezoneOffsetMinutes) == Self.weekend(now) }
@@ -282,7 +284,7 @@ struct Taste {
 
     static func weekend(_ date: Date, offset: Int? = nil) -> Bool {
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = offset.flatMap { TimeZone(secondsFromGMT: $0 * 60) } ?? .current
+        calendar.timeZone = Event.recordedZone(offset) ?? .current
         return calendar.isDateInWeekend(date)
     }
 
@@ -303,9 +305,7 @@ struct Taste {
                 clusters[index].mass += mass
                 if clusters[index].samples.count < 12 { clusters[index].samples.append(sample) }
             } else {
-                let title = sample.title
-                let label = title.anime ? "Anime \(title.slotGenre)" : "\(languageName(title.language)) \(title.slotGenre)"
-                clusters.append(Cluster(label: label.trimmingCharacters(in: .whitespaces), samples: [sample], mass: mass))
+                clusters.append(Cluster(label: sample.title.tasteGroup, samples: [sample], mass: mass))
             }
         }
         return clusters.sorted { $0.mass == $1.mass ? $0.representative.id < $1.representative.id : $0.mass > $1.mass }

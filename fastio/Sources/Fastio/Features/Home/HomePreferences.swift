@@ -10,6 +10,19 @@ enum ContinueWatchingSort: String, Codable, CaseIterable, Identifiable, Sendable
     var id: String { rawValue }
 }
 
+enum ContinueWatchingAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    case stream, details, detailsForUpcoming
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .stream: "Open Stream"
+        case .details: "Open Details"
+        case .detailsForUpcoming: "Details for Upcoming Only"
+        }
+    }
+    func opensDetails(unaired: Bool) -> Bool { self == .details || self == .detailsForUpcoming && unaired }
+}
+
 struct HomeShelfPreference: Codable, Hashable, Identifiable, Sendable {
     var id: String
     var enabled = true
@@ -18,7 +31,37 @@ struct HomeShelfPreference: Codable, Hashable, Identifiable, Sendable {
 }
 
 struct HomePreferences: Codable, Hashable, Sendable {
+    static let nuvioDefaults: Self = {
+        var value = HomePreferences()
+        value.showTypeCaption = true
+        value.upNextFromFurthest = true
+        value.showUnairedNextUp = true
+        return value
+    }()
+
     var showHero = true
+    var followAddons: Bool?
+    var followAddonsOrder: Bool {
+        get { followAddons ?? false }
+        set { followAddons = newValue }
+    }
+    var includePremieres: Bool?
+    var showPremieres: Bool {
+        get { includePremieres ?? true }
+        set { includePremieres = newValue }
+    }
+    var selectAction: ContinueWatchingAction?
+    var continueWatchingAction: ContinueWatchingAction {
+        get { selectAction ?? .stream }
+        set { selectAction = newValue }
+    }
+    /// Nuvio Desktop puts the mode in its poster settings document. The
+    /// Mac port keeps the optional value with the rest of this profile's Home.
+    var desktopBackground: MetaBackgroundMode?
+    var homeBackgroundMode: MetaBackgroundMode {
+        get { desktopBackground ?? .normal }
+        set { desktopBackground = newValue }
+    }
     /// Optional for compatibility with profile documents written before previews.
     var autoplayBannerTrailers: Bool?
     var playsBannerTrailers: Bool {
@@ -37,6 +80,11 @@ struct HomePreferences: Codable, Hashable, Sendable {
     var showUnairedNextUp = false
     var blurNextUp = false
     var resumePrompt = false
+    var launchPrompt: Bool?
+    var showResumePromptOnLaunch: Bool {
+        get { launchPrompt ?? true }
+        set { launchPrompt = newValue }
+    }
     var dismissedEntries: [String: Date] = [:]
     var seriesMetadata: [String: MediaItem] = [:]
     /// Optional for compatibility: absent in older profiles, which keep the
@@ -87,7 +135,8 @@ struct HomePreferences: Codable, Hashable, Sendable {
     /// in a manifest is enabled but never promoted to a hero source.
     func registeringShelves(ids: [String]) -> HomePreferences {
         var next = self
-        for id in ids where !next.shelves.contains(where: { $0.id == id }) {
+        var registered = Set(shelves.map(\.id))
+        for id in ids where registered.insert(id).inserted {
             next.shelves.append(HomeShelfPreference(id: id, hero: false))
         }
         return next
@@ -135,9 +184,9 @@ func homeReleaseDate(_ value: String?) -> Date? {
 
 extension Settings {
     var home: HomePreferences {
-        get { activeProfileData.home ?? HomePreferences() }
+        get { activeProfileData.home ?? (appearance.interfaceTheme == .nuvio ? .nuvioDefaults : HomePreferences()) }
         set {
-            guard let profileID = activeProfileID else { return }
+            guard let profileID = activeProfileID, activeProfileData.home != newValue else { return }
             var profile = activeProfileData
             profile.home = newValue
             perProfile[profileID.uuidString] = profile
@@ -165,6 +214,11 @@ struct HomeShelfLayout {
         let saved = Set(preferences.shelves.map(\.id))
         let preferred = preferences.shelves.filter(\.enabled).map(\.id).filter(availableSet.contains)
         var seen = Set<String>()
-        ids = (preferred + availableIDs.filter { !saved.contains($0) }).filter { seen.insert($0).inserted }
+        let manual = (preferred + availableIDs.filter { !saved.contains($0) }).filter { seen.insert($0).inserted }
+        if preferences.followAddonsOrder {
+            let enabled = Set(manual)
+            ids = NuvioCatalogOrder.follow(addons: available.map(\.id).filter(enabled.contains),
+                                            collections: collectionIDs.filter(enabled.contains), reference: manual)
+        } else { ids = manual }
     }
 }

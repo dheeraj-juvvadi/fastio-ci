@@ -36,6 +36,7 @@ struct AppearanceSettingsScreen: View {
         SettingsPageChrome(title: "Appearance", onBack: onBack) {
             SettingsSection(title: "Theme") {
                 SettingsGroup {
+                    InterfaceThemePicker()
                     if ledger == nil {
                         themeGrid.padding(16)
                     } else {
@@ -274,19 +275,19 @@ struct SettingsPageChrome<Content: View>: View {
                 .padding(.top, inlinePage ? 0 : 32)
             }
         }
-        .frame(maxWidth: 760, maxHeight: embeddedPage ? nil : .infinity, alignment: .topLeading)
+        .frame(maxWidth: embeddedPage && Theme.isNuvio ? .infinity : 760, maxHeight: embeddedPage ? nil : .infinity, alignment: .topLeading)
         .background(embeddedPage && ledger != nil ? .clear : Theme.canvas)
         .font(FFont.body)
         .foregroundStyle(Theme.ink)
         .modifier(SettingsButtonMaterial())
-        .tint(embeddedPage && ledger != nil ? .white : Theme.ink)
+        .tint(Theme.isNuvio ? Theme.accent : embeddedPage && ledger != nil ? .white : Theme.ink)
         .toggleStyle(SettingsToggleStyle())
         .artContext(false)
         .onExitCommand { onBack?() }
     }
 
     private var sections: some View {
-        VStack(alignment: .leading, spacing: 24) { content() }
+        VStack(alignment: .leading, spacing: Theme.isNuvio ? 18 : 24) { content() }
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.settingsEmbeddedPage, embedsChildren || (embeddedPage && ledger != nil))
     }

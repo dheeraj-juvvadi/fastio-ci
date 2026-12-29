@@ -33,10 +33,11 @@ struct LiveTVChannelList: NSViewRepresentable {
     }
 
     static func visibleSlots(in rect: CGRect, count: Int) -> Range<Int> {
-        guard count > 0, rect.width > 0, rect.height > 0, rect.minY.isFinite, rect.maxY.isFinite else { return 0..<0 }
+        guard count > 0, rect.width.isFinite, rect.width > 0, rect.height > 0,
+              rect.minY.isFinite, rect.maxY.isFinite else { return 0..<0 }
         let top = min(CGFloat(count), max(0, (rect.minY / height).rounded(.down)))
         let end = min(CGFloat(count), max(top, (rect.maxY / height).rounded(.up)))
-        return Int(top)..<Int(end)
+        return (Int(exactly: top) ?? count)..<(Int(exactly: end) ?? count)
     }
 
     private final class Document: NSView {
@@ -52,6 +53,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         private var locale = Locale.current
         private var zone = TimeZone.current
         private var updating = false
+        private var viewportHeight: CGFloat = 0
         private(set) var selectedSlot: Int?
         private var attachedSlots = 0..<0
         var slots: Range<Int> { model?.isFiltering == true ? 0..<0 : attachedSlots }
@@ -184,11 +186,19 @@ struct LiveTVChannelList: NSViewRepresentable {
             }
             let clip = contentView
             let height = LiveTVChannelList.height
+            guard clip.bounds.width.isFinite, clip.bounds.height.isFinite else { discardRows(); return }
             let size = CGSize(width: clip.bounds.width, height: CGFloat(model.count) * height)
+            let resized = size.height != document.frame.height || viewportHeight != clip.bounds.height
+            viewportHeight = clip.bounds.height
             if size != document.frame.size { document.setFrameSize(size) }
-            if reset, clip.bounds.origin != .zero {
-                clip.scroll(to: .zero)
-                reflectScrolledClipView(clip)
+            if reset || resized {
+                let limit = max(0, size.height - viewportHeight)
+                let y = reset ? 0 : min(limit, max(0, clip.bounds.minY))
+                let target = CGPoint(x: 0, y: y)
+                if clip.bounds.origin != target {
+                    clip.scroll(to: target)
+                    reflectScrolledClipView(clip)
+                }
             }
             guard !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else {
                 if !visible.isEmpty { discardRows() }
@@ -264,7 +274,8 @@ struct LiveTVChannelList: NSViewRepresentable {
                 super.keyDown(with: event)
                 return
             }
-            let page = max(1, Int(contentView.bounds.height / LiveTVChannelList.height) - 1)
+            let rows = max(0, contentView.bounds.height / LiveTVChannelList.height).rounded(.down)
+            let page = max(1, min(model?.count ?? 0, Int(exactly: rows) ?? 0) - 1)
             switch event.keyCode {
             case 125: move(by: 1)
             case 126: move(by: -1)
@@ -282,7 +293,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         }
 
         override func accessibilityPerformIncrement() -> Bool {
-            guard let model, slots.upperBound < model.count else { return false }
+            guard let model, !slots.isEmpty, slots.upperBound < model.count else { return false }
             move(to: slots.upperBound)
             return true
         }
@@ -343,7 +354,9 @@ struct LiveTVChannelList: NSViewRepresentable {
                     cells = window.cells(schedule.programmes(from: window.start, to: window.end), width: timeline)
                 }
             } else { cells = [] }
-            current = cells.first { $0.isCurrent(at: model.now) }?.programme
+            // VoiceOver reports live programming even when the visible
+            // window has been shifted ahead or the timeline is collapsed.
+            current = schedule?.current(at: now)
             if schedule != nil { model.probe?.refreshed() }
         }
 
@@ -443,8 +456,9 @@ struct LiveTVChannelList: NSViewRepresentable {
             }
             guard let (play, favorite) = controls else { return }
             if configure || row?.column != next.column {
-                play.frame = CGRect(x: 0, y: 0, width: next.column - 40, height: bounds.height)
-                favorite.frame = CGRect(x: next.column - 40, y: 8, width: 28, height: 28)
+                let playWidth = max(0, next.column - 40)
+                play.frame = CGRect(x: 0, y: 0, width: playWidth, height: bounds.height)
+                favorite.frame = CGRect(x: playWidth, y: 8, width: min(28, max(0, next.column)), height: 28)
             }
             if configure || row?.favorite != next.favorite {
                 favorite.setAccessibilityValue(next.favorite ? "Favourite" : "")

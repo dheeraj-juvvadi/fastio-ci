@@ -111,7 +111,7 @@ private struct Top10Item: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .focused(rowFocus, equals: focusID)
-        .onHover { if hovering != $0 { hovering = $0 } }
+        .onHomeHover { if hovering != $0 { hovering = $0 } }
         .onKeyPress(.return) { onOpenDetails?(item); return .handled }
         .onKeyPress(.space) { (onPlay ?? onOpenDetails)?(item); return .handled }
         .contextMenu {

@@ -1,3 +1,6 @@
+import AppKit
+import Combine
+import Dispatch
 import SwiftUI
 
 // fastio — native macOS client for the Stremio addon protocol.
@@ -36,28 +39,21 @@ struct FastioApp: App {
         }
         OnboardingLaunch.shared.prepare()
         FontRegistrar.registerBundledFonts()
-        // Cache readiness is independent of account discovery. A slow discovery
-        // response must not delay warming the daemon for the first Play click.
-        Task { await NvpDaemonClient.shared.start() }
+        // Settings exports the selected profile's NVP_* variables synchronously.
+        // Start the daemon immediately after that, independent of discovery,
+        // history and library reads, or when the first window becomes visible.
+        _ = Settings.shared
+        Task.detached(priority: .userInitiated) { await NvpDaemonClient.shared.start() }
         MainActor.assumeIsolated { NotificationService.shared.installAtLaunch() }
-        // Scrobbling and tracker sync follow playback from launch, not from
-        // whenever a settings screen happens to be opened. Idempotent.
         Task { @MainActor in
             CrashReporting.shared.start()
-            DiscordPresence.shared.start()
             ControllerNavigation.shared.start()
-            TrackingSyncService.shared.start()
             ForYouHost.shared.start()
             TitleIndexWarmer.shared.start()
-            SpotlightIndexer.shared.start()
-            // Discovery once per launch; a restored account then auto-restores
-            // profiles (AppGate behaviour) instead of waiting for the button.
-            await BackendConfiguration.shared.refreshFromDiscoveryIfNeeded()
+            // Observe auth even when discovery is slow. Requests with no cached
+            // configuration already join the backend's single discovery task.
             ProfileRestore.shared.start()
-            // Episode release alerts are local (no push backend): re-book them
-            // on every launch so air-date changes land without user action.
-            await EpisodeReleaseScheduler.shared.refresh()
-            DownloadManager.shared.resumeQueue()
+            await BackendConfiguration.shared.refreshFromDiscoveryIfNeeded()
         }
     }
 
@@ -76,7 +72,7 @@ struct FastioApp: App {
                     .frame(minWidth: 1024, minHeight: 680)
                     .preferredColorScheme(.dark)
             } else {
-                AppGateView()
+                AppGateView(onInteractiveRoute: InteractiveLaunchServices.shared.routeMounted)
                     .modifier(SubtitleSyncPresentation())
                     .background(WindowChromeConfigurator())
                     .frame(minWidth: 1024, minHeight: 680)
@@ -107,5 +103,47 @@ struct FastioApp: App {
         .restorationBehavior(.disabled)
         .defaultSize(width: 460, height: 320)
         .windowResizability(.contentMinSize)
+    }
+}
+
+/// Shared across windows. Only the normal app gate has this callback, so
+/// snapshots and playback harnesses never start live services by mounting UI.
+@MainActor
+final class InteractiveLaunchServices {
+    static let shared = InteractiveLaunchServices { InteractiveLaunchServices.startLive() }
+
+    private static func startLive() {
+        DiscordPresence.shared.start()
+        SpotlightIndexer.shared.start()
+        DownloadManager.shared.resumeQueue()
+        // A fast route can beat the history read. Observe the current value
+        // and any replacement, after willSet, without retaining its array.
+        shared.historyReady = WatchHistory.shared.$entries
+            .map { _ in () }
+            .receive(on: DispatchQueue.main)
+            .filter { _ in Settings.shared.launchHistoryReady }
+            .prefix(1)
+            .sink { _ in
+                TrackingSyncService.shared.start()
+                shared.trackingStarted = true
+                Task { @MainActor in await EpisodeReleaseScheduler.shared.refresh() }
+            }
+    }
+
+    private var start: (@MainActor @Sendable () -> Void)?
+    private var historyReady: AnyCancellable?
+    private(set) var started = false
+    private(set) var trackingStarted = false
+
+    init(start: @escaping @MainActor @Sendable () -> Void) { self.start = start }
+
+    func routeMounted() {
+        guard let start else { return }
+        self.start = nil
+        // Leave the appearance transaction before starting any optional work.
+        DispatchQueue.main.async {
+            self.started = true
+            start()
+        }
     }
 }

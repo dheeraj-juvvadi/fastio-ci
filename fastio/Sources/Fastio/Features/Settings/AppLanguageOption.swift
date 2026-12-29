@@ -37,8 +37,21 @@ enum AppLanguageOption {
         LanguageOption(code: "vi", label: "Vietnamese"),
     ]
 
+    /// AppLanguage.kt at Desktop 0.1.44. The older "no" preference remains readable.
+    static let desktop: [LanguageOption] = {
+        let current = all + [
+            LanguageOption(code: "nb", label: "Norwegian"),
+            LanguageOption(code: "ta", label: "Tamil"),
+            LanguageOption(code: "uk", label: "Ukrainian"),
+            LanguageOption(code: "zh", label: "Chinese"),
+            LanguageOption(code: "zh-Hant", label: "Chinese (Traditional)")
+        ]
+        let options = Dictionary(uniqueKeysWithValues: current.map { ($0.code, $0) })
+        return (["device"] + NuvioLanguage.supported).compactMap { options[$0] }
+    }()
+
     static func label(for code: String) -> String {
         let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        return all.first { $0.code.lowercased() == normalized.lowercased() }?.label ?? "Device language"
+        return (all + desktop).first { $0.code.lowercased() == normalized.lowercased() }?.label ?? "Device language"
     }
 }

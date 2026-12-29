@@ -888,6 +888,7 @@ struct PINEntrySheet: View {
     var lockedUntil: Date? = nil
     var embedded = false
     var recoveryProfile: Profile?
+    var desktopKeypad = false
     @State private var recovering = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -934,6 +935,11 @@ struct PINEntrySheet: View {
             .frame(height: 48)
             .contentShape(Rectangle())
             .onTapGesture { pinFocused = true }
+
+            if desktopKeypad && !isLockedOut {
+                NuvioPINKeypad(digit: { if pin.count < 4 { pin += $0 } }, erase: { if !pin.isEmpty { pin.removeLast() } })
+                    .disabled(verification != nil || recovering)
+            }
 
             if let error {
                 Text(error)
@@ -984,7 +990,11 @@ struct PINEntrySheet: View {
                 ProfilePINRecoverySheet(profile: target, recovered: onCancel)
             }
         }
-        .onAppear { pin = ""; error = nil; pinFocused = true }
+        .onAppear {
+            if !pin.isEmpty { pin = "" }
+            if error != nil { error = nil }
+            if !desktopKeypad || !NuvioInputState.shared.controller { pinFocused = true }
+        }
         .onExitCommand(perform: onCancel)
         .onChange(of: lockedUntil) { _, _ in pin = "" }
         .onDisappear { verification?.cancel(); verification = nil }

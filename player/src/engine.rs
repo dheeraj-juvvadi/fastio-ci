@@ -201,6 +201,12 @@ fn mpv_caps() -> MpvCaps {
     caps
 }
 
+// Keep the warm standalone player and the CLI on the same small proxy
+// queue. The proxy already holds the history and the forward window.
+pub(crate) const PROXY_QUEUE_ARGS: [&str; 3] = [
+    "--demuxer-max-bytes=16MiB", "--demuxer-max-back-bytes=8MiB", "--cache-secs=10",
+];
+
 /// mpv arguments implementing the plan.
 pub fn mpv_args(src: &SourceColor, plan: &RenderPlan, caps: &MpvCaps) -> Vec<String> {
     let mut a = Vec::new();
@@ -208,28 +214,8 @@ pub fn mpv_args(src: &SourceColor, plan: &RenderPlan, caps: &MpvCaps) -> Vec<Str
         a.push(format!("--vo={vo}"));
     }
     a.push("--hwdec=auto-safe".into());
-    // Streaming cache: user preference (like Stremio's "cache size"), default
-    // 256 MiB RAM ceiling, up to 10 GiB. Two limits apply together, so the
-    // With the tiered proxy in front, mpv must not run a competing cache: the
-    // proxy already holds the window in RAM and the played history in the cold
-    // region. mpv gets only enough queue to ride out a socket hiccup, and no
-    // disk cache of its own — two caches writing would double the disk volume
-    // for no benefit, since the proxy's tier is the one that is bounded.
     if std::env::var("NVP_PROXY_URL").is_ok() {
-        // Enough queue to ride out a socket hiccup, sized in *time* from the
-        // rate the cache measured, so a 3 Mbps episode and a 90 Mbps remux both
-        // hold about the same number of seconds rather than the same megabytes.
-        let bps: u64 = std::env::var("NVP_RATE_BPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8_000_000);
-        // Y/D4: nvp holds the buffer (RAM 30 s + disk), so mpv gets a fixed
-        // 16 MiB forward / 8 MiB back: enough to ride a socket hiccup, and
-        // never a second copy of the buffer. Never cache-on-disk alongside nvp.
-        let _ = bps;
-        a.push("--demuxer-max-bytes=16MiB".into());
-        a.push("--demuxer-max-back-bytes=8MiB".into());
-        a.push("--cache-secs=10".into());
+        a.extend(PROXY_QUEUE_ARGS.map(String::from));
     } else {
         // footprint is *dynamic with the stream*: two knobs, whichever runs out
         // first binds. A 3 Mbps file caches ~34 MB at 90 s rather than filling
@@ -368,8 +354,17 @@ type Resolved = (SourceColor, DisplayCapability, RenderPlan);
 /// resolved plan if mpv dies before it could be applied.
 pub fn apply_late(
     sock: &str,
+    late: LatePlan,
+    publish: Option<&std::sync::Arc<Mutex<Option<Resolved>>>>,
+) {
+    apply_late_with_caps(sock, late, publish, None);
+}
+
+fn apply_late_with_caps(
+    sock: &str,
     mut late: LatePlan,
     publish: Option<&std::sync::Arc<Mutex<Option<Resolved>>>>,
+    caps: Option<MpvCaps>,
 ) {
     if let Some((s, d, p)) = resolve_late(&mut late) {
         if let Some(slot) = publish {
@@ -377,7 +372,7 @@ pub fn apply_late(
                 Some((s.clone(), d.clone(), p.clone()));
         }
         eprintln!("{}", p.explain(&s, &d));
-        let caps = mpv_caps();
+        let caps = caps.unwrap_or_else(mpv_caps);
         if let Ok(mut ctl) = crate::ipc::Ipc::connect(sock, std::time::Duration::from_secs(10)) {
             apply_plan_ipc(&mut ctl, &s, &p, &caps);
         }
@@ -387,7 +382,7 @@ pub fn apply_late(
 }
 
 fn resolve_late(late: &mut LatePlan) -> Option<(SourceColor, DisplayCapability, RenderPlan)> {
-    let (src, dur) = match late.known_src.clone() {
+    let (src, dur) = match late.known_src.take() {
         Some(s) => (s, None),
         None => match late.probe.take()?.recv() {
             Ok(Ok(info)) => (info.video, Some(info.duration_s)),
@@ -416,9 +411,10 @@ fn apply_plan_ipc(ctl: &mut crate::ipc::Ipc, src: &SourceColor, plan: &RenderPla
         }
         Output::Hdr10 { from_dolby_vision: false } => {}
         Output::Tonemap { target_nits, .. } => {
-            let _ = ctl.set("target-peak", serde_json::json!(target_nits));
+            let mut properties = Vec::with_capacity(4);
+            properties.push(("target-peak", serde_json::json!(target_nits)));
             if caps.modern {
-                let _ = ctl.set("target-colorspace-hint", serde_json::json!(false));
+                properties.push(("target-colorspace-hint", serde_json::json!(false)));
             }
             let tm = if matches!(src.hdr, HdrFormat::Hdr10Plus) && caps.modern {
                 "st2094-40"
@@ -427,12 +423,13 @@ fn apply_plan_ipc(ctl: &mut crate::ipc::Ipc, src: &SourceColor, plan: &RenderPla
             } else {
                 "hable"
             };
-            let _ = ctl.set("tone-mapping", serde_json::json!(tm));
+            properties.push(("tone-mapping", serde_json::json!(tm)));
             let compute = !matches!(
                 src.hdr,
                 HdrFormat::Hdr10Plus | HdrFormat::DolbyVision(_)
             );
-            let _ = ctl.set("hdr-compute-peak", serde_json::json!(compute));
+            properties.push(("hdr-compute-peak", serde_json::json!(compute)));
+            let _ = ctl.set_many(&properties);
         }
     }
 }
@@ -505,7 +502,8 @@ fn play_inner(
                 if let Some(late) = late.take() {
                     let sock2 = sock.clone();
                     let slot = shared.clone();
-                    std::thread::spawn(move || apply_late(&sock2, late, slot.as_ref()));
+                    let caps = c.clone();
+                    std::thread::spawn(move || apply_late_with_caps(&sock2, late, slot.as_ref(), Some(caps)));
                 }
                 let st = child.wait()?;
                 if own_socket {
@@ -670,7 +668,7 @@ fn cache_plan() -> &'static CachePlan {
         };
         let free = free_mb(&cache_root());
         if on_disk {
-            if free.map_or(false, |m| m < MIN_FREE_MB) {
+            if free.is_some_and(|m| m < MIN_FREE_MB) {
                 on_disk = false;
                 eprintln!(
                     "nvp: disk cache off, only {} MB free",
@@ -772,12 +770,20 @@ pub fn active_cache_dir() -> Option<String> {
     cache_plan().on_disk.then(cache_session_dir)
 }
 
-/// Free space in MB on the filesystem holding `dir`, via POSIX df.
+/// Space available to this user in MiB. Avoid starting a separate process
+/// for each cache check. A missing filesystem must not imply free space.
 pub(crate) fn free_mb(dir: &str) -> Option<u64> {
-    let o = Command::new("df").args(["-kP", dir]).output().ok()?;
-    let t = String::from_utf8_lossy(&o.stdout);
-    let line = t.lines().nth(1)?;
-    line.split_whitespace().nth(3)?.parse::<u64>().ok().map(|kb| kb / 1024)
+    let path = std::ffi::CString::new(dir).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and stays alive through the call.
+    // Only a successful statvfs initializes the complete output structure.
+    let fs = unsafe {
+        if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 { return None; }
+        stats.assume_init()
+    };
+    let unit = if fs.f_frsize != 0 { fs.f_frsize } else { fs.f_bsize };
+    let bytes = u128::from(fs.f_bavail) * u128::from(unit);
+    u64::try_from(bytes >> 20).ok()
 }
 
 /// Remove leftover per-pid cache dirs from runs that were killed. Numeric names
@@ -816,7 +822,39 @@ fn env_true(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::cache_key;
+    use super::*;
+
+    #[test]
+    fn late_tonemap_preserves_property_order_and_legacy_capabilities() {
+        use std::io::{BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        for modern in [false, true] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let mut ctl = crate::ipc::Ipc::from_stream(client).unwrap();
+            let mut caps = MpvCaps::unavailable();
+            caps.modern = modern;
+            let src = SourceColor::sdr_default();
+            let plan = RenderPlan { output: Output::Tonemap {
+                target_nits: 180, engine: ToneMapEngine::Gpu,
+            }, requires_tonemap: true, notes: Vec::new() };
+            let mut names = vec!["target-peak", "tone-mapping", "hdr-compute-peak"];
+            if modern { names.insert(1, "target-colorspace-hint"); }
+            for id in 1..=names.len() {
+                writeln!(server, "{}", serde_json::json!({"error":"success","request_id":id})).unwrap();
+            }
+            apply_plan_ipc(&mut ctl, &src, &plan, &caps);
+            drop(ctl);
+            let mut reader = BufReader::new(server);
+            for name in names {
+                let message = crate::ipc::read_json(&mut reader, &mut Vec::new()).unwrap().unwrap();
+                assert_eq!(message["command"][1], name);
+                if name == "tone-mapping" {
+                    assert_eq!(message["command"][2], if modern { "spline" } else { "hable" });
+                }
+            }
+            assert!(crate::ipc::read_json(&mut reader, &mut Vec::new()).unwrap().is_none());
+        }
+    }
 
     /// A cached mpv probe must be discarded when the binary changes. Any of the
     /// three identity components changing yields a different key.

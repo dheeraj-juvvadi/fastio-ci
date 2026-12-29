@@ -52,7 +52,18 @@ struct StoredAuth: Codable {
 public final class AuthStore: ObservableObject {
     public static let shared = AuthStore()
 
-    @Published public private(set) var state: AuthState = .loading
+    /// Distinguish an uninterrupted restore from sign-out and sign-in as the
+    /// same user. Token rotation and updates to a user's email keep ownership.
+    private(set) var accountRevision: UInt64 = 0
+    @Published public private(set) var state: AuthState = .loading {
+        didSet {
+            if oldValue.userId != state.userId || oldValue.isAnonymous != state.isAnonymous {
+                accountRevision &+= 1
+                accessTokenTask?.cancel()
+                accessTokenTask = nil
+            }
+        }
+    }
     @Published public private(set) var deviceLink: DeviceLinkState = .idle
     @Published public private(set) var isBusy = false
     @Published public var errorMessage: String?
@@ -196,25 +207,30 @@ public final class AuthStore: ObservableObject {
 
         // Single-flight: concurrent expiry calls share one rotation so the
         // refresh token is only consumed once.
+        let revision = accountRevision
         if let task = accessTokenTask {
-            return await task.value
+            let value = await task.value
+            return accountRevision == revision ? value : nil
         }
         let task = Task { [weak self] () -> String? in
-            guard let self else { return nil }
-            return await self.refreshAccessToken(refresh)
+            guard let self, self.accountRevision == revision else { return nil }
+            return await self.refreshAccessToken(refresh, revision: revision)
         }
         accessTokenTask = task
         let value = await task.value
+        guard accountRevision == revision else { return nil }
         accessTokenTask = nil
         return value
     }
 
-    private func refreshAccessToken(_ refresh: String) async -> String? {
+    private func refreshAccessToken(_ refresh: String, revision: UInt64) async -> String? {
         do {
             let session = try await client.refresh(refreshToken: refresh)
+            guard accountRevision == revision, stored.refreshToken == refresh else { return nil }
             apply(session)
             return session.accessToken
         } catch {
+            guard accountRevision == revision, stored.refreshToken == refresh else { return nil }
             errorMessage = AuthStore.describe(error)
             // Transport/5xx/timeout and malformed responses are transient; only
             // a consumed/revoked refresh token invalidates the session.
@@ -234,8 +250,10 @@ public final class AuthStore: ObservableObject {
 
     private func validateCurrentSession() async {
         guard let token = await currentAccessToken() else { return }
+        let revision = accountRevision
         do {
             let user = try await client.user(accessToken: token)
+            guard accountRevision == revision, stored.accessToken == token else { return }
             guard !user.id.isEmpty else {
                 clearLocalSession()
                 return
@@ -252,8 +270,10 @@ public final class AuthStore: ObservableObject {
             )
             await DeviceRegistration.shared.registerIfAuthenticated(force: true)
         } catch let error as SupabaseError where error.isInvalidSession {
+            guard accountRevision == revision, stored.accessToken == token else { return }
             clearLocalSession()
         } catch {
+            guard accountRevision == revision, stored.accessToken == token else { return }
             errorMessage = AuthStore.describe(error)
         }
     }

@@ -27,6 +27,12 @@ struct ProfilePickerView: View {
     private var selection: Item? { protectedID.map(Item.profile) ?? focus ?? state.selection }
 
     var body: some View {
+        if Theme.isNuvio {
+            NuvioProfileChooser(state: $state, perform: perform)
+        } else { legacy }
+    }
+
+    private var legacy: some View {
         GeometryReader { geometry in
             let layout = ProfilePickerLayout(width: geometry.size.width, height: geometry.size.height,
                                              count: items.count)

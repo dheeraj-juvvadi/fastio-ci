@@ -19,6 +19,8 @@ local SCENE_ID = 8
 local NEXT_STILL_ID = 7
 local NEXT_COUNTDOWN_S = 5
 local SCENE_FADE_S = 0.040
+local SCENE_CACHE_LIMIT = 256
+local SCENE_REQUEST_S, HOVER_FRAME_S = 1 / 30, 1 / 120
 local CHROME_FADE_S = 0.20
 local SEEK_FEEDBACK_S = 0.65
 local SEEK_TURN_S = 0.34
@@ -94,9 +96,23 @@ local state = {
 
 local overlay = nil
 local drag_active = false
-local scene_sequence = 0
-local sweep = { floor = 0, until_time = 0 }
+local timeline = {}
+local scene = { sequence = 0, requests = {}, recent = {} }
 local chrome_motion = { from = 0, target = 0, t0 = 0, timer = nil }
+local dock_timer
+
+-- An ordinary movie with the controls dismissed has nothing to poll.
+-- Timed skips and episode countdowns still need a clock while hidden.
+function chrome_motion.refresh_dock_timer()
+    if not dock_timer then return end
+    local needed = (state.visible and not state.pip) or state.toast or (state.next and not state.next_dismissed)
+        or (CONFIG.skip_enabled and state.skip_segments and #state.skip_segments > 0)
+    if needed then
+        if not dock_timer:is_enabled() then dock_timer:resume() end
+    elseif dock_timer:is_enabled() then
+        dock_timer:kill()
+    end
+end
 
 local function clamp(v, lo, hi)
     if v < lo then return lo end
@@ -242,6 +258,22 @@ end
 
 local function layout(w, h)
     local s = math.min(clamp(h / 900, 0.75, 4), w / 1280)
+    -- AppKit sends the exact point layout normalized to the video view.
+    -- mpv receives backing pixels, including on multi-display moves.
+    if state.desktop then
+        local d = state.desktop
+        local inset, line = d.inset * w, d.line * h
+        s = d.scale * h
+        return {
+            s = s, w = w, h = h, margin = inset,
+            dock_x = inset, dock_w = w - 2 * inset, dock_y = line - 12 * s,
+            dock_h = h - line + 12 * s, pad = 0, seek_x = inset,
+            seek_w = w - 2 * inset, seek_cy = line, seek_y = line - 3 * s,
+            seek_th = 10 * s, row_y = line - 12 * s, btn_y = line + 13 * s,
+            row_h = 48 * s, fs_time = 14 * s, fs_btn = 14 * s, fs_title = 24 * s,
+            title_y = 38 * s
+        }
+    end
     -- Borderless timeline with separate, quiet control groups below it.
     local dock_x, dock_h = 32 * s, 100 * s
     local dock_y = h - 24 * s - dock_h
@@ -284,10 +316,16 @@ local function refresh_dims()
     end
 end
 
+-- In libmpv the host owns window entry and exit. A standalone mpv window
+-- can instead report a leave as mouse-pos with the last coordinates intact.
+local function has_pointer(pos)
+    return pos and pos.x and pos.y and (pos.hover ~= false or state.desktop or state.pointer_left == false)
+end
+
 local function pointer()
     if state.pointer_left then return nil, nil end
     local pos = mp.get_property_native("mouse-pos")
-    if pos and pos.x and pos.y then return pos.x, pos.y end
+    if has_pointer(pos) then return pos.x, pos.y end
     return nil, nil
 end
 
@@ -314,6 +352,7 @@ end
 local function rebuild_skip_segments()
     local out = {}
     local chapters = mp.get_property_native("chapter-list") or {}
+    state.chapters = chapters
     for index, c in ipairs(chapters) do
         local kind = skip_kind(c.title)
         local start_t = tonumber(c.time)
@@ -328,6 +367,8 @@ local function rebuild_skip_segments()
     end
     table.sort(out, function(a, b) return a.start_t < b.start_t end)
     state.skip_segments = out
+    chrome_motion.refresh_dock_timer()
+    if state.desktop then chrome_motion.send_skip() end
 end
 
 local function active_skip()
@@ -337,6 +378,39 @@ local function active_skip()
         if pos >= seg.start_t and pos < seg.end_t then return seg end
     end
     return nil
+end
+
+function chrome_motion.send_skip()
+    if not state.desktop then return end
+    local available = CONFIG.skip_enabled and #(state.skip_segments or {}) > 0 and "1" or "0"
+    if available ~= state.skip_available then
+        state.skip_available = available
+        mp.set_property("user-data/fastio-skip-available", available)
+    end
+    local seg = state.first_frame and not state.desktop_locked and not state.seeking and not state.held_seek and not drag_active
+        and not state.still and not (state.next_shown and not state.next_dismissed) and active_skip() or nil
+    local notice = seg and string.format("%.3f|%.3f|%s", seg.start_t, seg.end_t, seg.label) or ""
+    if notice ~= state.skip_notice then
+        state.skip_notice = notice
+        mp.set_property("user-data/fastio-skip-prompt", notice)
+    end
+end
+
+function chrome_motion.send_chapters()
+    if not state.desktop then return end
+    local chapters = {}
+    for _, source in ipairs(state.chapters or mp.get_property_native("chapter-list") or {}) do
+        local at = tonumber(source.time)
+        if at and at >= 0 and at < math.huge and #chapters < 4096 then
+            chapters[#chapters + 1] = { time = at, title = source.title or "" }
+        end
+    end
+    mp.set_property("user-data/fastio-chapters", utils.format_json(chapters) or "[]")
+end
+
+local function seek_absolute(target)
+    timeline.suspend()
+    return mp.commandv("seek", string.format("%.3f", target), "absolute+exact")
 end
 
 local function maybe_auto_skip()
@@ -356,7 +430,7 @@ local function maybe_auto_skip()
     end
     if not allowed then return end
     state.auto_done[key] = true
-    mp.commandv("seek", string.format("%.3f", seg.end_t), "absolute+exact")
+    seek_absolute(seg.end_t)
     state.toast = { label = seg.label, start_t = seg.start_t, expires = mp.get_time() + 4 }
 end
 
@@ -393,8 +467,17 @@ local function card_visible()
             or state.server_status or state.pip or state.seeking or drag_active or state.held_seek)
 end
 
+-- "Are you still watching?" keeps its card while paused, before the Up next
+-- threshold after a seek back, and while buffering. Only overlays and PiP hide it.
+-- On the existing helper table: render() is at Lua's 60-upvalue limit.
+function chrome_motion.still_visible()
+    return state.still and state.next and not state.next_dismissed and state.first_frame
+        and not (state.menu or state.info_open or state.cache_open or state.server_status or state.pip)
+end
+
 local function next_counting()
     return card_visible() and CONFIG.autoplay_next and not state.pause
+        and not state.next.ask and not state.still
 end
 
 local function show_up_next()
@@ -406,6 +489,11 @@ local function show_up_next()
         if state.pause or state.buffering_since or state.pip or state.seeking or drag_active or state.held_seek then return end
         state.next_shown, state.next_waited = now, 0
         state.visible, state.last_activity = true, now
+    end
+    -- The app flagged this card to ask first; it answers with fastio-still.
+    if state.next.ask and not state.next_asked and CONFIG.autoplay_next then
+        state.next_asked = true
+        mp.set_property("user-data/fastio-next", "ask|" .. state.next.session)
     end
     if not next_counting() then
         state.next_tick_at, state.next_last_pos, state.next_running = nil, nil, false
@@ -428,7 +516,7 @@ local function show_up_next()
     state.next_tick_at, state.next_last_pos = now, pos
     if state.next_waited >= NEXT_COUNTDOWN_S then
         state.next_dismissed = true
-        mp.set_property("user-data/fastio-next", "play|" .. state.next.session)
+        mp.set_property("user-data/fastio-next", "auto|" .. state.next.session)
     end
 end
 
@@ -458,7 +546,10 @@ local function stream_info_rows()
     add("Subtitles", subs == 1 and "1 track" or (subs .. " tracks"))
     -- Playback goes through Fastio's own helper; its address says nothing.
     local host = (mp.get_property("path") or ""):match("^https?://([^/:]+)")
-    if host ~= "127.0.0.1" and host ~= "localhost" then add("Source", host) end
+    if host and host ~= "127.0.0.1" and host ~= "localhost"
+        and host:match("^[%w%.%-]+$") and not (mp.get_property("path") or ""):match("^https?://[^/]*@") then
+        add("Source", host)
+    end
     return rows
 end
 
@@ -590,7 +681,8 @@ local function track_name(t)
     if t.type == "audio" then
         local ch = t["demux-channel-count"]
         if ch then
-            meta[#meta + 1] = (ch == 2 and "Stereo") or (ch == 6 and "5.1") or (ch == 8 and "7.1") or (tostring(ch) .. " ch")
+            -- Nuvio names layouts by channel count (965b197bd).
+            meta[#meta + 1] = (ch == 1 and "Mono") or (ch == 2 and "Stereo") or (ch == 6 and "5.1") or (ch == 8 and "7.1") or (tostring(ch) .. " ch")
         end
         if t.default then meta[#meta + 1] = "Default" end
     end
@@ -605,8 +697,13 @@ local function publish_sub_style()
     local scale = mp.get_property_number("sub-scale") or 1
     local boxed = mp.get_property("sub-border-style") == "background-box"
     local delay = mp.get_property_number("sub-delay") or 0
+    local profiles = state.sub_profiles
+    if profiles and profiles.active and not profiles.applying then
+        profiles[profiles.active][1] = scale
+    end
     mp.set_property("user-data/fastio-sub-style",
-        string.format("%.2f|%d|%.2f", scale, boxed and 1 or 0, delay))
+        string.format("%.2f|%d|%.2f", scale, boxed and 1 or 0, delay)
+            .. (profiles and profiles.active == 2 and "|ass" or ""))
 end
 
 local function set_sub_scale(value)
@@ -646,13 +743,74 @@ local function lift_subs(L)
     end
 end
 
+-- Reevaluate on both sid and track-list. With addon tracks the selection
+-- sometimes arrives before the codec does. Never guess from a file name.
+function chrome_motion.apply_sub_profile()
+    local profiles = state.sub_profiles
+    if not profiles or profiles.applying then return end
+    local sid = mp.get_property_number("sid")
+    if not sid then return end
+    local category
+    for _, track in ipairs(mp.get_property_native("track-list") or {}) do
+        if track.type == "sub" and tonumber(track.id) == sid and type(track.codec) == "string" then
+            local codec = track.codec:lower()
+            category = (codec == "ass" or codec == "ssa") and 2 or 1
+            break
+        end
+    end
+    if not category or profiles.active == category then return end
+    local previous = profiles.active
+    local args = profiles[category]
+    profiles.active, profiles.applying = category, true
+    -- Normal text already has the startup options. Switching between
+    -- subtitle formats restores that format's last scale and saved style.
+    if previous or category == 2 then
+        mp.set_property("sub-ass-override", profiles[2][10])
+        mp.set_property_number("sub-scale", args[1])
+        mp.set_property("sub-color", args[2])
+        mp.set_property("sub-back-color", args[3])
+        mp.set_property_number("sub-border-size", args[4])
+        mp.set_property("sub-border-color", args[5])
+        mp.set_property_number("sub-shadow-offset", args[6])
+        mp.set_property_number("sub-blur", args[7])
+        sub_pos_base = args[8]
+        local w, h = mp.get_osd_size()
+        lift_subs(state.visible and w and h and h > 0 and layout(w, h) or nil)
+        if not previous or profiles[previous][9] ~= args[9] then mp.set_property_number("sub-delay", args[9]) end
+    end
+    profiles.applying = false
+end
+
+mp.register_script_message("fastio-sub-profiles", function(payload)
+    if type(payload) ~= "string" or #payload > 512 then return end
+    local profiles = {}
+    for line in payload:gmatch("[^\n]+") do
+        local list = {}
+        for part in line:gmatch("[^|]+") do list[#list+1] = part end
+        if #list ~= 10 or (list[10] ~= "force" and list[10] ~= "scale") then return end
+        for _, index in ipairs({2,3,5}) do
+            if #list[index] ~= 9 or not list[index]:match("^#%x+$") then return end
+        end
+        for index, limits in pairs({[1]={0.5,2}, [4]={0,4}, [6]={0,8}, [7]={0,4}, [8]={0,100}, [9]={-10,10}}) do
+            local n = tonumber(list[index])
+            if not n or not (n >= limits[1] and n <= limits[2]) then return end
+            list[index] = n
+        end
+        profiles[#profiles + 1] = list
+    end
+    if #profiles ~= 2 then return end
+    state.sub_profiles = profiles
+    chrome_motion.apply_sub_profile()
+end)
+
 -- MARK: track/option menus
 
 local function menu_entries(kind)
     local out = {}
     if kind == "speed" then
         local cur = mp.get_property_number("speed") or 1.0
-        for _, v in ipairs(SPEEDS) do
+        local choices = state.desktop and {0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2} or SPEEDS
+        for _, v in ipairs(choices) do
             out[#out + 1] = { id = v, text = string.format("%gx", v), selected = math.abs(cur - v) < 0.001 }
         end
         return out
@@ -730,7 +888,7 @@ local function native_entries(kind)
     return out
 end
 
-local function publish_native_menu()
+local function publish_native_menu(requested)
     if not state.menu or not state.native_menu then return end
     local w, h = state.dims.w, state.dims.h
     if w <= 0 or h <= 0 then return end
@@ -740,6 +898,7 @@ local function publish_native_menu()
     local json = utils.format_json({
         session = menu_session,
         kind = state.menu == "speed" and "speed" or "tracks",
+        requestedTab = requested,
         origin = frac_rect(edge or rects.sub),
         right = edge and (edge.x + edge.w + 8 * L.s) / w or (L.dock_x + L.dock_w) / w,
         bottom = (L.dock_y - 10 * L.s) / h,
@@ -1039,7 +1198,6 @@ local function dock_animating(now)
     return v.target > 0 or now - v.t0 < VOLUME_SLIDE_S
         or now < state.glide_until
         or (state.next_running and not state.reduce_motion and next_counting())
-        or (sweep.still and now < sweep.until_time)
         or (state.scene_image and not state.reduce_motion and now - state.scene_image.at < SCENE_FADE_S)
         or (state.press ~= nil and now < state.press.until_time)
         or (not state.reduce_motion and state.toggled_at and now - state.toggled_at < TOGGLE_S)
@@ -1053,8 +1211,8 @@ local function chrome_opacity(now)
     return motion.from + (motion.target - motion.from) * eased, progress
 end
 
--- The floating still belongs to the motion, never to the new timestamp.
--- Only scene_image resolves a request or qualifies for exact cache reuse.
+-- The cursor advances independently of Swift's last sample. Only the exact
+-- cue under it may occupy overlay 8, including between coalesced requests.
 local function remove_scene_overlay()
     if state.scene_overlay then
         mp.commandv("overlay-remove", SCENE_ID)
@@ -1062,86 +1220,131 @@ local function remove_scene_overlay()
     end
 end
 
-local function clear_scene()
-    remove_scene_overlay()
-    sweep.still, sweep.until_time, sweep.floor = nil, 0, scene_sequence
-    if state.scene_request then mp.set_property("user-data/fastio-scene-preview", "") end
-    state.scene_request, state.scene_image = nil, nil
+function scene.cancel_timer()
+    if scene.timer then scene.timer:kill(); scene.timer = nil end
 end
 
--- Keep only the cue boundaries and paths. Swift owns and evicts the
--- actual private bitmaps. A local hit replaces overlay 8 in one command.
-local recent_scenes = {}
-local function remembered_scene(at, width, height)
-    for i = #recent_scenes, 1, -1 do
-        local entry = recent_scenes[i]
-        if width == entry.w and height == entry.h and at >= entry.first and at < entry.limit then
-            local info = utils.file_info(entry.path)
-            table.remove(recent_scenes, i)
-            if info and info.size == width * height * 4 then
-                recent_scenes[#recent_scenes + 1] = entry
-                return entry
+function scene.cancel_load()
+    scene.cancel_timer()
+    if state.scene_request then
+        mp.set_property("user-data/fastio-scene-preview", "")
+        state.scene_request = nil
+    end
+end
+
+local function clear_scene()
+    if not scene.point then return end
+    remove_scene_overlay()
+    scene.cancel_load()
+    scene.point, state.scene_image, scene.requests = nil, nil, {}
+end
+
+function scene.matches(image, point)
+    if not point or image.w ~= point.w or image.h ~= point.h then return false end
+    if image.first then return image.first <= point.at and point.at < image.limit end
+    -- Direct files and sheets can reply without a cue. Never extrapolate it.
+    return image.time == point.time
+end
+
+-- Swift owns the files. Check a path once on re-entry, never while tracking
+-- within the displayed cue. Swap matching neighbours with one overlay-add.
+local function remembered_scene(point)
+    for i = #scene.recent, 1, -1 do
+        local image = scene.recent[i]
+        if scene.matches(image, point) then
+            local info = utils.file_info(image.path)
+            table.remove(scene.recent, i)
+            if info and info.size == point.w * point.h * 4 then
+                scene.recent[#scene.recent + 1] = image
+                return image
             end
         end
     end
 end
 
-local function scene_for(time, duration, width, height, now)
-    local sample_time = math.floor(math.min(time, math.max(0, duration - 0.001)) * 1000)
+-- Bound pending work without guessing cue boundaries. The first miss is
+-- immediate. During a cold sweep only the latest destination needs a read.
+function scene.load()
+    local point = scene.point
+    if not point or state.scene_image then return end
     local old = state.scene_request
-    if old and (old.w ~= width or old.h ~= height) then
-        clear_scene()
-        old = nil
+    -- If a sub-millisecond boundary splits this sample, asking for the same
+    -- millisecond again cannot resolve it. A genuinely evicted hit can retry.
+    if old and old.time == point.time and (not old.resolved or not scene.matches(old.resolved, point)) then
+        scene.cancel_timer()
+        return
     end
-    -- Keep a resolved frame anchored to the pointer throughout its exact
-    -- keyframe interval. A new request would clear it and replay the fade.
-    local image = state.scene_image
-    if old and image and old.w == width and old.h == height and image.first and image.limit
-        and sample_time / 1000 >= image.first and sample_time / 1000 < image.limit then
-        return image
-    end
-    if not old or old.time ~= sample_time or old.w ~= width or old.h ~= height then
-        local remembered = remembered_scene(sample_time / 1000, width, height)
-        if remembered then
-            -- Stop outstanding native work once. Cached cursor movement
-            -- never enters Swift or waits for the network.
-            if old and not image then mp.set_property("user-data/fastio-scene-preview", "") end
-            sweep.still = nil
-            scene_sequence = scene_sequence + 1
-            state.scene_request = { id = scene_sequence, time = sample_time, w = width, h = height }
-            state.scene_image = { id = scene_sequence, path = remembered.path, at = -math.huge,
-                first = remembered.first, limit = remembered.limit }
-            return state.scene_image
+    local now = mp.get_time()
+    if old and not old.resolved then
+        local delay = old.sent + SCENE_REQUEST_S - now
+        if delay > 0.000001 then
+            if not scene.timer then
+                scene.timer = mp.add_timeout(delay, function()
+                    scene.timer = nil
+                    timeline.sync_pointer()
+                    scene.load()
+                end)
+            end
+            return
         end
-        -- Move the existing overlay in place. Removing it here creates
-        -- a blank frame at every cue boundary, even during a fast sweep.
-        if old then
-            sweep.until_time = now + 0.18
-            sweep.still = image or sweep.still
-            state.scene_image = nil
-        end
-        scene_sequence = scene_sequence + 1
-        state.scene_request = { id = scene_sequence, time = sample_time, w = width, h = height }
-        mp.set_property("user-data/fastio-scene-preview",
-            string.format("%d|%.3f|%d|%d", scene_sequence, sample_time / 1000, width, height))
     end
-    if state.scene_image then return state.scene_image end
-    if sweep.still and now < sweep.until_time then
-        if chrome_motion.timer then chrome_motion.timer:resume() end
-        return sweep.still
-    end
-    sweep.still = nil
-    remove_scene_overlay()
+    scene.cancel_timer()
+    scene.sequence = scene.sequence + 1
+    local id = scene.sequence
+    local request = { id = id, time = point.time, w = point.w, h = point.h, sent = now }
+    state.scene_request = request
+    -- Retain the origin of late replies, scoped to this hover and stride.
+    scene.requests[id], scene.requests[id - SCENE_CACHE_LIMIT] = request, nil
+    mp.set_property("user-data/fastio-scene-preview",
+        string.format("%d|%.3f|%d|%d", id, point.time / 1000, point.w, point.h))
 end
 
-local function place_scene(image, x, y, width, height, now)
+function scene.move(time, duration, x, y, width, height)
+    local old = scene.point
+    if old and (old.w ~= width or old.h ~= height) then clear_scene(); old = nil end
+    -- The rightmost pixel requests the last playable millisecond. Use the
+    -- unrounded cursor for membership, even for sub-millisecond cue cuts.
+    local ms = math.min(math.floor(time * 1000), math.ceil(duration * 1000) - 1)
+    local at = time < duration and time or ms / 1000
+    local point = { at = at, time = ms, x = x, y = y, w = width, h = height }
+    scene.point = point
+    if old and old.at == at then
+        if scene.timer then scene.load() end
+        return
+    end
+    if state.scene_image and scene.matches(state.scene_image, point) then return end
+    state.scene_image = remembered_scene(point)
+    if state.scene_image then
+        if scene.timer or (state.scene_request and not state.scene_request.resolved) then scene.cancel_load() end
+    else
+        remove_scene_overlay()
+        scene.load()
+    end
+end
+
+function scene.place(now)
+    local image, point = state.scene_image, scene.point
+    if not image or not scene.matches(image, point) then return end
     local age = now - image.at
     local phase = math.min(3, 1 + math.floor(math.max(0, age) / (SCENE_FADE_S / 3)))
     if state.reduce_motion or age >= SCENE_FADE_S then phase = 0 end
-    local key = string.format("%d|%d|%d|%d", image.id, x, y, phase)
+    local key = string.format("%s|%d|%d|%d", image.path, point.x, point.y, phase)
     if state.scene_overlay == key then return end
-    local stride = width * 4
-    mp.commandv("overlay-add", SCENE_ID, x, y, image.path, phase * stride * height, "bgra", width, height, stride)
+    local stride = point.w * 4
+    local _, err = mp.commandv("overlay-add", SCENE_ID, point.x, point.y, image.path,
+        phase * stride * point.h, "bgra", point.w, point.h, stride)
+    if err then
+        -- A file can be evicted between the cache check and overlay-add.
+        remove_scene_overlay()
+        state.scene_image = nil
+        for i = #scene.recent, 1, -1 do
+            if scene.recent[i] == image then table.remove(scene.recent, i); break end
+        end
+        -- A failed fresh reply must not loop back to the same decoder.
+        local request = state.scene_request
+        if not request or image.id ~= request.id or request.time ~= point.time then scene.load() end
+        return
+    end
     state.scene_overlay = key
 end
 
@@ -1163,8 +1366,235 @@ local function set_seek_mouse_area(rect)
     seek_mouse_area = rect
 end
 
+-- Copying the demuxer's complete seek-range tree into Lua is only needed
+-- while the viewer is looking at the Cache panel. The time, chapter,
+-- preview admission and skip paths have their own lightweight readings.
+function chrome_motion.demux_changed(_, value)
+    if not chrome_motion.reading_cache then return end
+    state.demuxer_ranges = type(value) == "table" and value["seekable-ranges"] or {}
+    if type(state.demuxer_ranges) ~= "table" then state.demuxer_ranges = {} end
+    state.demuxer_bytes = type(value) == "table" and tonumber(value["total-bytes"]) or nil
+end
+
+function chrome_motion.refresh_cache_reader()
+    local needed = state.visible and not state.pip and state.cache_open
+    if needed then
+        if not chrome_motion.reading_cache then
+            chrome_motion.reading_cache = pcall(mp.observe_property, "demuxer-cache-state",
+                                               "native", chrome_motion.demux_changed)
+        end
+    elseif chrome_motion.reading_cache then
+        chrome_motion.reading_cache = false
+        mp.unobserve_property(chrome_motion.demux_changed)
+    end
+end
+
+local function push_ass(parts, s, shown)
+    if not s or s == "" then return end
+    if shown < 1 then
+        local function faded_alpha(value)
+            local alpha = tonumber(value, 16) or 0
+            return string.format("%02X", math.floor(255 - (255 - alpha) * shown + 0.5))
+        end
+        s = s:gsub("\\([1-4])a&H(%x+)&", function(channel, value)
+            return "\\" .. channel .. "a&H" .. faded_alpha(value) .. "&"
+        end)
+        s = s:gsub("^{", "{\\alpha&H" .. faded_alpha("00") .. "&", 1)
+    end
+    parts[#parts + 1] = s
+end
+
+function timeline.active()
+    return scene.point or drag_active or (timeline.frame and timeline.frame.hovered)
+end
+
+function timeline.cancel_move()
+    if timeline.timer then timeline.timer:kill(); timeline.timer = nil end
+end
+
+-- Don't reopen a stationary hover on the next dock tick or bitmap reply.
+function timeline.suspend()
+    timeline.cancel_move()
+    clear_scene()
+    if drag_active then drag_active, state.seek_preview = false, nil end
+    state.preview_blocked, state.over = true, nil
+end
+
+local function draw_clock(frame, push, readout, dur)
+    local L = frame.layout
+    local s, bs, cy = L.s, L.row_h, L.btn_y + L.row_h / 2
+    local time_x, room = frame.clock_x, frame.clock_room
+    local clock = fmt_time(readout) .. " / " .. fmt_time(dur)
+    local clock_fs = math.max(12, 15 * s)
+    local clock_w = #clock * clock_fs * 0.42 + 32 * s
+    if room >= clock_w then
+        if not state.chapters and state.first_frame then state.chapters = mp.get_property_native("chapter-list") or {} end
+        local lo, hi = 1, state.chapters and #state.chapters or 0
+        while lo <= hi do
+            local mid = math.floor((lo + hi) / 2)
+            if (tonumber(state.chapters[mid].time) or 0) <= readout then lo = mid + 1 else hi = mid - 1 end
+        end
+        local title = hi > 0 and state.chapters[hi].title or ""
+        local label = title ~= "" and ("·  " .. display_chapter(title)) or ""
+        local label_w = label ~= "" and math.min(#label * clock_fs * 0.43 + 8 * s, room - clock_w) or 0
+        if label_w < 90 * s and #label * clock_fs * 0.43 > label_w then label_w = 0 end
+        local width = clock_w + label_w
+        push(panel(L, time_x, L.btn_y, width, bs, bs / 2, CANVAS, TINT))
+        -- One shaped line keeps the chapter snug to the actual glyphs.
+        local line = text(L, time_x + 16 * s, cy, clock, clock_fs, INK, 4, true, false)
+        if label_w > 0 then
+            line = line .. string.format("{\\1c&H%s&\\b0}   %s", LABEL, ass_escape(label))
+        end
+        local clip = string.format("{\\clip(%g,%g,%g,%g)}", time_x, L.btn_y, time_x + width - 12 * s, L.btn_y + bs)
+        push(clip .. line)
+    end
+end
+
+-- Only the track, marker and dock readout depend on horizontal movement.
+-- Reuse the rest of the last full layout (including its control hit map).
+function timeline.paint()
+    timeline.cancel_move()
+    local frame = timeline.frame
+    if not frame then return end
+    local L, now = frame.layout, mp.get_time()
+    frame.painted = now
+    local s, w, h = L.s, L.w, L.h
+    local hovered, readout = frame.hovered, frame.readout
+    local parts = {}
+    local function push(line) push_ass(parts, line, frame.opacity) end
+    local dur = state.duration or 0
+    local seek_target = state.seek_preview or (state.held_seek and state.held_seek.target)
+    local pos = seek_target or state.time_pos or 0
+    local frac = 0
+    if dur > 0 then
+        frac = clamp(pos / dur, 0, 1)
+    end
+    local hot_seek = hovered or seek_target ~= nil
+    local seek_grow = glide("hover/seek", hot_seek and 1 or 0, HOVER_S, now)
+    local th = L.seek_th + 2 * s * seek_grow
+    local seek_y = L.seek_cy - th / 2
+    -- The Nuvio rail, buffer and chapters are drawn by the native window.
+    if not state.desktop then
+        push(draw_shape(L.seek_x, seek_y, L.seek_w, th, th / 2, WHITE, "BF"))
+        if frac > 0 then
+            push(draw_shape(L.seek_x, seek_y, math.max(L.seek_w * frac, th), th, th / 2, WHITE, "00"))
+        end
+        if hot_seek and dur > 0 then
+            push(draw_shape(L.seek_x + L.seek_w * frac - 2 * s, L.seek_cy - 8 * s, 4 * s, 16 * s, 2 * s, WHITE, "00"))
+        end
+    end
+
+    if hovered and not drag_active and dur > 0 then
+        local hx = L.seek_x + L.seek_w * clamp(readout / dur, 0, 1)
+        push(draw_shape(hx - 0.5 * s, seek_y - s, math.max(1, s), th + 2 * s, 0, WHITE, "50"))
+    end
+    if state.desktop then
+        local d = state.desktop
+        local sheet = (state.info_open or state.cache_open) and "1" or "0"
+        if d.sheet ~= sheet then
+            mp.set_property("user-data/fastio-desktop-sheet", sheet)
+            d.sheet = sheet
+        end
+        local floating = state.menu or state.info_open or state.cache_open or state.server_status
+            or chrome_motion.still_visible()
+        local flags = string.format("%.3f|%.3f|%d|%d|%d|%d|%d|%d", pos, dur,
+            hovered and 1 or 0, drag_active and 1 or 0, floating and 1 or 0, active_skip() and 1 or 0,
+            state.hold_original and 1 or 0, state.next and not state.next_shown and 1 or 0)
+        flags = flags .. "|" .. (dur > 0 and (hovered or drag_active) and string.format("%.3f", readout) or "")
+        if d.rail ~= flags then
+            mp.set_property("user-data/fastio-rail", flags)
+            d.rail = flags
+        end
+    else
+        draw_clock(frame, push, readout, dur)
+    end
+    scene.place(now)
+    if frame.controls ~= "" then parts[#parts + 1] = frame.controls end
+    -- Keep the hit map, subtitles and native preview above up to date, but
+    -- do not ask mpv to composite the same paused controls on every tick.
+    local data = table.concat(parts, "\n")
+    if state.dock_submitted and overlay.res_x == w and overlay.res_y == h and overlay.data == data then return end
+    overlay.res_x = w
+    overlay.res_y = h
+    overlay.data = data
+    overlay.hidden = false
+    local ok, _, err = pcall(overlay.update, overlay)
+    state.dock_submitted = ok and not err
+end
+
+local function drag_time(x)
+    return clamp((x - state.seek.x) / math.max(state.seek.w, 1), 0, 1) * (state.duration or 0)
+end
+
+-- A reply or deadline can run between mpv changing mouse-pos and delivering
+-- its observer. Reconcile that gap before drawing or sending another request.
+function timeline.sync_pointer()
+    local frame = timeline.frame
+    if not frame then return false end
+    local mx, my = pointer()
+    if mx == frame.mx and my == frame.my then return false end
+    if drag_active and not mx then timeline.suspend() end
+    timeline.update(mx, my)
+    return true
+end
+
+function timeline.flush()
+    timeline.timer = nil
+    if not timeline.sync_pointer() then timeline.paint() end
+end
+
+function timeline.update(mx, my, moving)
+    local frame = timeline.frame
+    local L, s = frame.layout, frame.layout.s
+    local dur = state.duration or 0
+    local hovered = state.visible and not state.preview_blocked and not state.seeking
+        and mx ~= nil and inside(mx, my, state.rects.seek)
+        and not (state.menu or state.info_open or state.cache_open or state.server_status)
+    local was_hovered, previous = frame.hovered, state.scene_image
+    frame.mx, frame.my, frame.hovered = mx, my, hovered
+    if drag_active and mx then state.seek_preview = drag_time(mx) end
+    local preview_time
+    if dur > 0 and (drag_active or hovered) then
+        preview_time = drag_active and state.seek_preview or clamp((mx - L.seek_x) / L.seek_w, 0, 1) * dur
+        local hx = L.seek_x + L.seek_w * clamp(preview_time / dur, 0, 1)
+        -- Match the bare 16:9 still while respecting the decoder's 320×180 cap.
+        local bottom = math.floor(L.seek_cy - 18 * s + 0.5)
+        local available = bottom - math.ceil(L.h * 0.63)
+        local width = math.max(16, math.min(math.floor(288 * s + 0.5), 320, math.floor(available * 16 / 9)))
+        local height = math.floor(width * 9 / 16 + 0.5)
+        local y = bottom - height
+        local x = math.floor(clamp(hx - width / 2, L.dock_x, L.w - L.dock_x - width) + 0.5)
+        local card_overlap = card_visible() and x + width > L.w - L.dock_x - (state.desktop and 432 or 384) * s
+        if state.visible and state.first_frame and not state.pointer_left
+            and not (state.menu or state.info_open or state.cache_open or state.server_status or card_overlap)
+            and y >= L.h * 0.63 and width <= L.dock_w then
+            scene.move(preview_time, dur, x, y, width, height)
+        else
+            clear_scene()
+        end
+    else
+        clear_scene()
+    end
+    frame.readout = preview_time or state.seek_preview or (state.held_seek and state.held_seek.target) or state.time_pos or 0
+    -- First movement, a miss and a cached replacement are synchronous. Fold
+    -- bursts inside the same presentation into a single latest-position draw.
+    if moving and was_hovered == hovered and previous == state.scene_image then
+        local delay = frame.painted + HOVER_FRAME_S - mp.get_time()
+        if delay > 0.000001 then
+            if not timeline.timer then timeline.timer = mp.add_timeout(delay, timeline.flush) end
+            return
+        end
+    end
+    timeline.paint()
+end
+
 local function render()
     if not overlay then return end
+    timeline.cancel_move()
+    local was_active = timeline.active()
+    timeline.frame = nil
+    chrome_motion.refresh_cache_reader()
+    chrome_motion.refresh_dock_timer()
     if state.pip then
         set_seek_mouse_area(nil)
         if chrome_motion.timer then chrome_motion.timer:kill() end
@@ -1188,7 +1618,10 @@ local function render()
         if motion.timer then motion.timer:resume() end
     end
     local opacity, progress = chrome_opacity(now)
-    mp.set_property_number("user-data/fastio-osc-opacity", opacity)
+    if opacity ~= state.published_opacity then
+        mp.set_property_number("user-data/fastio-osc-opacity", opacity)
+        state.published_opacity = opacity
+    end
     local turning = state.seek_feedback and not state.reduce_motion
         and now - state.seek_feedback.started < SEEK_TURN_S
     if progress >= 1 and not turning and not dock_animating(now) and chrome_motion.timer then chrome_motion.timer:kill() end
@@ -1198,32 +1631,24 @@ local function render()
         state.volume_until = 0
         state.glides, state.glide_until, state.press = {}, 0, nil
         if chrome_motion.timer then chrome_motion.timer:kill() end
+        state.dock_submitted = false
         pcall(function() overlay:remove() end)
         return
     end
+    local previous_w, previous_h = state.dims.w, state.dims.h
     refresh_dims()
     local w, h = state.dims.w, state.dims.h
+    if was_active and (previous_w ~= w or previous_h ~= h) then timeline.suspend() end
     if w <= 0 or h <= 0 then return end
     local L = layout(w, h)
     local parts = {}
     -- Panels that open over the picture fade with their own amount.
     local layer = 1
     local function push(s)
-        if not s or s == "" then return end
-        local shown = opacity * layer
-        if shown < 1 then
-            local function faded_alpha(value)
-                local alpha = tonumber(value, 16) or 0
-                return string.format("%02X", math.floor(255 - (255 - alpha) * shown + 0.5))
-            end
-            s = s:gsub("\\([1-4])a&H(%x+)&", function(channel, value)
-                return "\\" .. channel .. "a&H" .. faded_alpha(value) .. "&"
-            end)
-            s = s:gsub("^{", "{\\alpha&H" .. faded_alpha("00") .. "&", 1)
-        end
-        parts[#parts + 1] = s
+        push_ass(parts, s, opacity * layer)
     end
 
+    if not state.desktop then
     local header = state.meta.title ~= "" and state.meta.title or state.title
     -- Embedded: start right of the app's back button, centred on it.
     -- Otherwise (external mpv) the top-left margin as before.
@@ -1244,6 +1669,7 @@ local function render()
             math.max(12, L.fs_title * 0.65), INK2, 7, false))
     end
 
+    end
     local s = L.s
     local mx, my = pointer()
     local function hit(r) return mx ~= nil and inside(mx, my, r) end
@@ -1259,60 +1685,17 @@ local function render()
     -- presentation is split into controls rather than one outlined slab.
     rects.dock = { x = L.dock_x, y = L.dock_y, w = L.dock_w, h = L.dock_h }
 
-
+    local frame = { layout = L, opacity = opacity }
     local dur = state.duration or 0
-    local seek_target = state.seek_preview or (state.held_seek and state.held_seek.target)
-    local pos = seek_target or state.time_pos or 0
-    local frac = 0
-    if dur > 0 then
-        frac = clamp(pos / dur, 0, 1)
-    end
-
-    -- Seekbar. The played part fills the track itself, up to the knob.
+    -- Reserve just the rail for direct manipulation.
     rects.seek = { x = L.seek_x - 10 * s, y = L.seek_cy - 18 * s, w = L.seek_w + 20 * s, h = 36 * s }
+    if state.desktop then
+        rects.seek = {x = L.seek_x, y = L.seek_cy - 13 * s, w = L.seek_w, h = 24 * s}
+    end
+    if state.desktop_locked or state.chapter_panel then rects.seek = nil end
     set_seek_mouse_area(state.visible and dur > 0 and rects.seek or nil)
-    local hovered = hit(rects.seek) and not (state.menu or state.info_open or state.cache_open or state.server_status)
-    local hot_seek = hovered or seek_target ~= nil
-    local seek_grow = hover("seek", hot_seek)
-    local th = L.seek_th + 2 * s * seek_grow
-    local seek_y = L.seek_cy - th / 2
-    -- The cache panel owns all buffer detail. Leave just one continuous rail.
-    push(draw_shape(L.seek_x, seek_y, L.seek_w, th, th / 2, WHITE, "BF"))
-    if frac > 0 then
-        push(draw_shape(L.seek_x, seek_y, math.max(L.seek_w * frac, th), th, th / 2, WHITE, "00"))
-    end
-    if hot_seek and dur > 0 then
-        push(draw_shape(L.seek_x + L.seek_w * frac - 2 * s, L.seek_cy - 8 * s, 4 * s, 16 * s, 2 * s, WHITE, "00"))
-    end
 
-    local readout = pos
-    if dur > 0 and (drag_active or hovered) then
-        local preview_time = drag_active and seek_target or clamp((mx - L.seek_x) / L.seek_w, 0, 1) * dur
-        readout = preview_time
-        local hx = L.seek_x + L.seek_w * clamp(preview_time / dur, 0, 1)
-        if not drag_active then
-            push(draw_shape(hx - 0.5 * s, seek_y - s, math.max(1, s), th + 2 * s, 0, WHITE, "50"))
-        end
-        -- Match the bare 16:9 still while respecting the decoder's 320×180 cap.
-        local bottom = math.floor(L.seek_cy - 18 * s + 0.5)
-        local available = bottom - math.ceil(L.h * 0.63)
-        local width = math.max(16, math.min(math.floor(288 * s + 0.5), 320, math.floor(available * 16 / 9)))
-        local height = math.floor(width * 9 / 16 + 0.5)
-        local y = bottom - height
-        local x = math.floor(clamp(hx - width / 2, L.dock_x, L.w - L.dock_x - width) + 0.5)
-        local card_overlap = card_visible() and x + width > L.w - L.dock_x - 384 * s
-        if state.visible and state.first_frame and not state.pointer_left
-            and not (state.menu or state.info_open or state.cache_open or state.server_status or card_overlap)
-            and y >= L.h * 0.63 and width <= L.dock_w then
-            local image = scene_for(preview_time, dur, width, height, now)
-            if image then place_scene(image, x, y, width, height, now) end
-        else
-            clear_scene()
-        end
-    else
-        clear_scene()
-    end
-
+    if not state.desktop then
     -- Left: volume. Centre, always in the same place: −5 s, play/pause, +5 s.
     local cy = L.btn_y + L.row_h / 2
     local bs = L.row_h
@@ -1470,32 +1853,9 @@ local function render()
     end
     push(text(L, vol_right - 16 * s, cy, string.format("%d", level), L.fs_btn, silent and LABEL or INK, 6, true))
 
-    -- Group 2: time, and the chapter when there is room for it.
-    local time_x = rects.fwd10.x + bs + gap
-    local clock = fmt_time(readout) .. " / " .. fmt_time(dur)
-    local clock_fs = math.max(12, 15 * s)
-    local clock_w = #clock * clock_fs * 0.42 + 32 * s
-    -- Room is measured to the open group, so nothing else moves with it.
-    local room = vol_right - open_w - gap - time_x
-    if room >= clock_w then
-        local current_chapter
-        for _, chapter in ipairs(mp.get_property_native("chapter-list") or {}) do
-            if (tonumber(chapter.time) or 0) <= readout then current_chapter = chapter else break end
-        end
-        local title = current_chapter and current_chapter.title or ""
-        local label = title ~= "" and ("·  " .. display_chapter(title)) or ""
-        local label_w = label ~= "" and math.min(#label * clock_fs * 0.43 + 8 * s, room - clock_w) or 0
-        if label_w < 90 * s and #label * clock_fs * 0.43 > label_w then label_w = 0 end
-        local width = clock_w + label_w
-        push(panel(L, time_x, L.btn_y, width, bs, bs / 2, CANVAS, TINT))
-        -- One shaped line keeps the chapter snug to the actual glyphs.
-        local line = text(L, time_x + 16 * s, cy, clock, clock_fs, INK, 4, true, false)
-        if label_w > 0 then
-            line = line .. string.format("{\\1c&H%s&\\b0}   %s", LABEL, ass_escape(label))
-        end
-        local clip = string.format("{\\clip(%g,%g,%g,%g)}", time_x, L.btn_y, time_x + width - 12 * s, L.btn_y + bs)
-        push(clip .. line)
-    end
+    -- Measure to the fully opened volume group so the clock stays put.
+    frame.clock_x = rects.fwd10.x + bs + gap
+    frame.clock_room = vol_right - open_w - gap - frame.clock_x
 
     -- Right: quiet text pills with ink selection, matching the native menus.
     local x = right - 6 * s
@@ -1525,6 +1885,7 @@ local function render()
 
     -- Both track actions share a single target, including for an older host.
     rects.audio = rects.sub
+    end
 
     -- Rows shared by the panels above the dock: quiet label, value on the right.
     local panel_right = L.dock_x + L.dock_w
@@ -1601,7 +1962,7 @@ local function render()
         draw_menu(L, push, state.menu == "speed" and rects.speed or nil, mx, my)
     end
     local seg = active_skip()
-    if seg and not (state.next_shown and not state.next_dismissed) then
+    if not state.desktop and seg and not (state.next_shown and not state.next_dismissed) then
         local pill_w = 200 * L.s
         local pill_h = 46 * L.s
         local px = w - L.margin - pill_w
@@ -1616,14 +1977,16 @@ local function render()
     end
 
     -- This is the only panel allowed to place a bitmap over the right end.
-    local card_on = card_visible()
+    local asking = chrome_motion.still_visible()
+    local card_on = card_visible() or asking
     local card_amount = glide("next/card", card_on and 1 or 0, PANEL_S, now)
     local still_at = nil
     if card_amount > 0.01 and state.next then
         local pad = 12 * s
-        local sw, sh = 160 * s, 90 * s
+        local desktop = state.desktop and not asking and L.dock_w >= 448 * s
+        local sw, sh = (desktop and 115 or 160) * s, (desktop and 65 or 90) * s
         local bh = 32 * s
-        local content_h = 100 * s
+        local content_h = (desktop and 66 or 100) * s
         local ph = pad + content_h + pad
         local right = L.seek_x + L.seek_w
         local want_w, want_h = math.floor(sw + 0.5), math.floor(sh + 0.5)
@@ -1635,24 +1998,30 @@ local function render()
         -- A cache miss leaves a compact action card, without an empty tile.
         local still = state.next.still
         local has_art = still and still.w == want_w and still.h == want_h
-        local pw = (has_art and 384 or 210) * s
+        -- Asking adds Exit beside Play now; the card widens like Nuvio's prompt.
+        local pw = ((has_art and 384 or 210) + (asking and 72 or 0)) * s
+        if desktop then pw = (has_art and 432 or 317) * s end
         local px = right - pw
-        local py = L.seek_cy - 22 * s - ph + (state.reduce_motion and 0 or 10 * s * (1 - card_amount))
+        local py = L.seek_cy - (desktop and 57 or 22) * s - ph + (state.reduce_motion and 0 or 10 * s * (1 - card_amount))
         layer = card_amount
         push(panel(L, px, py, pw, ph, 18 * s, CANVAS, "24"))
         local sx, sy = px + pad, py + pad + (content_h - sh) / 2
         if has_art then still_at = { x = sx, y = sy, w = sw, h = sh } end
         local tx = has_art and (sx + sw + 14 * s) or sx
         local close_d = 26 * s
-        local tw = right - pad - tx
+        local tw = right - pad - tx - (desktop and 93 * s or 0)
         local text_y = py + pad
         local code = state.next.code:gsub("^(S%d+)(E%d+)$", "%1 %2")
-        local meta = "Up next" .. (code ~= "" and (" · " .. code) or "")
+        local meta = asking and "Are you still watching?" or ("Up next" .. (code ~= "" and (" · " .. code) or ""))
         local function clipped_line(y, value, size, color, bold, inset)
             local clip = string.format("{\\clip(%g,%g,%g,%g)}", tx, py, right - pad - inset, py + ph)
             push(clip .. text(L, tx, y, value, size, color, 7, bold, false))
         end
-        clipped_line(text_y + 2 * s, meta, 13 * s, LABEL, false, close_d)
+        if desktop then
+            clipped_line(text_y + 1 * s, "Next episode", 13 * s, LABEL, true, close_d)
+        else
+            clipped_line(text_y + 2 * s, meta, 13 * s, LABEL, false, asking and 0 or close_d)
+        end
         local fs_title = 16 * s
         local per_line = math.max(4, math.floor(tw / (fs_title * 0.47)))
         local letters = {}
@@ -1677,22 +2046,31 @@ local function render()
         local two = nil
         if after <= #letters then two = line_from(after, true) end
         local title_y = text_y + 22 * s
-        if one then clipped_line(title_y, one, fs_title, INK, true, 0) end
-        if two then clipped_line(title_y + fs_title * 1.3, two, fs_title, INK, true, 0) end
-        -- Dismiss, top right.
+        if desktop then
+            local heading = (code ~= "" and (code .. "  •  ") or "") .. (state.next.title or "")
+            clipped_line(title_y, heading, fs_title, INK, true, 88 * s)
+        else
+            if one then clipped_line(title_y, one, fs_title, INK, true, 0) end
+            if two then clipped_line(title_y + fs_title * 1.3, two, fs_title, INK, true, 0) end
+        end
+        -- Dismiss, top right. While asking, Exit below replaces it.
         local close = { x = right - pad - close_d + 6 * s, y = py + pad - 6 * s, w = close_d, h = close_d }
-        local close_warm = glide("next/close", hit(close) and 1 or 0, HOVER_S, now)
-        if close_warm > 0.01 then
+        if desktop then close.y = py + 1 * s end
+        local close_warm = glide("next/close", (not asking and hit(close)) and 1 or 0, HOVER_S, now)
+        if asking then close = nil end
+        if close and close_warm > 0.01 then
             push(string.format("{\\an7\\pos(%g,%g)\\bord0\\shad0\\1c&H%s&\\1a&H%s&\\p1}%s{\\p0}",
                 close.x, close.y, INK, fade_alpha("E0", close_warm), circle(close_d / 2)))
         end
         local arm = 4 * s
-        push(string.format("{\\an7\\pos(%g,%g)\\bord%g\\shad0\\3c&H%s&\\1a&HFF&\\p1}m 0 0 l %g %g m %g 0 l 0 %g{\\p0}",
-            close.x + close_d / 2 - arm, close.y + close_d / 2 - arm, 0.9 * s, close_warm > 0.5 and INK or LABEL,
-            arm * 2, arm * 2, arm * 2, arm * 2))
+        if close then
+            push(string.format("{\\an7\\pos(%g,%g)\\bord%g\\shad0\\3c&H%s&\\1a&HFF&\\p1}m 0 0 l %g %g m %g 0 l 0 %g{\\p0}",
+                close.x + close_d / 2 - arm, close.y + close_d / 2 - arm, 0.9 * s, close_warm > 0.5 and INK or LABEL,
+                arm * 2, arm * 2, arm * 2, arm * 2))
+        end
         -- Reserve the bottom row for Play now, with room above for two title lines.
         -- The countdown fill clips to the pill.
-        local counting = CONFIG.autoplay_next
+        local counting = CONFIG.autoplay_next and not asking and not state.next.ask
         local waited = state.next_waited
         local progress = waited
         if state.next_running and next_counting() and not state.reduce_motion then
@@ -1704,6 +2082,12 @@ local function render()
         local fs_pill, glyph = 15 * s, 8 * s
         local lw = #label * 0.43 * fs_pill
         local play = { x = tx, y = text_y + content_h - bh, w = 14 * s + glyph + 8 * s + lw + 14 * s, h = bh }
+        if desktop then
+            label = "Play"
+            play = { x = right - 86 * s, y = py + (ph - bh) / 2, w = 74 * s, h = bh }
+            local status = counting and string.format("Playing in %d s", left) or "Play next"
+            clipped_line(text_y + 44 * s, status, 13 * s, LABEL, false, 88 * s)
+        end
         local play_warm = glide("next/play", hit(play) and 1 or 0, HOVER_S, now)
         push(draw_shape(play.x, play.y, play.w, bh, bh / 2, INK, fade_alpha("00", 0.77 + 0.1 * play_warm)))
         if done > 0 then
@@ -1714,9 +2098,29 @@ local function render()
         local gx = play.x + 14 * s
         push(poly({ gx, play.y + bh / 2 - glyph * 0.6, gx + glyph, play.y + bh / 2, gx, play.y + bh / 2 + glyph * 0.6 }, CANVAS, "00"))
         push(text(L, gx + glyph + 8 * s, play.y + bh / 2, label, fs_pill, CANVAS, 4, true, false))
+        -- Exit hugs its label beside Play now. Its quiet fill is the minute
+        -- running out, the same grammar as the Play now countdown.
+        local exit = nil
+        if asking then
+            local secs = state.still.seconds
+            local remain = clamp(state.still.deadline - now, 0, secs)
+            local exit_label = string.format("Exit  %d", math.max(0, math.ceil(remain)))
+            local ew = 16 * s + #exit_label * 0.43 * fs_pill + 16 * s
+            exit = { x = play.x + play.w + 8 * s, y = play.y, w = ew, h = bh }
+            local exit_warm = glide("next/exit", hit(exit) and 1 or 0, HOVER_S, now)
+            push(draw_shape(exit.x, exit.y, ew, bh, bh / 2, INK, fade_alpha("E6", 0.4 + 0.6 * exit_warm)))
+            local spent = clamp(1 - remain / secs, 0, 1)
+            if spent > 0 then
+                push(string.format("{\\an7\\pos(%g,%g)\\clip(%d,%d,%d,%d)\\bord0\\shad0\\1c&H%s&\\1a&HCC&\\p1}%s{\\p0}",
+                    exit.x, exit.y, math.floor(exit.x), math.floor(exit.y), math.ceil(exit.x + ew * spent), math.ceil(exit.y + bh),
+                    INK, rounded_rect(ew, bh, bh / 2)))
+            end
+            push(text(L, exit.x + 16 * s, exit.y + bh / 2, exit_label, fs_pill, INK, 4, true, false))
+        end
         layer = 1
         if card_on then
             rects.nextPlay, rects.nextDismiss = play, close
+            rects.nextExit = exit
             rects.nextStill = still_at
             rects.next_card = { x = px, y = py, w = pw, h = ph }
         end
@@ -1743,9 +2147,40 @@ local function render()
         local px = panel_right - pw
         local py = L.dock_y - 14 * s - ph + (state.reduce_motion and 0 or 10 * s * (1 - info_amount))
         layer = info_amount
-        push(panel(L, px, py, pw, ph, 20 * s, CANVAS, "1C"))
-        push(text(L, px + inset, py + 26 * s, "This stream", 16 * s, INK, 4, true, false))
-        panel_rows(px + inset, py + 44 * s, pw - inset * 2, rows)
+        if state.desktop then
+            -- Keep the middle of the film readable. Source, picture and
+            -- audio are populated only from the currently decoded stream.
+            push(draw_shape(0, 0, w, h, 0, "000000", "50"))
+            local groups = { { "SOURCE" }, { "VIDEO" }, { "AUDIO & SUBTITLES" } }
+            for _, row in ipairs(rows) do
+                local index = (row[1] == "Source" or row[1] == "Container") and 1
+                    or (row[1] == "Audio" or row[1] == "Subtitles") and 3 or 2
+                local group = groups[index]
+                group[#group+1] = row
+            end
+            local unit = math.min(s, h / 300, w / 420)
+            px, pw, ph = 44 * unit, math.min(w - 88 * unit, 600 * unit), 0
+            for _, group in ipairs(groups) do if #group > 1 then ph = ph + 68 * unit end end
+            py = h - 30 * unit - ph
+            local y = py
+            for _, group in ipairs(groups) do
+                if #group > 1 then
+                    push(text(L, px, y, group[1], 12 * unit, LABEL, 7, true, false))
+                    local x, available = px, pw / (#group - 1)
+                    for i = 2, #group do
+                        local clip = string.format("{\\clip(%g,%g,%g,%g)}", x, y, x+available-6*unit, y+66*unit)
+                        push(clip .. text(L, x, y+19*unit, group[i][1], 12*unit, LABEL, 7, false, false))
+                        push(clip .. text(L, x, y+35*unit, group[i][2], 16*unit, INK, 7, true, false))
+                        x = x + available
+                    end
+                    y = y + 68 * unit
+                end
+            end
+        else
+            push(panel(L, px, py, pw, ph, 20 * s, CANVAS, "1C"))
+            push(text(L, px + inset, py + 26 * s, "This stream", 16 * s, INK, 4, true, false))
+            panel_rows(px + inset, py + 44 * s, pw - inset * 2, rows)
+        end
         layer = 1
         if state.info_open then rects.info_panel = { x = px, y = py, w = pw, h = ph } end
     end
@@ -1771,7 +2206,7 @@ local function render()
             push(chip_label(x, y, bw, bh, "Try another source", INK, "00"))
             rects.source = { x = x, y = y, w = bw, h = bh }
         end
-    elseif state.loading and not state.first_frame and CONFIG.loading then
+    elseif state.loading and not state.first_frame and CONFIG.loading and not state.desktop then
         push(string.format(
             "{\\an5\\pos(%g,%g)\\bord2\\shad0\\1c&H%s&\\3c&H000000&\\3a&H40&\\fs%g\\b1}Loading…",
             w / 2, h * 0.46, WHITE, 26 * L.s))
@@ -1797,11 +2232,9 @@ local function render()
     state.rects = rects
     state.seek.x, state.seek.w = L.seek_x, L.seek_w
 
-    overlay.res_x = w
-    overlay.res_y = h
-    overlay.data = table.concat(parts, "\n")
-    overlay.hidden = false
-    pcall(function() overlay:update() end)
+    frame.controls = table.concat(parts, "\n")
+    timeline.frame = frame
+    timeline.update(mx, my)
 end
 
 local function hide()
@@ -1822,18 +2255,23 @@ end
 local function tick()
     maybe_auto_skip()
     show_up_next()
+    chrome_motion.send_skip()
     if state.toast and mp.get_time() >= state.toast.expires then state.toast = nil end
     if not state.visible then
         if state.pause or state.menu or state.info_open or state.server_status then activity() end
+        chrome_motion.refresh_dock_timer()
         return
     end
     local now = mp.get_time()
-    if not state.pause and not state.menu and not state.info_open and not state.server_status and not state.seek_preview
+    if not state.pause and not state.menu and not state.info_open and not (state.desktop and state.cache_open)
+        and not state.server_status and not state.seek_preview
         and not state.held_seek and not (state.next_shown and not state.next_dismissed)
-        and not active_skip()
+        and not state.still
+        and not state.chapter_panel and not state.hold_original
+        and (state.desktop or not active_skip())
         -- Keep a deliberate hover alive even if a slow request outlasts
         -- the idle delay. Leaving the rail still clears and cancels it.
-        and not state.scene_request
+        and not scene.point
         and (now - state.last_activity) > HIDE_DELAY then
         hide()
         return
@@ -1846,6 +2284,26 @@ end
 -- old frame while the source is still waiting for bytes.
 local relative_pending = 0
 local last_seek_event = 0
+local flush_relative
+local relative_delay = 0.35
+-- Relative presses and a committed drag are mutually exclusive. Only
+-- wake for a real deadline. Position, restart and buffering changes
+-- already notify us while a seek is in flight.
+local seek_timer
+local function schedule_seek(delay, callback)
+    if seek_timer then seek_timer:kill(); seek_timer = nil end
+    if callback then seek_timer = mp.add_timeout(delay, callback) end
+end
+
+-- New media must not inherit resident paths, a queued read, a drag or a
+-- keyboard deadline, including when mpv loads a file without fastio-reset.
+local function reset_timeline()
+    timeline.suspend()
+    scene.recent, state.chapters = {}, nil
+    relative_pending, last_seek_event = 0, 0
+    schedule_seek()
+    state.held_seek, state.seek_preview, state.volume_drag = nil, nil, false
+end
 
 local function update_held_seek(restarted)
     local held = state.held_seek
@@ -1863,6 +2321,7 @@ local function update_held_seek(restarted)
     if not held.restarted and mp.get_time() < held.expires then return end
     if (error_s >= 0 and error_s <= 1) or (state.pause and math.abs(error_s) < 0.15) then
         state.held_seek = nil
+        schedule_seek()
         if state.visible then render() end
     end
 end
@@ -1947,12 +2406,14 @@ end
 
 local function queue_relative(delta)
     if drag_active then return end
+    timeline.suspend()
     state.held_seek = nil
     local base = state.time_pos or 0
     local before = base + relative_pending
     local target = clamp(before + delta, 0, state.duration or math.huge)
     relative_pending = target - base
     last_seek_event = mp.get_time()
+    schedule_seek(relative_delay, relative_pending ~= 0 and flush_relative or nil)
     state.seek_preview = relative_pending ~= 0 and target or nil
     local dir = delta < 0 and -1 or 1
     local previous = state.seek_feedback
@@ -1974,13 +2435,16 @@ local function queue_relative(delta)
     render()
 end
 
-local function flush_relative()
+flush_relative = function()
     if relative_pending == 0 then return end
     local now = mp.get_time()
-    if now - last_seek_event < 0.35 then return end
+    local remaining = last_seek_event + relative_delay - now
+    if remaining > 0 then schedule_seek(remaining, flush_relative); return end
+    schedule_seek()
     local intended = clamp((mp.get_property_number("time-pos") or state.time_pos or 0) + relative_pending, 0, state.duration or math.huge)
     -- mpv reports this seek back; with the dock hidden it must stay hidden.
     if not state.visible then state.quiet_until = now + 3 end
+    timeline.suspend()
     mp.commandv("seek", string.format("%.3f", relative_pending), "relative+exact")
     party_input(intended)
     relative_pending = 0
@@ -1989,24 +2453,31 @@ local function flush_relative()
 end
 
 local function queue_drag(x)
-    local dur = state.duration or 0
-    if dur <= 0 or not state.rects or not state.rects.seek then return end
+    if (state.duration or 0) <= 0 or not state.rects or not state.rects.seek then return end
     relative_pending, state.held_seek = 0, nil
-    drag_active = true
-    state.seek_preview = clamp((x - state.seek.x) / math.max(state.seek.w, 1), 0, 1) * dur
-    activity()
+    schedule_seek()
+    drag_active, state.preview_blocked = true, false
+    state.seek_preview = drag_time(x)
+    state.visible, state.last_activity = true, mp.get_time()
     render()
 end
 
--- Never seek on an idle timer. A person can hold the preview indefinitely.
-local function commit_drag(canceled)
+-- Read the release itself. Neither a pending hover redraw nor a missing last
+-- mouse-move event should alter the one exact seek made by this gesture.
+local function commit_drag(canceled, x)
     if not drag_active then return end
-    local target = state.seek_preview
-    drag_active, state.seek_preview = false, nil
+    local target = x and drag_time(x) or state.seek_preview
     if target and not canceled then
         state.held_seek = { target = target, expires = mp.get_time() + 3 }
-        local _, err = mp.commandv("seek", string.format("%.3f", target), "absolute+exact")
-        if err then state.held_seek = nil else party_input(target) end
+        local _, err = seek_absolute(target)
+        if err then
+            state.held_seek = nil
+        else
+            schedule_seek(3, function() update_held_seek(false) end)
+            party_input(target)
+        end
+    else
+        timeline.suspend()
     end
     render()
 end
@@ -2021,8 +2492,9 @@ local function set_volume_at(x)
     render()
 end
 
-local function on_click()
+local function on_click(pressed)
     activity()
+    if state.desktop_locked then return end
     local rects = state.rects
     local x, y = pointer()
     if not rects or not x then
@@ -2065,6 +2537,7 @@ local function on_click()
         return
     end
     if state.cache_open and rects.cache_panel and inside(x, y, rects.cache_panel) then return end
+    if state.desktop and state.cache_open then state.cache_open = false; render(); return end
     if rects.retry and inside(x, y, rects.retry) then
         state.retry_number = state.retry_number + 1
         mp.set_property("user-data/fastio-source", "retry-" .. state.retry_number)
@@ -2077,17 +2550,23 @@ local function on_click()
     if state.info_open then
         if rects.info_panel and inside(x, y, rects.info_panel) then return end
         state.info_open = false
+        if state.desktop then render(); return end
     end
     if rects.undo and inside(x, y, rects.undo) then
-        mp.commandv("seek", string.format("%.3f", state.toast.start_t), "absolute+exact")
+        seek_absolute(state.toast.start_t)
         state.toast = nil
         state.auto_done = {}
         render()
         return
     end
     if inside(x, y, rects.nextPlay) or inside(x, y, rects.nextStill) then
-        state.next_dismissed = true
+        state.next_dismissed, state.still = true, nil
         mp.set_property("user-data/fastio-next", "play|" .. state.next.session)
+        render()
+        return
+    elseif rects.nextExit and inside(x, y, rects.nextExit) then
+        state.next_dismissed, state.still = true, nil
+        mp.set_property("user-data/fastio-next", "exit|" .. state.next.session)
         render()
         return
     elseif rects.nextDismiss and inside(x, y, rects.nextDismiss) then
@@ -2100,12 +2579,12 @@ local function on_click()
     elseif rects.skip and inside(x, y, rects.skip) then
         local seg = active_skip()
         if seg then
-            mp.commandv("seek", string.format("%.3f", seg.end_t), "absolute+exact")
+            seek_absolute(seg.end_t)
         end
     elseif inside(x, y, rects.seek) and (state.duration or 0) > 0 then
         state.auto_done = {}
         state.toast = nil
-        queue_drag(x)
+        return queue_drag(x)
     elseif inside(x, y, rects.speed) then
         press("speed")
         toggle_menu("speed")
@@ -2131,6 +2610,16 @@ local function on_click()
         toggle_pause()
     elseif inside(x, y, rects.dock) then
         -- Clicks on the dock's empty space do nothing.
+    elseif pressed and state.desktop and state.desktop.hold > 0 and not state.pause and state.first_frame and not state.pip then
+        chrome_motion.release_hold(true)
+        state.hold_wait = mp.add_timeout(0.5, function()
+            state.hold_wait = nil
+            if state.pause or state.desktop_locked or not state.desktop or state.pip or state.menu then return end
+            state.hold_original = mp.get_property_number("speed") or 1
+            state.hold_value = state.desktop.hold
+            mp.set_property_number("speed", state.hold_value)
+            render()
+        end)
     else
         toggle_pause()
     end
@@ -2188,6 +2677,71 @@ local function observe_app(name, fn)
     end)
 end
 
+function chrome_motion.release_hold(cancel)
+    if state.hold_wait then
+        state.hold_wait:kill()
+        state.hold_wait = nil
+        if not cancel then toggle_pause() end
+    end
+    if state.hold_original then
+        if mp.get_property_number("speed") == state.hold_value then
+            mp.set_property_number("speed", state.hold_original)
+        end
+        state.hold_original, state.hold_value = nil, nil
+        render()
+    end
+end
+
+observe_app("user-data/fastio-desktop", function(_, value)
+    if not value then return end
+    local fields = {}
+    for part in value:gmatch("[^|]+") do fields[#fields + 1] = tonumber(part) end
+    if #fields ~= 5 or fields[1] <= 0 or fields[1] >= 0.5 or fields[2] <= 0 or fields[2] >= 1
+        or fields[3] <= 0 or fields[3] > 0.1 then return end
+    local previous = state.desktop
+    if timeline.active() and (not previous or previous.inset ~= fields[1]
+        or previous.line ~= fields[2] or previous.scale ~= fields[3]) then timeline.suspend() end
+    state.desktop = {inset=fields[1], line=fields[2], scale=fields[3],
+        hold=fields[4] >= 1.25 and fields[4] <= 3 and fields[4] or 0, status=fields[5] == 1}
+    chrome_motion.send_chapters()
+    chrome_motion.send_skip()
+    render()
+end)
+observe_app("user-data/fastio-lock", function(_, value)
+    state.desktop_locked = value == "1"
+    if state.desktop_locked then
+        chrome_motion.release_hold(true)
+        if drag_active then commit_drag(true) end
+        close_menu()
+    end
+    if state.desktop then activity(); render(); chrome_motion.send_skip() end
+end)
+observe_app("user-data/fastio-chapters-open", function(_, value)
+    state.chapter_panel = value == "1"
+    if state.desktop then activity(); render() end
+end)
+
+mp.register_script_message("fastio-desktop-action", function(action)
+    if not state.desktop then return end
+    if action == "cancel-hold" then chrome_motion.release_hold(true); return end
+    if state.desktop_locked then return end
+    if action == "toggle" then toggle_pause()
+    elseif action == "backward" then queue_relative(-10)
+    elseif action == "forward" then queue_relative(10)
+    elseif action == "cache" then state.cache_open, state.info_open = not state.cache_open, false
+    elseif action == "info" then state.info_open, state.cache_open = not state.info_open, false
+    elseif action == "close-panel" then state.cache_open, state.info_open = false, false
+    elseif action:sub(1, 5) == "skip|" then
+        local segment = active_skip()
+        if not segment or not state.first_frame or state.seeking or state.held_seek or drag_active or state.still
+            or (state.next_shown and not state.next_dismissed) or state.skip_notice ~= action:sub(6)
+            or state.skip_notice ~= string.format("%.3f|%.3f|%s", segment.start_t, segment.end_t, segment.label) then return end
+        seek_absolute(segment.end_t)
+    else return end
+    activity()
+    render()
+end)
+
 observe("pause", "native", function(_, v)
     local paused = v and true or false
     -- The dock's own button carries the change; nothing covers the picture.
@@ -2196,13 +2750,29 @@ observe("pause", "native", function(_, v)
         if chrome_motion.timer and not state.reduce_motion then chrome_motion.timer:resume() end
     end
     state.pause = paused
+    update_held_seek(false)
     activity()
 end)
+function timeline.on_seek()
+    local active = timeline.active()
+    timeline.suspend()
+    if active and state.visible then render() end
+end
+
 mp.register_event("seek", function()
+    timeline.on_seek()
     if not state.visible and mp.get_time() < (state.quiet_until or 0) then return end
     activity()
 end)
 mp.register_script_message("fastio-activity", activity)
+mp.register_script_message("fastio-open-menu", function(kind)
+    if kind ~= "audio" and kind ~= "sub" and kind ~= "speed" then return end
+    activity()
+    state.menu, state.track_page, state.menu_rects = kind, nil, {}
+    menu_session = menu_session + 1
+    publish_native_menu(kind)
+    render()
+end)
 observe_app("user-data/fastio-preview-coverage", function(_, value)
     local done, total, source, bytes = (value or ""):match("^(%d+)|(%d+)|([%w]+)|(%d+)$")
     done, total, bytes = tonumber(done), tonumber(total), tonumber(bytes)
@@ -2216,8 +2786,10 @@ end)
 observe_app("user-data/fastio-pip", function(_, value)
     state.pip = value == "1"
     if state.pip then
+        chrome_motion.release_hold(true)
         if drag_active then commit_drag(true) end
         bezel.close()
+        state.dock_submitted = false
         if overlay then overlay:remove() end
         hide()
     else
@@ -2232,7 +2804,16 @@ observe_app("user-data/fastio-reduce-motion", function(_, value)
 end)
 observe_app("user-data/fastio-native-hover", function(_, v)
     state.native_hover = v
-    if v and v ~= "outside" then activity() end
+    if v == "outside" then
+        state.pointer_left = true
+        if timeline.active() then
+            timeline.suspend()
+            render()
+        end
+    elseif v then
+        state.pointer_left = false
+        activity()
+    end
 end)
 observe("volume", "native", function(_, v)
     local volume = v or 100
@@ -2251,13 +2832,21 @@ observe("mute", "native", function(_, v)
     end
 end)
 observe("speed", "native", function(_, v) state.speed = v or 1.0 end)
-observe("duration", "native", function(_, v) state.duration = v end)
+observe("duration", "native", function(_, v)
+    if state.duration == v then return end
+    state.duration = v
+    if timeline.active() then
+        if not v or v <= 0 then timeline.suspend() end
+        render()
+    end
+end)
 observe("time-pos", "native", function(_, v)
     state.time_pos = v
     update_held_seek(false)
 end)
 observe("seeking", "native", function(_, v)
     state.seeking = v == true
+    if state.seeking then timeline.on_seek() end
     update_held_seek(false)
 end)
 -- MARK: buffering ring
@@ -2342,17 +2931,17 @@ end
 
 observe("paused-for-cache", "native", function(_, value)
     state.buffering_since = value and (state.buffering_since or mp.get_time()) or nil
-    if value then ring_wake() end
+    if value then ring_wake() else update_held_seek(false) end
 end)
-observe("demuxer-cache-time", "native", function(_, v) state.cache_time = v end)
-observe("demuxer-cache-state", "native", function(_, value)
-    state.demuxer_ranges = type(value) == "table" and value["seekable-ranges"] or {}
-    if type(state.demuxer_ranges) ~= "table" then state.demuxer_ranges = {} end
-    state.demuxer_bytes = type(value) == "table" and tonumber(value["total-bytes"]) or nil
-end)
-observe("osd-dimensions", "native", function(_, v)
-    if v and v.w and v.h then state.dims.w, state.dims.h = v.w, v.h end
-end)
+function timeline.resize(v)
+    local w, h = v and v.w or 0, v and v.h or 0
+    if w == state.dims.w and h == state.dims.h then return false end
+    timeline.suspend()
+    state.dims.w, state.dims.h = w, h
+    if state.visible then render() end
+    return true
+end
+observe("osd-dimensions", "native", function(_, v) timeline.resize(v) end)
 observe("media-title", "string", function(_, v)
     if v and v ~= "" then state.title = v end
 end)
@@ -2381,7 +2970,10 @@ observe_app("user-data/fastio-menu-closed", function(_, v)
 end)
 -- Keep an open app menu in step with the player (ticks, new tracks).
 for _, name in ipairs({ "sid", "aid", "speed", "sub-scale", "sub-border-style", "sub-delay", "audio-delay", "audio-channels", "secondary-sid", "secondary-sub-delay", "secondary-sub-pos", "sub-visibility", "secondary-sub-visibility", "track-list" }) do
-    mp.observe_property(name, "native", function() publish_native_menu() end)
+    mp.observe_property(name, "native", function()
+        if name == "sid" or name == "track-list" then chrome_motion.apply_sub_profile() end
+        publish_native_menu()
+    end)
 end
 -- The app saves the subtitle size, however it was changed.
 mp.observe_property("sub-scale", "native", function() publish_sub_style() end)
@@ -2445,7 +3037,9 @@ mp.register_script_message("fastio-status", function(payload)
         state.recovery_kind, state.server_status = "buffer", payload:sub(8)
     elseif payload and payload:sub(1, 10) == "retryable\n" then
         state.recovery_kind, state.server_status = "retryable", payload:sub(11)
-    elseif payload == "switching" then state.server_status = "switching"
+    elseif payload == "switching" then
+        reset_timeline()
+        state.server_status = "switching"
     elseif payload and payload:sub(1, 7) == "failed\n" then state.server_status = payload:sub(8)
     else state.server_status = nil end
     state.visible = true
@@ -2456,17 +3050,14 @@ end)
 mp.register_script_message("fastio-peer-stats", function(text) state.peer_stats = text end)
 
 mp.register_script_message("fastio-reset", function()
+    chrome_motion.release_hold(true)
+    state.sub_profiles = nil
+    state.desktop_locked, state.chapter_panel, state.skip_notice = false, false, nil
+    if state.desktop then mp.set_property("user-data/fastio-skip-prompt", "") end
     state.scene_coverage, state.scene_build_paused = nil, true
     mp.set_property("user-data/fastio-build-paused", "yes")
-    recent_scenes = {}
-    clear_scene()
-    state.peer_stats = nil
-    -- This message precedes loadfile on a reused player. Input queued for the
-    -- previous file must never be committed against its replacement.
-    relative_pending, last_seek_event, drag_active = 0, 0, false
-    state.held_seek, state.seeking = nil, false
-    state.volume_drag = false
-    state.seek_preview = nil
+    reset_timeline()
+    state.peer_stats, state.seeking = nil, false
     state.seek_feedback, state.press, state.quiet_until = nil, nil, nil
     bezel.close()
     state.seek_amount, state.glides, state.glide_until = {}, {}, 0
@@ -2485,6 +3076,7 @@ mp.register_script_message("fastio-reset", function()
     reset_countdown()
     drop_next_still()
     state.next_still_want, state.previous_channels = nil, nil
+    state.still, state.next_asked = nil, false
     state.info_open, state.cache_open = false, false
     close_menu()
     state.menu_panel = nil
@@ -2492,6 +3084,7 @@ mp.register_script_message("fastio-reset", function()
     if ring.overlay then ring.overlay:remove() end
     ring.shown, ring.last = 0, mp.get_time()
     state.loading = true
+    state.dock_submitted, state.published_opacity = false, nil
     state.first_frame = false
     state.server_status, state.recovery_kind = nil, nil
     state.cache_snapshot = nil
@@ -2502,6 +3095,7 @@ mp.register_script_message("fastio-reset", function()
     state.next_requested = false
     state.skip_extra = {}
     state.skip_segments = {}
+    chrome_motion.send_skip()
     state.auto_done = {}
     state.buffering_since = nil
     state.visible = true
@@ -2509,59 +3103,71 @@ mp.register_script_message("fastio-reset", function()
     render()
 end)
 
-local function remember_scene(path, first, limit, request)
+local function remember_scene(image)
     if not utils.file_info then return end
-    for i = #recent_scenes, 1, -1 do
-        if recent_scenes[i].path == path then table.remove(recent_scenes, i); break end
+    for i = #scene.recent, 1, -1 do
+        if scene.recent[i].path == image.path then table.remove(scene.recent, i); break end
     end
-    recent_scenes[#recent_scenes + 1] = { path = path, first = first, limit = limit,
-        w = request.w, h = request.h }
-    if #recent_scenes > 256 then table.remove(recent_scenes, 1) end
+    scene.recent[#scene.recent + 1] = image
+    if #scene.recent > SCENE_CACHE_LIMIT then table.remove(scene.recent, 1) end
 end
 
-mp.register_script_message("fastio-scene-stored", function(payload)
+-- A stored notification can describe a prepared neighbour. A preview must
+-- describe its own sample. Neither ID is evidence of where the cursor is now.
+function scene.receive(payload, stored)
     local lines = payload_lines(payload)
-    local request = state.scene_request
-    local target, sampled = tonumber(lines[1]), tonumber(lines[5])
-    if not request or not target or target <= sweep.floor or target > request.id
-        or not lines[2] or not lines[2]:match("%.still%.bgra$") then return end
+    local id, path = tonumber(lines[1]), lines[2]
+    local request = scene.requests[id]
+    if not request or not path or path == "" then return end
+    local single = path:match("%.still%.bgra$") ~= nil
     local first, limit = tonumber(lines[3]), tonumber(lines[4])
-    if first and limit and first >= 0 and first < limit and limit <= 604800 then
-        remember_scene(lines[2], first, limit, request)
-        -- Use a late result only during this same sweep. Sequence numbers
-        -- also work moving backwards. An older reply can never roll it back.
-        if sampled and sampled > sweep.floor and sampled < target and not state.scene_image
-            and (not sweep.still or sampled > sweep.still.id) and mp.get_time() < sweep.until_time then
-            sweep.still = { id = sampled, path = lines[2], at = -math.huge }
-            render()
-        end
+    if single or lines[3] or lines[4] then
+        if not (first and limit and first >= 0 and first < limit and limit <= 604800) then return end
     end
-end)
-
-mp.register_script_message("fastio-scene-preview", function(payload)
-    local lines = payload_lines(payload)
-    local request = state.scene_request
-    if not request or tonumber(lines[1]) ~= request.id or not lines[2] or lines[2] == ""
-        or state.scene_image then return end
-    local first, limit = tonumber(lines[3]), tonumber(lines[4])
-    if not (first and limit and first >= 0 and first <= request.time / 1000
-        and request.time / 1000 < limit and limit <= 604800) then first, limit = nil, nil end
-    local single = lines[2]:match("%.still%.bgra$") ~= nil
-    if single and first and limit then remember_scene(lines[2], first, limit, request) end
-    sweep.still = nil
-    state.scene_image = { id = request.id, path = lines[2], at = single and -math.huge or mp.get_time(),
-        first = first, limit = limit }
+    if stored then
+        if not single then return end
+        if lines[5] then
+            local sampled = tonumber(lines[5])
+            local source = scene.requests[sampled]
+            if not source or sampled > id or not (first <= source.time / 1000 and source.time / 1000 < limit) then return end
+        end
+    else
+        if first and not (first <= request.time / 1000 and request.time / 1000 < limit) then return end
+        if not single and request ~= state.scene_request then return end
+    end
+    -- A resize notification can still be queued behind this reply, even
+    -- when the preview's own width and height did not change.
+    local dims = mp.get_property_native("osd-dimensions")
+    if dims and dims.w and dims.h and timeline.resize(dims) then return end
+    local image = { id = id, path = path, first = first, limit = limit, time = request.time,
+        w = request.w, h = request.h, at = single and -math.huge or mp.get_time() }
+    if not stored then request.resolved = image end
+    if single then remember_scene(image) end
+    timeline.sync_pointer()
+    if state.scene_image or not scene.matches(image, scene.point) then return end
+    if stored or request ~= state.scene_request then
+        image = remembered_scene(scene.point)
+        if not image then return end
+        scene.cancel_load()
+    else
+        scene.cancel_timer()
+    end
+    state.scene_image = image
     if not single and chrome_motion.timer and not state.reduce_motion then chrome_motion.timer:resume() end
-    render()
-end)
+    if timeline.timer then timeline.paint() else scene.place(mp.get_time()) end
+end
+
+mp.register_script_message("fastio-scene-stored", function(payload) scene.receive(payload, true) end)
+mp.register_script_message("fastio-scene-preview", function(payload) scene.receive(payload, false) end)
 
 mp.register_script_message("fastio-pointer-entered", function()
-    state.pointer_left = false
+    state.pointer_left, state.preview_blocked = false, false
     render()
 end)
 
 mp.register_script_message("fastio-pointer-left", function()
     state.pointer_left = true
+    timeline.suspend()
     render()
 end)
 
@@ -2574,12 +3180,18 @@ mp.register_script_message("fastio-options", function(payload)
     CONFIG.skip_outro = values[4] == true
     CONFIG.autoplay_next = values[5] == true
     CONFIG.loading = values[6] == true
+    chrome_motion.refresh_dock_timer()
+    chrome_motion.send_skip()
 end)
 
 local function first_frame()
     state.first_frame = true
     state.loading = false
-    state.buffering_since = nil
+    -- A slow resume shows its first picture while mpv still fills the reserve.
+    local waiting = mp.get_property_native("paused-for-cache") == true
+    state.buffering_since = waiting and (state.buffering_since or mp.get_time()) or nil
+    if waiting then ring_wake() end
+    chrome_motion.send_skip()
     if state.visible then render() end
 end
 mp.register_script_message("fastio-first-frame", first_frame)
@@ -2606,18 +3218,53 @@ mp.register_script_message("fastio-next", function(payload)
         reset_countdown()
         drop_next_still()
         state.next_dismissed, state.next_still_want = false, nil
+        state.next_asked, state.still = false, nil
     end
+    local answered = state.next and state.next.session == session and state.next.answered
     state.next = nil
     if session and session ~= "" then
+        -- Optional lines after the session: "ask", then an exact-size still.
+        local ask, still = false, nil
+        local i = 5
+        while lines[i] do
+            if lines[i] == "ask" then ask = true
+            elseif lines[i]:match("%.bgra$") then
+                still = { path = lines[i], w = tonumber(lines[i + 1]), h = tonumber(lines[i + 2]) }
+                break
+            end
+            i = i + 1
+        end
         state.next = {
             session = session, at = clamp(tonumber(lines[1]) or 0.99, 0, 1),
-            code = lines[2], title = lines[3],
-            still = lines[5] and lines[5]:match("%.bgra$") and
-                { path = lines[5], w = tonumber(lines[6]), h = tonumber(lines[7]) } or nil,
+            code = lines[2], title = lines[3], ask = ask and not answered, answered = answered, still = still,
         }
         show_up_next()
     end
+    chrome_motion.refresh_dock_timer()
     if state.visible then render() end
+end)
+
+-- "Are you still watching?": open|seconds|session, clear|session (count down
+-- as usual), done|session (answered or exited; the card is spent).
+mp.register_script_message("fastio-still", function(payload)
+    local kind, rest = (payload or ""):match("^(%a+)|(.+)$")
+    local seconds, session = nil, rest
+    if kind == "open" then seconds, session = (rest or ""):match("^(%d+)|(.+)$") end
+    if not kind or not state.next or state.next.session ~= session then return end
+    if kind == "open" then
+        local secs = clamp(tonumber(seconds) or 60, 1, 600)
+        state.still = { seconds = secs, deadline = mp.get_time() + secs }
+        state.next.ask = false
+        state.visible, state.last_activity = true, mp.get_time()
+    elseif kind == "clear" then
+        state.still, state.next.ask, state.next.answered = nil, false, true
+    elseif kind == "done" then
+        state.still, state.next_dismissed, state.next.ask, state.next.answered = nil, true, false, true
+    else
+        return
+    end
+    chrome_motion.refresh_dock_timer()
+    render()
 end)
 
 -- Optional app/plugin segments: one "start|end|label" per line.
@@ -2637,27 +3284,52 @@ end)
 
 observe("chapter-list", "native", function()
     rebuild_skip_segments()
+    chrome_motion.send_chapters()
 end)
 
 observe("filename", "string", function(_, v)
     if (not state.title or state.title == "") and v then state.title = v end
 end)
 observe("mouse-pos", "native", function(_, v)
-    if v and v.x and v.y then
-        activity()
+    if state.pointer_left or state.pip then return end
+    if not has_pointer(v) then
+        if timeline.active() then
+            timeline.suspend()
+            render()
+        end
+        return
+    end
+    local frame = timeline.frame
+    if state.preview_blocked and frame and frame.mx == v.x and frame.my == v.y then return end
+    state.last_activity, state.preview_blocked = mp.get_time(), false
+    local on_rail = state.rects and inside(v.x, v.y, state.rects.seek)
+    if not state.visible or not frame then
+        state.visible = true
+        render()
+    elseif state.volume_drag then
+        set_volume_at(v.x)
+    elseif drag_active or (on_rail and frame.hovered) then
+        if frame.mx == v.x and frame.my == v.y then return end
+        timeline.update(v.x, v.y, true)
+    else
         local over
         for id, r in pairs(state.rects or {}) do
             if type(r) == "table" and r.w and id ~= "dock" and inside(v.x, v.y, r) and (not over or id > over) then over = id end
         end
-        if (over ~= state.over or over == "seek") and not drag_active and not state.volume_drag then render() end
+        if over ~= state.over or frame.hovered or scene.point then render() end
         state.over = over
-        if drag_active then queue_drag(v.x) elseif state.volume_drag then set_volume_at(v.x) end
     end
 end)
 
+mp.register_event("start-file", function()
+    reset_timeline()
+    state.first_frame = false
+    if state.visible then render() end
+end)
+
 mp.register_event("file-loaded", function()
-    recent_scenes = {}
-    clear_scene()
+    state.dock_submitted = false
+    reset_timeline()
     local title = mp.get_property("media-title")
     if title and title ~= "" then state.title = title end
     reset_countdown()
@@ -2671,16 +3343,17 @@ mp.register_event("file-loaded", function()
     state.fetch_rate, state.fetch_last, state.demuxer_bytes = nil, nil, nil
     state.demuxer_ranges = {}
     rebuild_skip_segments()
-    activity()
+    state.visible, state.last_activity = true, mp.get_time()
+    render()
 end)
 
 mp.register_event("end-file", function()
-    recent_scenes = {}
-    clear_scene()
+    reset_timeline()
     drop_next_still()
     reset_countdown()
+    state.still = nil
     state.first_frame = false
-    relative_pending, drag_active, state.held_seek, state.seek_preview = 0, false, nil, nil
+    if state.visible then render() end
 end)
 
 local ok, created = pcall(mp.create_osd_overlay, "ass-events")
@@ -2695,19 +3368,27 @@ if overlay then
     chrome_motion.timer:kill()
     if mp.add_forced_key_binding then
         mp.add_forced_key_binding("MBTN_LEFT", "fastio-osc-click", function(e)
+            -- Button events can lead the mouse observer. Use the live property
+            -- for hit testing and the final target, dropping superseded draws.
             if e.event == "up" then
+                chrome_motion.release_hold(e.canceled)
                 state.volume_drag = false
                 if drag_active then
                     local x = pointer()
-                    if x and not e.canceled then queue_drag(x) end
-                    commit_drag(e.canceled)
+                    commit_drag(e.canceled or not x, x)
+                elseif timeline.timer then
+                    timeline.cancel_move()
+                    timeline.flush()
                 end
             elseif e.event == "down" or e.event == "press" then
-                on_click()
+                timeline.cancel_move()
+                on_click(e.event == "down")
                 if e.event == "press" then commit_drag() end
             end
         end, { complex = true })
         mp.add_forced_key_binding("MBTN_LEFT_DBL", "fastio-osc-dblclick", function()
+            chrome_motion.release_hold(true)
+            if state.desktop_locked then return end
             activity()
             -- The host window owns fullscreen; libmpv's render API has no window.
             -- Double clicks on the dock or a menu (say, tapping +10 twice)
@@ -2802,6 +3483,7 @@ if overlay then
         end)
     end
     mp.register_event("shutdown", function()
+        timeline.suspend()
         set_seek_mouse_area(nil)
         drop_next_still()
         pcall(function() overlay:remove() end)
@@ -2810,11 +3492,7 @@ if overlay then
     state.visible = true
     state.last_activity = mp.get_time()
     render()
-    mp.add_periodic_timer(0.05, function()
-        flush_relative()
-        update_held_seek(false)
-    end)
-    mp.add_periodic_timer(0.2, tick)
+    dock_timer = mp.add_periodic_timer(0.2, tick)
 else
     msg.warn("fastio osc: OSD overlay unavailable")
 end

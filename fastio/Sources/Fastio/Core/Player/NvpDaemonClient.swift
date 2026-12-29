@@ -1,14 +1,12 @@
 import Foundation
 import Darwin
 import CryptoKit
+import Dispatch
 
-// MARK: - nvp daemon client (stage5 N)
-//
-// One long-lived `nvp daemon --control <sock>` owns the warm mpv, cache, link
-// table and prefetch. The app talks newline-JSON over that socket. Every op is
-// capability-gated by `{"op":"stats"}` returning `{"ok":true}`; callers fall
-// back to the old per-session path when the daemon is not present. A crash is
-// restarted at most three times in a rolling ten-minute window.
+// One long-lived daemon owns the two-title cache and shared transfer
+// budget. Its control protocol is newline JSON with ordered replies and
+// keyed preparation events. Background clients share a capability probe. Foreground sessions
+// can verify their required player mode directly during startup.
 
 struct NvpDaemonEvent: Sendable {
     enum Kind: String, Sendable {
@@ -34,6 +32,14 @@ enum NvpDaemonError: Error, Sendable {
     case disconnected
 }
 
+enum NvpProxyResult: Equatable, Sendable {
+    case ready(URL)
+    case failed(ProviderSourceIssue)
+    case timedOut
+    case unavailable
+    case cancelled
+}
+
 private struct NvpReply: Sendable {
     let ok: Bool
     let err: String?
@@ -46,15 +52,86 @@ private struct NvpReply: Sendable {
     var cacheKey: String? = nil
     var proxyPort: Int? = nil
     var aheadSeconds: Double? = nil
+    var playerSocket: String? = nil
+    var rewindOnDisk: Bool? = nil
+    var measuredBytes: Int64? = nil
+    var ramOnlyAhead = false
+    var owner: String? = nil
+    var seekCommitVersion: Int? = nil
 }
 
 private final class NvpPending {
     let id: UUID
     let continuation: CheckedContinuation<NvpReply, Error>
+    let stats: Stats
+    let opening: UInt64?
+    var timer: Task<Void, Never>?
 
-    init(id: UUID, continuation: CheckedContinuation<NvpReply, Error>) {
+    enum Stats { case none, preparation, health, snapshot, both }
+
+    init(id: UUID, stats: Stats, opening: UInt64?, continuation: CheckedContinuation<NvpReply, Error>) {
         self.id = id
+        self.stats = stats
+        self.opening = opening
         self.continuation = continuation
+    }
+}
+
+/// Keep the descriptor alive until the old reader and any queued writes have
+/// drained. A reconnect must never deliver their bytes to a reused descriptor.
+private final class NvpConnection: Sendable {
+    let fd: Int32
+    init(_ fd: Int32) { self.fd = fd }
+    deinit { Darwin.close(fd) }
+}
+
+/// Diagnostic only. Serializing here lets restarts share a single digest
+/// without holding the daemon actor during file I/O or hashing. A replacement
+/// at the same path or an in-place update must invalidate the cached result.
+private actor NvpExecutableDigest {
+    static let shared = NvpExecutableDigest()
+
+    private struct Identity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified: time_t
+        let modifiedNanos: Int
+        let changed: time_t
+        let changedNanos: Int
+
+        init?(_ file: FileHandle) {
+            var info = stat()
+            guard fstat(file.fileDescriptor, &info) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changed = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    private var cached: (identity: Identity, digest: String)?
+
+    func digest(at path: String) -> String {
+        guard let file = FileHandle(forReadingAtPath: path) else { return "unreadable" }
+        defer { try? file.close() }
+        guard let identity = Identity(file) else { return "unreadable" }
+        if let cached, cached.identity == identity { return cached.digest }
+        do {
+            var hash = SHA256()
+            while let chunk = try file.read(upToCount: 1 << 20), !chunk.isEmpty {
+                hash.update(data: chunk)
+            }
+            guard Identity(file) == identity else { return "changed" }
+            let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            cached = (identity, digest)
+            return digest
+        } catch {
+            return "unreadable"
+        }
     }
 }
 
@@ -104,10 +181,13 @@ actor NvpDaemonClient {
     private static let socketRestartLimit = 2
     private static let socketRestartBlock: TimeInterval = 60
 
-    private let queue = DispatchQueue(label: "com.fastio.nvp-daemon.io", qos: .utility)
-    private let readQueue = DispatchQueue(label: "com.fastio.nvp-daemon.read", qos: .utility)
-    private var fd: Int32 = -1
-    private var readerRunning = false
+    private let queue = DispatchQueue(label: "com.fastio.nvp-daemon.io", qos: .userInitiated)
+    private let readQueue = DispatchQueue(label: "com.fastio.nvp-daemon.read", qos: .userInitiated)
+    private var connection: NvpConnection?
+    private var supportsSeekCommit: Bool?
+    private var fd: Int32 { connection?.fd ?? -1 }
+    private var connecting: (id: UUID, task: Task<Bool, Never>)?
+    private var probing: (id: UUID, task: Task<Bool, Never>)?
     private var pending: [NvpPending] = []
     private var eventConsumers: [UUID: AsyncStream<NvpDaemonEvent>.Continuation] = [:]
 
@@ -122,6 +202,79 @@ actor NvpDaemonClient {
     private var logBuffer = Data()
     private var sourceIssue: (key: String, issue: ProviderSourceIssue)?
     private var openingKey: String?
+    private var openEpoch: UInt64 = 0
+    // Accessed only by the daemon actor. The open acknowledgement and an
+    // event may share a read, before the session gets a chance to subscribe.
+    private final class ProxyPreparation {
+        let epoch: UInt64
+        let key: String
+        let owner: UUID
+        var acknowledged = false
+        var generation: UInt64?
+        var submitted = false
+        var lastSeekSerial: UInt64 = 0
+        var result: NvpProxyResult?
+        var failureHealth: NvpOriginHealth?
+        var waiters: [UUID: (CheckedContinuation<NvpProxyResult, Never>, Task<Void, Never>)] = [:]
+        var probe: Task<Void, Never>?
+        var retryMS = 8
+        var pendingProbes = 0
+
+        init(epoch: UInt64, key: String, owner: UUID) {
+            self.epoch = epoch
+            self.key = key
+            self.owner = owner
+        }
+
+        func finish(_ result: NvpProxyResult) {
+            self.result = result
+            probe?.cancel()
+            probe = nil
+            for (waiter, timer) in waiters.values {
+                timer.cancel()
+                waiter.resume(returning: result)
+            }
+            waiters.removeAll()
+        }
+    }
+
+    private var preparation: ProxyPreparation?
+
+    private func retireOpen() {
+        openEpoch &+= 1
+        preparation?.finish(.cancelled)
+        preparation = nil
+        activeKey = nil
+        openingKey = nil
+        sourceIssue = nil
+    }
+
+    // At most the two entries nvp can hold. A stale cancellation may only
+    // drop the exact speculative request it owns, never a later open or warm.
+    private final class WarmRecord {
+        var owner: UUID
+        let tag: String
+        var kind: PlaybackWarmTarget.Kind
+        let at: Double
+        var issued = ContinuousClock.now
+        var failed = false
+        var result: Bool?
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+
+        init(owner: UUID, tag: String, kind: PlaybackWarmTarget.Kind, at: Double) {
+            self.owner = owner
+            self.tag = tag
+            self.kind = kind
+            self.at = at
+        }
+
+        func finish(_ admitted: Bool) {
+            result = admitted
+            for waiter in waiters { waiter.resume(returning: admitted) }
+            waiters.removeAll()
+        }
+    }
+    private var warms: [String: WarmRecord] = [:]
     func knownSourceIssue(for key: String) -> ProviderSourceIssue? {
         sourceIssue?.key == key ? sourceIssue?.issue : nil
     }
@@ -135,20 +288,49 @@ actor NvpDaemonClient {
     private var restartBlockedUntil = Date.distantPast
     private var socketRestartInFlight = false
     /// Test-only: replace the `/usr/bin/nice nvp daemon` command line.
-    static var spawnOverride: (@Sendable () -> Process)?
+    nonisolated(unsafe) static var spawnOverride: (@Sendable () -> Process)?
 
     private init() {}
+
+    /// Offline protocol fixtures own one end of a private socket pair. No
+    /// process is launched and the app's production socket is never touched.
+    static func connectedForTests(_ descriptor: Int32) async -> NvpDaemonClient {
+        let client = NvpDaemonClient()
+        await client.installConnection(descriptor, fixture: true)
+        return client
+    }
 
     // MARK: Lifecycle
 
     /// Auto-started at launch; idempotent.
     func start() {
-        guard !unsupported, process?.isRunning != true else { return }
+        guard !unsupported, !socketRestartInFlight, Date() >= restartBlockedUntil,
+              process?.isRunning != true else { return }
+        stopping = false
         spawnDaemon()
+    }
+
+    /// Connect without changing the current player mode or issuing a stats
+    /// request. Concurrent prewarms and opens share one connection attempt.
+    func prepareForPlayback() async {
+        guard !Task.isCancelled, !stopping else { return }
+        _ = await ensureConnected()
+    }
+
+    private func cancelStartup() {
+        connecting?.task.cancel()
+        connecting = nil
+        probing?.task.cancel()
+        probing = nil
+        capability = nil
+        capabilityCheckedAt = .distantPast
+        retireOpen()
+        warms.removeAll()
     }
 
     func shutdown() {
         stopping = true
+        cancelStartup()
         connectFailures = 0
         closeConnection()
         process?.terminate()
@@ -163,6 +345,7 @@ actor NvpDaemonClient {
     func unreachableRestartCountForTests() -> Int { socketRestarts.count }
 
     func resetForTests() {
+        cancelStartup()
         closeConnection()
         process?.terminate()
         process = nil
@@ -177,29 +360,35 @@ actor NvpDaemonClient {
         capability = nil
         capabilityCheckedAt = .distantPast
         connectedOnce = false
+        activeKey = nil
+        openingKey = nil
+        sourceIssue = nil
     }
 
     // MARK: Capability
 
     func isAvailable() async -> Bool {
+        guard !Task.isCancelled, !stopping else { return false }
         if let capability,
            Date().timeIntervalSince(capabilityCheckedAt) < Self.capabilityTTL {
             return capability
         }
-        let available: Bool
-        do {
-            let reply = try await request(["op": "stats"])
-            available = reply.ok
-        } catch {
-            available = false
+        if let probing { return await probing.task.value }
+        let id = UUID()
+        let task = Task {
+            let available = await stats()
+            guard !Task.isCancelled, probing?.id == id else { return false }
+            probing = nil
+            capability = available
+            capabilityCheckedAt = Date()
+            return available
         }
-        capability = available
-        capabilityCheckedAt = Date()
-        return available
+        probing = (id, task)
+        return await task.value
     }
 
-    /// Cache keys never contain URLs. X5 has only a playback key, so it uses
-    /// that; torrent paths build the daemon's `hash/file/size` form.
+    /// Every speculative path must send the same hash/file/size key as
+    /// open. A history ID alone is not a valid daemon cache key.
     nonisolated static func cacheKey(hash: String?, fileIdx: Int?, size: Int64?) -> String {
         let value = (hash ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if value.isEmpty { return "" }
@@ -210,32 +399,54 @@ actor NvpDaemonClient {
 
     @discardableResult
     func open(key: String, url: String, start: Double, windowID: String?,
-              sizeBytes: Int64? = nil, durationSeconds: Double? = nil) async -> Bool {
-        let (reprobe, measurementTag) = await MainActor.run {
-            let scope = PlaybackSourceAttempt.Scope.current
-            return (RejectedPlaybackSources.shared.needsReprobe(cacheKey: key, scope: scope),
-                    PlaybackSourceAttempt.measurementTag(url: url, scope: scope))
-        }
-        sourceIssue = nil
+              sizeBytes: Int64? = nil, durationSeconds: Double? = nil, owner: UUID? = nil) async -> Bool {
+        guard !Task.isCancelled, !stopping else { return false }
+        retireOpen()
+        let epoch = openEpoch
         openingKey = key
+        if let owner { preparation = ProxyPreparation(epoch: epoch, key: key, owner: owner) }
+        let (reprobe, scope) = await MainActor.run {
+            let scope = PlaybackSourceAttempt.Scope.current
+            return (RejectedPlaybackSources.shared.needsReprobe(cacheKey: key, scope: scope), scope)
+        }
+        guard !Task.isCancelled, epoch == openEpoch else { return false }
+        if let failed = warms[key], failed.failed {
+            // A failed prepare has no cache to adopt. Retire that entry or
+            // the daemon will wait for an already finished preparation.
+            await discardWarm(key: key, owner: failed.owner)
+            guard !Task.isCancelled, epoch == openEpoch else { return false }
+        }
+        warms.removeAll(keepingCapacity: true)
         var op: [String: Any] = [
             "op": "open",
             "key": key,
             "url": url,
             "start": start
         ]
-        op["source_measurement"] = measurementTag
+        op["source_measurement"] = PlaybackSourceAttempt.measurementTag(url: url, scope: scope)
+        if let owner {
+            op["owner"] = owner.uuidString
+            // Opt in on open itself. Older helpers ignore both fields and
+            // return a plain acknowledgement, which selects the fallback.
+            op["prepare_wait"] = true
+            op["request_id"] = epoch
+        }
         if reprobe { op["recheck_placeholder"] = true }
         if let windowID { op["wid"] = windowID } else { op["wid"] = NSNull() }
         if let sizeBytes, sizeBytes > 0 { op["size_bytes"] = sizeBytes }
         if let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 {
             op["duration_s"] = durationSeconds
         }
-        let fingerprint = SHA256.hash(data: Data(url.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        NSLog("nvp open id=%@ start=%.3f size=%lld", fingerprint, start, sizeBytes ?? 0)
-        let opened = await ok(op)
-        if opened { activeKey = key; originFailures = 0 }
-        return opened
+        let reply = try? await request(op, stats: .preparation, opening: epoch)
+        guard epoch == openEpoch else { return false }
+        if let owner, Task.isCancelled {
+            await releaseEmbedded(owner: owner)
+            return false
+        }
+        guard reply?.ok == true else { return false }
+        activeKey = key
+        originFailures = 0
+        return true
     }
 
     func loadOSCIfNeeded(path: String, ipc: MpvIPC) {
@@ -246,15 +457,9 @@ actor NvpDaemonClient {
 
     @discardableResult
     func prefetch(key: String, url: String, at: Double, bytes: Int) async -> Bool {
-        let tag = await MainActor.run { PlaybackSourceAttempt.measurementTag(url: url, scope: .current) }
-        return await ok([
-            "op": "prefetch",
-            "source_measurement": tag,
-            "key": key,
-            "url": url,
-            "at": at,
-            "bytes": bytes
-        ])
+        let scope = await PlaybackSourceAttempt.Scope.current
+        return await prepareWarm(.init(kind: .resume(bytes: bytes), scope: scope, key: key, url: url, at: at),
+                                 owner: UUID())
     }
 
     /// Details-page warm-up: nvp walks the redirect once, pins the CDN host,
@@ -263,11 +468,9 @@ actor NvpDaemonClient {
     @discardableResult
     func warm(key: String, url: String, at: Double,
               durationSeconds: Double?, sizeBytes: Int64?) async -> Bool {
-        var payload: [String: Any] = ["op": "warm", "key": key, "url": url, "at": max(0, at)]
-        if let durationSeconds, durationSeconds > 1 { payload["duration_s"] = durationSeconds }
-        payload["source_measurement"] = await MainActor.run { PlaybackSourceAttempt.measurementTag(url: url, scope: .current) }
-        if let sizeBytes, sizeBytes > 0 { payload["size_bytes"] = sizeBytes }
-        return await ok(payload)
+        let scope = await PlaybackSourceAttempt.Scope.current
+        return await prepareWarm(.init(kind: .details, scope: scope, key: key, url: url, at: at,
+                                       durationSeconds: durationSeconds, sizeBytes: sizeBytes), owner: UUID())
     }
 
     /// Quick-start upgrade: warm the picked source at `at` while another one
@@ -277,9 +480,13 @@ actor NvpDaemonClient {
     func warmUpgrade(key: String, url: String, at: Double, sizeBytes: Int64?) async -> Bool {
         var payload: [String: Any] = ["op": "warm", "key": key, "url": url,
                                       "at": max(0, at), "upgrade": true]
-        payload["source_measurement"] = await MainActor.run { PlaybackSourceAttempt.measurementTag(url: url, scope: .current) }
+        let scope = await PlaybackSourceAttempt.Scope.current
+        guard !Task.isCancelled else { return false }
+        warms[key] = nil
+        payload["source_measurement"] = PlaybackSourceAttempt.measurementTag(url: url, scope: scope)
         if let sizeBytes, sizeBytes > 0 { payload["size_bytes"] = sizeBytes }
-        return await ok(payload)
+        guard let reply = try? await request(payload) else { return false }
+        return reply.ok && reply.warmed != false
     }
 
     /// Zero-wait next episode: nvp prepares the head and seek index on the
@@ -287,12 +494,78 @@ actor NvpDaemonClient {
     /// stream. Refused (false) when two of the four shared slots are not
     /// spare or both cache titles are taken.
     func warmNext(key: String, url: String, durationSeconds: Double?, sizeBytes: Int64?) async -> Bool {
-        var payload: [String: Any] = ["op": "warm", "key": key, "url": url, "at": 0, "next": true]
-        if let durationSeconds, durationSeconds > 1 { payload["duration_s"] = durationSeconds }
-        payload["source_measurement"] = await MainActor.run { PlaybackSourceAttempt.measurementTag(url: url, scope: .current) }
-        if let sizeBytes, sizeBytes > 0 { payload["size_bytes"] = sizeBytes }
-        guard let reply = try? await request(payload), reply.ok else { return false }
-        return reply.warmed ?? false
+        let scope = await PlaybackSourceAttempt.Scope.current
+        return await prepareWarm(.init(kind: .next, scope: scope, key: key, url: url,
+                                       durationSeconds: durationSeconds, sizeBytes: sizeBytes), owner: UUID())
+    }
+
+    func prepareWarm(_ target: PlaybackWarmTarget, owner: UUID) async -> Bool {
+        let epoch = openEpoch
+        guard !Task.isCancelled, target.at.isFinite, target.at >= 0, !target.key.isEmpty,
+              await ensureConnected(), !Task.isCancelled, openEpoch == epoch else { return false }
+        let key = target.key
+        if let prior = warms[key], prior.failed {
+            await discardWarm(key: key, owner: prior.owner)
+            guard !Task.isCancelled, openEpoch == epoch, connection != nil else { return false }
+        }
+        let tag = PlaybackSourceAttempt.measurementTag(url: target.url, scope: target.scope)
+        let record = WarmRecord(owner: owner, tag: tag, kind: target.kind, at: target.at)
+        if let prior = warms[key], !prior.failed, prior.tag == tag, prior.at == target.at,
+           target.kind == .opening || prior.kind == target.kind {
+            // Transfer ownership even when the previous command is still on
+            // the wire. The daemon will reuse its in-progress preparation.
+            prior.owner = owner
+            prior.kind = target.kind
+            prior.issued = .now
+            if let result = prior.result { return result }
+            return await withCheckedContinuation { prior.waiters.append($0) }
+        }
+        var op: [String: Any] = ["op": "warm", "key": key, "url": target.url,
+                                 "at": max(0, target.at), "source_measurement": tag]
+        if let duration = target.durationSeconds, duration.isFinite, duration > 1 { op["duration_s"] = duration }
+        if let size = target.sizeBytes, size > 0 { op["size_bytes"] = size }
+        switch target.kind {
+        case .resume(let bytes):
+            op["op"] = "prefetch"
+            op["bytes"] = bytes
+        case .details: break
+        case .next, .opening:
+            // nvp admits head/index preparation only with room in the shared
+            // four-slot pool. No extra parked connection, including on click.
+            op["next"] = true
+        }
+        if op["next"] == nil {
+            // A plain legacy acknowledgement cannot distinguish a skipped
+            // Details warm. Request the admission snapshot on this same op.
+            // Zero is reserved for warm notifications, never an open epoch.
+            op["prepare_wait"] = true
+            op["request_id"] = 0
+        }
+        warms[key] = record
+        if warms.count > 2, let oldest = warms.min(by: { $0.value.issued < $1.value.issued }) {
+            warms[oldest.key] = nil
+        }
+        let reply = try? await request(op, stats: .preparation)
+        let admitted = reply?.ok == true && (reply?.warmed ?? (op["next"] == nil))
+            && reply?.originHealth?.down != true && !record.failed
+        record.finish(admitted)
+        if !admitted, !record.failed, warms[key] === record { warms[key] = nil }
+        return admitted
+    }
+
+    /// A navigation cancellation is passive. Never start or reconnect to
+    /// the helper just to discard a warm from an older connection.
+    func discardWarm(key: String, owner: UUID) async {
+        guard warms[key]?.owner == owner else { return }
+        warms[key] = nil
+        _ = try? await request(["op": "forget", "key": key], connectedOnly: true)
+    }
+
+    /// SeasonPackAdvance also uses the public warmNext operation. Its
+    /// teardown may arrive after another session has adopted the same key.
+    func discardNext(key: String, issuedBefore cutoff: ContinuousClock.Instant) async {
+        guard let record = warms[key], record.kind == .next, record.issued <= cutoff else { return }
+        await discardWarm(key: key, owner: record.owner)
     }
 
     /// Whether the warmed source holds the cluster mpv would start from at
@@ -306,7 +579,8 @@ actor NvpDaemonClient {
     /// Drop a non-active cache (the quick-start source after the switch).
     @discardableResult
     func forget(key: String) async -> Bool {
-        await ok(["op": "forget", "key": key])
+        warms[key] = nil
+        return await ok(["op": "forget", "key": key])
     }
 
     func preparePreview(key: String, port: Int, token: UUID, url: String, bytes: Int64, duration: Double) async -> Bool {
@@ -358,23 +632,246 @@ actor NvpDaemonClient {
     /// own libmpv instance.
     @discardableResult
     func setEmbedded(_ enabled: Bool) async -> Bool {
-        await ok(["op": "embedded", "on": enabled])
+        if !enabled, preparation != nil { retireOpen() }
+        return await ok(["op": "embedded", "on": enabled])
     }
 
-    /// URL of the prepared local proxy, once `open`/`prefetch` has one.
+    /// Request the external player before attaching IPC. New helpers use
+    /// a generation-specific path. Legacy helpers already run a warm mpv.
+    func standalonePlayerSocket() async -> String? {
+        if preparation != nil { retireOpen() }
+        guard let reply = try? await request(["op": "embedded", "on": false]), reply.ok else { return nil }
+        return reply.playerSocket ?? Self.mpvSocketPath
+    }
+
+    /// Recheck after the renderer, resume alignment or any other suspension.
+    /// A replacement session may own the very same cache key.
+    func embeddedProxyStatus(key: String, owner: UUID) -> NvpProxyResult? {
+        guard !Task.isCancelled, !stopping, let preparation, preparation.owner == owner,
+              preparation.key == key, preparation.epoch == openEpoch else { return .cancelled }
+        return preparation.result
+    }
+
+    /// Once the file is handed to mpv, outages belong to playback recovery.
+    /// A later transient error must not permanently invalidate a live proxy.
+    func confirmEmbeddedProxy(key: String, owner: UUID) -> NvpProxyResult {
+        guard let status = embeddedProxyStatus(key: key, owner: owner) else { return .unavailable }
+        if case .ready = status { preparation?.submitted = true }
+        return status
+    }
+
+    /// Only a seek on the submitted proxy may retire old origin demand.
+    /// Negotiate lazily so older helpers and initial playback pay no extra round trip.
+    @discardableResult
+    func commitSeek(key: String, owner: UUID, port: Int, serial: UInt64) async -> Bool {
+        guard !Task.isCancelled, !stopping, let socket = connection, activeKey == key,
+              let current = preparation, current.submitted, current.key == key, current.owner == owner,
+              case .ready(let url)? = current.result, url.port == port, let generation = current.generation,
+              serial > current.lastSeekSerial else { return false }
+        current.lastSeekSerial = serial
+        if supportsSeekCommit == nil {
+            guard let reply = try? await request(["op": "capabilities"], connectedOnly: true),
+                  connection === socket else { return false }
+            supportsSeekCommit = reply.ok && reply.seekCommitVersion == 1
+        }
+        guard supportsSeekCommit == true, !Task.isCancelled, !stopping,
+              preparation === current, current.lastSeekSerial == serial else { return false }
+        let reply = try? await request(["op": "seek_commit", "key": key, "owner": owner.uuidString,
+                                        "generation": generation, "proxy_port": port, "seek_serial": serial],
+                                       connectedOnly: true)
+        return reply?.ok == true && preparation === current && current.lastSeekSerial == serial
+    }
+
+    /// A preparing reply promises an event. Only an older helper needs a
+    /// short, capped backoff. Failure can resolve even during a socket read.
+    func waitForProxy(key: String, owner: UUID, timeout: Duration = .seconds(15)) async -> NvpProxyResult {
+        if let status = embeddedProxyStatus(key: key, owner: owner) { return status }
+        guard let preparation, preparation.acknowledged, activeKey == key else { return .unavailable }
+        guard timeout > .zero else { return .timedOut }
+        let id = UUID()
+        let epoch = preparation.epoch
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (waiter: CheckedContinuation<NvpProxyResult, Never>) in
+                guard !Task.isCancelled, let current = self.preparation, current.epoch == epoch else {
+                    waiter.resume(returning: .cancelled)
+                    return
+                }
+                if let status = current.result {
+                    waiter.resume(returning: status)
+                    return
+                }
+                let timer = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    await self?.endProxyWait(id: id, epoch: epoch, result: .timedOut)
+                }
+                current.waiters[id] = (waiter, timer)
+                if current.generation == nil, current.probe == nil { scheduleProxyProbe() }
+            }
+        } onCancel: {
+            Task { await self.endProxyWait(id: id, epoch: epoch, result: .cancelled) }
+        }
+        guard epoch == openEpoch, !Task.isCancelled else { return .cancelled }
+        return preparation.result ?? result
+    }
+
+    private func endProxyWait(id: UUID, epoch: UInt64, result: NvpProxyResult) {
+        guard let preparation, preparation.epoch == epoch,
+              let (waiter, timer) = preparation.waiters.removeValue(forKey: id) else { return }
+        timer.cancel()
+        if preparation.waiters.isEmpty {
+            preparation.probe?.cancel()
+            preparation.probe = nil
+        }
+        waiter.resume(returning: result)
+    }
+
+    private func scheduleProxyProbe(after delayMS: Int = 0) {
+        guard let preparation, preparation.result == nil, !preparation.waiters.isEmpty else { return }
+        let epoch = preparation.epoch
+        preparation.probe?.cancel()
+        preparation.probe = Task { [weak self] in
+            if delayMS > 0 {
+                do { try await Task.sleep(for: .milliseconds(delayMS)) } catch { return }
+            }
+            await self?.probeProxy(epoch: epoch)
+        }
+    }
+
+    private func probeProxy(epoch: UInt64) async {
+        guard !Task.isCancelled, let preparation, preparation.epoch == epoch else { return }
+        let reply = try? await request(["op": "proxy", "key": preparation.key,
+                                        "owner": preparation.owner.uuidString],
+                                       connectedOnly: true, stats: .preparation)
+        guard !Task.isCancelled, epoch == openEpoch, preparation.result == nil else { return }
+        guard let reply else { preparation.finish(.unavailable); return }
+        guard reply.cacheKey == nil || reply.cacheKey == preparation.key,
+              reply.owner == nil || reply.owner == preparation.owner.uuidString else {
+            preparation.finish(.cancelled)
+            return
+        }
+        if let health = reply.originHealth, health.down {
+            failPreparation(health)
+        } else if !reply.ok && reply.err != "cache not ready" && reply.err != "preparing" {
+            preparation.finish(.unavailable)
+        } else if reply.ok, let url = reply.url {
+            preparation.finish(Self.localProxy(url).map(NvpProxyResult.ready) ?? .unavailable)
+        } else {
+            // Some legacy helpers expose a failed warm only in keyed stats.
+            // Keep stats off the warm-hit path and sample sparsely thereafter.
+            preparation.pendingProbes += 1
+            if preparation.pendingProbes % 4 == 3 {
+                let stats = try? await request(["op": "stats"], connectedOnly: true, stats: .health)
+                guard !Task.isCancelled, epoch == openEpoch, preparation.result == nil else { return }
+                if let health = stats?.originHealth, health.key == preparation.key, health.down,
+                   stats?.owner == nil || stats?.owner == preparation.owner.uuidString {
+                    failPreparation(health)
+                    return
+                }
+            }
+            preparation.probe = nil
+            scheduleProxyProbe(after: preparation.retryMS)
+            preparation.retryMS = min(64, preparation.retryMS * 2)
+        }
+    }
+
+    private static func localProxy(_ raw: String) -> URL? {
+        guard let url = URL(string: raw), url.scheme == "http", url.host == "127.0.0.1",
+              let port = url.port, (1...65535).contains(port), url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    private func failPreparation(_ health: NvpOriginHealth) {
+        guard let preparation, health.key == nil || health.key == preparation.key else { return }
+        if preparation.submitted {
+            if let issue = health.sourceIssue, sourceIssue?.issue != .placeholder {
+                sourceIssue = (preparation.key, issue)
+            }
+            return
+        }
+        let issue = ProviderSourceIssue.explaining(current: health.sourceIssue,
+            remembered: knownSourceIssue(for: preparation.key)) ?? .transport
+        sourceIssue = (preparation.key, issue)
+        preparation.failureHealth = health
+        preparation.finish(.failed(issue))
+    }
+
+    /// The helper serializes subscription and completion. A notification
+    /// must match both our open and the helper's particular cache creation.
+    private func receivePreparation(_ object: [String: Any], reply: Bool) {
+        guard let preparation, preparation.result == nil else { return }
+        guard object["key"] as? String == preparation.key,
+              object["request_id"] as? UInt64 == preparation.epoch,
+              let generation = object["generation"] as? UInt64, generation > 0,
+              reply || generation == preparation.generation else {
+            if reply { preparation.finish(.cancelled) }
+            return
+        }
+        switch object["state"] as? String {
+        case "preparing" where reply:
+            preparation.generation = generation
+        case "ready":
+            guard let raw = object["url"] as? String, let url = Self.localProxy(raw),
+                  let port = object["proxy_port"] as? Int, url.port == port else {
+                preparation.finish(.unavailable)
+                return
+            }
+            preparation.generation = generation
+            preparation.finish(.ready(url))
+        case "failed":
+            if object["reason"] as? String == "superseded" {
+                preparation.finish(.cancelled)
+            } else {
+                failPreparation(NvpOriginHealth(object))
+            }
+        default:
+            if reply { preparation.finish(.unavailable) }
+        }
+    }
+
+    /// Compatibility for non-startup clients and quick-start handoffs.
     func proxyURL() async -> URL? {
+        if let preparation, !preparation.submitted {
+            let result = await waitForProxy(key: preparation.key, owner: preparation.owner,
+                                            timeout: .milliseconds(200))
+            if case .ready(let url) = result { return url }
+            return nil
+        }
+        let epoch = openEpoch
         guard let reply = try? await request(["op": "proxy"]), reply.ok,
-              let value = reply.url else { return nil }
-        return URL(string: value)
+              !Task.isCancelled, epoch == openEpoch, let value = reply.url else { return nil }
+        return Self.localProxy(value)
     }
 
     /// Telemetry from the app's libmpv event loop. Best effort; nvp uses it to
     /// log stall/position context. Never blocks playback when nvp is absent.
-    func forwardMPVState(_ line: String, key: String) async {
+    @discardableResult
+    func forwardMPVState(_ line: String, key: String, packetPort: Int? = nil,
+                         owner session: UUID? = nil) async -> EmbeddedPacketBudget.Reserve? {
         // A timed-out control connection must not suppress every subsequent
         // heartbeat. Reconnect to our running helper without launching a new one.
-        guard !stopping, process?.isRunning == true, activeKey == key, openingKey == key else { return }
-        _ = try? await request(["op": "mpv_state", "line": line, "key": key])
+        guard !stopping, let owner = process, owner.isRunning, activeKey == key, openingKey == key,
+              session == nil || preparation?.owner == session else { return nil }
+        let epoch = openEpoch
+        var op: [String: Any] = ["op": "mpv_state", "line": line, "key": key,
+                                 "packet_reserve": packetPort != nil]
+        if let session { op["owner"] = session.uuidString }
+        if let packetPort { op["proxy_port"] = packetPort }
+        guard let reply = try? await request(op), epoch == openEpoch,
+              reply.ok, let packetPort, reply.proxyPort == packetPort, reply.cacheKey == key,
+              !stopping, process === owner, owner.isRunning, activeKey == key, openingKey == key,
+              let ahead = reply.aheadSeconds, ahead.isFinite, ahead >= 0,
+              let rewind = reply.rewindOnDisk else { return nil }
+        return .init(ahead: ahead, rewindOnDisk: rewind, measuredBytes: reply.measuredBytes,
+                     duration: reply.durationSeconds, ramOnlyAhead: reply.ramOnlyAhead)
+    }
+
+    /// A late close cannot clear the next stream, even for a reopen of
+    /// the same file. No launch, reconnect or unscoped stop on teardown.
+    func releaseEmbedded(owner: UUID) async {
+        guard preparation?.owner == owner else { return }
+        retireOpen()
+        guard !stopping, fd >= 0 else { return }
+        _ = try? await request(["op": "release_embedded", "owner": owner.uuidString], connectedOnly: true)
     }
 
     func previewReserve(key: String, port: Int) async -> Double? {
@@ -391,7 +888,7 @@ actor NvpDaemonClient {
         let connection = fd
         guard !Task.isCancelled, !stopping, connection >= 0, let owner = process, owner.isRunning,
               !key.isEmpty, activeKey == key, openingKey == key,
-              let reply = try? await request(["op": "stats"], connectedOnly: true), reply.ok, reply.cacheKey == key,
+              let reply = try? await request(["op": "stats"], connectedOnly: true, stats: .health), reply.ok, reply.cacheKey == key,
               !Task.isCancelled, !stopping, fd == connection, process === owner, owner.isRunning,
               activeKey == key, openingKey == key else { return nil }
         return reply
@@ -409,22 +906,31 @@ actor NvpDaemonClient {
     }
 
     func cacheSnapshot() async -> String? {
-        guard let reply = try? await request(["op": "stats"]), reply.ok else { return nil }
+        guard let reply = try? await request(["op": "stats"], stats: .snapshot), reply.ok else { return nil }
         return reply.cacheJSON
     }
 
+    func startupHealth() async -> NvpOriginHealth? {
+        if let failure = preparation?.failureHealth { return failure }
+        guard let reply = try? await request(["op": "stats"], stats: .health), reply.ok else { return nil }
+        return reply.originHealth
+    }
+
     func playbackStats() async -> (cacheJSON: String?, health: NvpOriginHealth?) {
-        guard let reply = try? await request(["op": "stats"]), reply.ok else { return (nil, nil) }
+        guard let reply = try? await request(["op": "stats"], stats: .both), reply.ok else { return (nil, nil) }
         return (reply.cacheJSON, reply.originHealth)
     }
 
     @discardableResult
     func stop() async -> Bool {
-        await ok(["op": "stop"])
+        retireOpen()
+        warms.removeAll()
+        return await ok(["op": "stop"])
     }
 
     @discardableResult
     func quit() async -> Bool {
+        retireOpen()
         let result = await ok(["op": "quit"])
         stopping = true
         return result
@@ -468,29 +974,33 @@ actor NvpDaemonClient {
 
     // MARK: Transport
 
-    private func request(_ op: [String: Any], connectedOnly: Bool = false) async throws -> NvpReply {
+    private func request(_ op: [String: Any], connectedOnly: Bool = false,
+                         stats: NvpPending.Stats = .none, opening: UInt64? = nil) async throws -> NvpReply {
         if connectedOnly {
             guard fd >= 0 else { throw NvpDaemonError.unavailable }
         } else {
-            guard await ensureConnected() else { throw NvpDaemonError.unavailable }
+            try Task.checkCancellation()
+            if connection == nil, !(await ensureConnected()) { throw NvpDaemonError.unavailable }
+            try Task.checkCancellation()
         }
-        let payload = try JSONSerialization.data(withJSONObject: op)
-        var line = payload
-        line.append(0x0A)
+        if let opening, opening != openEpoch { throw CancellationError() }
+        guard let target = connection else { throw NvpDaemonError.unavailable }
+        var payload = try JSONSerialization.data(withJSONObject: op)
+        payload.append(0x0A)
+        let line = payload
         let id = UUID()
-        let target = fd
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NvpReply, Error>) in
-            pending.append(NvpPending(id: id, continuation: continuation))
-            let queue = self.queue
+            let item = NvpPending(id: id, stats: stats, opening: opening, continuation: continuation)
+            pending.append(item)
             queue.async { [weak self] in
                 guard let self else { return }
-                guard Self.writeAll(fd: target, data: line) else {
-                    Task { await self.connectionLost(fd: target) }
+                guard Self.writeAll(fd: target.fd, data: line) else {
+                    Task { await self.connectionLost(target) }
                     return
                 }
             }
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(Self.requestTimeout * 1_000_000_000))
+            item.timer = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(Self.requestTimeout)) } catch { return }
                 await self?.timeout(id: id)
             }
         }
@@ -500,14 +1010,24 @@ actor NvpDaemonClient {
         guard let index = pending.firstIndex(where: { $0.id == id }) else { return }
         let item = pending.remove(at: index)
         item.continuation.resume(throwing: NvpDaemonError.timeout)
-        // Replies carry no request id; after a timeout the stream's ordering is
-        // unknown, so drop the connection instead of mis-delivering the reply.
-        connectionLost(fd: fd)
+        // Most replies carry no id. A timeout invalidates FIFO ordering.
+        closeConnection()
     }
 
-    private func finish(_ reply: NvpReply) {
+    private func finish(_ reply: NvpReply, object: [String: Any]) {
         guard !pending.isEmpty else { return }
         let item = pending.removeFirst()
+        item.timer?.cancel()
+        // Arm at the wire boundary, before resuming the async open. An
+        // untagged failure ahead of this reply can belong to a prior warm.
+        if let preparation, item.opening == preparation.epoch {
+            preparation.acknowledged = reply.ok
+            if reply.ok, object["state"] != nil {
+                receivePreparation(object, reply: true)
+            } else if let health = reply.originHealth, health.down {
+                failPreparation(health)
+            }
+        }
         item.continuation.resume(returning: reply)
     }
 
@@ -515,25 +1035,44 @@ actor NvpDaemonClient {
         let items = pending
         pending.removeAll()
         for item in items {
+            item.timer?.cancel()
             item.continuation.resume(throwing: NvpDaemonError.disconnected)
         }
     }
 
     private func ensureConnected() async -> Bool {
         if fd >= 0 { return true }
+        guard !stopping, !Task.isCancelled else { return false }
+        if let connecting { return await connecting.task.value }
+        let id = UUID()
+        let task = Task {
+            let connected = await establishConnection()
+            guard connecting?.id == id else { return false }
+            connecting = nil
+            return connected
+        }
+        connecting = (id, task)
+        return await task.value
+    }
+
+    private func establishConnection() async -> Bool {
+        guard !Task.isCancelled, !stopping else { return false }
         if !unsupported, process?.isRunning != true, Date() >= restartBlockedUntil {
             spawnDaemon()
         }
         guard process?.isRunning == true else { return false }
         var deadline = Date().addingTimeInterval(Self.requestTimeout)
-        while Date() < deadline {
+        var retryMS = 5
+        while !Task.isCancelled, !stopping, Date() < deadline, let child = process, child.isRunning {
             if let connected = await connect() {
-                fd = connected
-                connectedOnce = true
-                connectFailures = 0
-                startReader(fd: connected)
+                guard !Task.isCancelled, !stopping, process === child, child.isRunning else {
+                    Darwin.close(connected)
+                    return false
+                }
+                installConnection(connected)
                 return true
             }
+            guard !Task.isCancelled, !stopping, process === child else { return false }
             connectFailures += 1
             // Three misses against a child that has had time to bind means the
             // socket was unlinked (or the daemon wedged): replace our own child.
@@ -542,8 +1081,10 @@ actor NvpDaemonClient {
                Date().timeIntervalSince(processStartedAt) > 2 {
                 guard await restartUnreachableDaemon() else { return false }
                 deadline = Date().addingTimeInterval(Self.requestTimeout)
+                retryMS = 5
             }
-            try? await Task.sleep(nanoseconds: 40_000_000)
+            do { try await Task.sleep(for: .milliseconds(retryMS)) } catch { return false }
+            retryMS = min(40, retryMS * 2)
         }
         return false
     }
@@ -574,7 +1115,7 @@ actor NvpDaemonClient {
             _ = Darwin.kill(old.processIdentifier, SIGKILL)
             _ = await waitForExit(old, timeout: 2)
         }
-        guard !stopping else { return false }
+        guard !Task.isCancelled, !stopping, process === old else { return false }
         if self.process === old { self.process = nil }
         logPipe?.fileHandleForReading.readabilityHandler = nil
         logPipe = nil
@@ -619,37 +1160,59 @@ actor NvpDaemonClient {
         }
     }
 
-    private func startReader(fd: Int32) {
-        guard !readerRunning else { return }
-        readerRunning = true
-        let queue = readQueue
-        queue.async { [weak self] in
+    private func installConnection(_ descriptor: Int32, fixture: Bool = false) {
+        if fixture {
+            // A closed test peer must never spawn a real daemon.
+            unsupported = true
+            var one: Int32 = 1
+            setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        }
+        let socket = NvpConnection(descriptor)
+        connection = socket
+        supportsSeekCommit = nil
+        connectedOnce = true
+        connectFailures = 0
+        // One consumer preserves wire order even if
+        // several replies and an event arrive in the same read. On overflow
+        // close the socket instead of assigning a reply to the wrong op.
+        let (lines, sink) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(256))
+        Task {
+            for await line in lines {
+                guard connection === socket else { return }
+                handle(data: line)
+            }
+            connectionLost(socket)
+        }
+        readQueue.async {
+            defer { sink.finish() }
             var buffer = Data()
             var chunk = [UInt8](repeating: 0, count: 4096)
             while true {
                 let count = chunk.withUnsafeMutableBytes { raw in
-                    Darwin.read(fd, raw.baseAddress, raw.count)
+                    Darwin.read(socket.fd, raw.baseAddress, raw.count)
                 }
+                if count < 0, errno == EINTR { continue }
                 if count <= 0 { break }
                 buffer.append(contentsOf: chunk[0..<count])
                 while let newline = buffer.firstIndex(of: 0x0A) {
                     let lineData = buffer.subdata(in: buffer.startIndex..<newline)
                     buffer.removeSubrange(buffer.startIndex..<buffer.index(after: newline))
-                    guard !lineData.isEmpty,
-                          let line = String(data: lineData, encoding: .utf8) else { continue }
-                    Task { await self?.handle(line: line) }
+                    guard !lineData.isEmpty else { continue }
+                    guard case .enqueued = sink.yield(lineData) else { return }
                 }
             }
-            Task { await self?.connectionLost(fd: fd) }
         }
     }
 
-    private func handle(line: String) {
-        guard let data = line.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return }
+    private func handle(data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { closeConnection(); return }
 
         if let name = object["event"] as? String {
+            if name == "preparation" {
+                receivePreparation(object, reply: false)
+                return
+            }
             let kind = NvpDaemonEvent.Kind(rawValue: name) ?? .other
             let event = NvpDaemonEvent(
                 kind: kind,
@@ -658,9 +1221,24 @@ actor NvpDaemonClient {
                 at: Self.doubleValue(object["at"]),
                 reason: object["reason"] as? String
             )
-            if event.kind == .originDown, let key = event.key, key == openingKey,
-               let issue = ProviderSourceIssue(reason: event.reason), sourceIssue?.issue != .placeholder {
-                sourceIssue = (key, issue)
+            if event.kind == .originDown, let key = event.key, let record = warms[key], key != activeKey,
+               key != openingKey || preparation?.acknowledged != true {
+                record.failed = true
+                return
+            }
+            if let key = event.key, key == openingKey {
+                if let preparation {
+                    let owner = object["owner"] as? String
+                    guard owner.map({ $0 == preparation.owner.uuidString }) ?? preparation.acknowledged else { return }
+                    if event.kind == .originDown {
+                        if let id = object["request_id"] as? UInt64, id != preparation.epoch { return }
+                        if let generation = object["generation"] as? UInt64, generation != preparation.generation { return }
+                        failPreparation(NvpOriginHealth(object))
+                    }
+                } else if event.kind == .originDown, let issue = ProviderSourceIssue(reason: event.reason),
+                          sourceIssue?.issue != .placeholder {
+                    sourceIssue = (key, issue)
+                }
             }
             for consumer in eventConsumers.values {
                 consumer.yield(event)
@@ -668,34 +1246,45 @@ actor NvpDaemonClient {
             return
         }
 
+        guard let stats = pending.first?.stats else { return }
+        let fields = object["stats"] as? [String: Any] ?? object
         finish(NvpReply(
             ok: object["ok"] as? Bool ?? false,
             err: object["err"] as? String,
-            cacheJSON: NvpCacheSnapshot.json(from: object["stats"] as? [String: Any] ?? object),
-            originHealth: NvpOriginHealth(object["stats"] as? [String: Any] ?? object),
+            cacheJSON: stats == .snapshot || stats == .both ? NvpCacheSnapshot.json(from: fields) : nil,
+            originHealth: stats == .preparation ? NvpOriginHealth(fields, fallbackKey: preparation?.key)
+                : stats == .health || stats == .both ? NvpOriginHealth(fields) : nil,
             url: object["url"] as? String,
             ready: object["ready"] as? Bool,
             durationSeconds: Self.doubleValue(object["duration_s"]),
             warmed: object["warmed"] as? Bool,
             cacheKey: object["key"] as? String,
             proxyPort: object["proxy_port"] as? Int,
-            aheadSeconds: Self.doubleValue(object["ahead_s"])
-        ))
+            aheadSeconds: Self.doubleValue(object["ahead_s"]),
+            playerSocket: object["mpv_socket"] as? String,
+            rewindOnDisk: object["rewind_on_disk"] as? Bool,
+            measuredBytes: object["measured_bytes"] as? Int64,
+            ramOnlyAhead: object["ram_only_ahead"] as? Bool ?? false,
+            owner: object["owner"] as? String,
+            seekCommitVersion: (object["capabilities"] as? [String: Any])?["seek_commit"] as? Int
+        ), object: object)
     }
 
-    private func connectionLost(fd: Int32) {
-        guard self.fd == fd else { return }
-        if fd >= 0 {
-            Darwin.shutdown(fd, Int32(SHUT_RDWR))
-            Darwin.close(fd)
+    private func connectionLost(_ socket: NvpConnection) {
+        guard connection === socket else { return }
+        connection = nil
+        Darwin.shutdown(socket.fd, Int32(SHUT_RDWR))
+        capability = nil
+        warms.removeAll()
+        if let preparation, !preparation.submitted, preparation.failureHealth == nil,
+           preparation.result != .cancelled {
+            preparation.finish(.unavailable)
         }
-        self.fd = -1
-        readerRunning = false
         failPending()
     }
 
     private func closeConnection() {
-        connectionLost(fd: fd)
+        if let connection { connectionLost(connection) }
     }
 
     // MARK: Daemon process
@@ -741,6 +1330,7 @@ actor NvpDaemonClient {
             environment["NVP_TRANSFER_SLOT_DIR"] = nil
         }
         environment["NVP_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        environment["NVP_DEFER_MPV"] = "1"
         for name in ["NVP_HOT_MB", "NVP_COLD_MB", "NVP_AHEAD_MB", "NVP_AHEAD_SECS", "NVP_RATE_BPS"] {
             environment[name] = nil
         }
@@ -762,9 +1352,13 @@ actor NvpDaemonClient {
         do {
             try process.run()
             self.process = process
-            let digest = (try? Data(contentsOf: URL(fileURLWithPath: binary)))
-                .map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? "unreadable"
-            NSLog("nvp launch pid=%d path=%@ sha256=%@", process.processIdentifier, binary, digest)
+            // Hashing the entire executable is diagnostic work. The daemon
+            // can already be binding the socket while this runs.
+            let pid = process.processIdentifier
+            Task.detached(priority: .background) {
+                let digest = await NvpExecutableDigest.shared.digest(at: binary)
+                NSLog("nvp launch pid=%d sha256=%@", pid, digest)
+            }
             connectFailures = 0
             processStartedAt = Date()
             logPipe = pipe
@@ -851,6 +1445,7 @@ actor NvpDaemonClient {
             guard let base = raw.baseAddress else { return false }
             while offset < data.count {
                 let written = Darwin.write(fd, base + offset, data.count - offset)
+                if written < 0, errno == EINTR { continue }
                 if written <= 0 { return false }
                 offset += written
             }
@@ -890,8 +1485,14 @@ actor NvpDaemonClient {
             Darwin.close(fd)
             return nil
         }
+        // A quiet daemon can sit on Home for minutes. Only an outstanding
+        // request has a deadline. shutdown() interrupts the idle reader.
+        var one: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
         var timeout = timeval(tv_sec: 2, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         return fd
     }

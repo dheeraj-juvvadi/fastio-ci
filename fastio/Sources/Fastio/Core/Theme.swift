@@ -1,13 +1,9 @@
+// SwiftUI adaptation of Nuvio Desktop 0.1.44-beta. Modified by Fastio,
+// 2026-12-21. See fastio/Notices/NuvioDesktop for the GPL-3.0 notices.
 import SwiftUI
 import CoreText
+import Observation
 import os
-
-// MARK: - Theme (port of upstream core/ui/ThemeColors.kt + AppTheme presets)
-//
-// The palette is a 1:1 port of `ThemeColorPalette` from
-// upstream/nuvio-src/composeApp/src/commonMain/kotlin/com/nuvio/app/core/ui/ThemeColors.kt.
-// The active preset is Crimson (the app's default accent); the other presets
-// are kept as a switchable enum so a settings screen can retint everything.
 
 /// One `ThemeColorPalette(...)` entry from ThemeColors.kt.
 struct NuvioPalette: Sendable, Equatable {
@@ -47,7 +43,7 @@ enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Values copied verbatim from ThemeColors.kt.
+    /// Legacy Fastio presets. Desktop supplies its original Crimson separately.
     var palette: NuvioPalette {
         switch self {
         case .gold:
@@ -148,85 +144,149 @@ enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
 // MARK: - Semantic theme
 
 enum Theme {
-    /// Home v2 keeps one canvas on every screen; the AMOLED switch no longer
-    /// changes it (the warm near-black is the brand).
-    static var amoledEnabled = true
-    /// Construct colours when the profile's appearance changes. Repeated
-    /// reads while laying out a poster wall share the same immutable values.
-    struct Selection: Sendable {
+    /// One immutable snapshot per appearance edit. Off-main artwork and native
+    /// SwiftUI branches use the same resolved colours. A change invalidates
+    /// readers through Observation without recreating the navigation stacks.
+    final class Selection: Sendable {
         let preset: ThemePreset
         let accents: [String]
         let palette: NuvioPalette
+        let interface: InterfaceTheme
+        let amoled: Bool
+        let canvas: Color
+        let surface: Color
+        let raised: Color
+        let lamp: Color
+        let glass: Color
+        let accentFill: LinearGradient
+        var nuvio: Bool { interface == .nuvio }
 
-        init(preset: ThemePreset, accents: [String]) {
+        /// An accent-only preview keeps the canvas it is displayed on. A
+        /// persisted selection always supplies its own interface and canvas.
+        convenience init(preset: ThemePreset, accents: [String]) {
+            self.init(preset: preset, accents: accents, interface: .fastio, amoled: false,
+                      previewCanvas: accents.isEmpty ? nil : Theme.canvas)
+        }
+
+        init(preset: ThemePreset, accents: [String], interface: InterfaceTheme, amoled: Bool,
+             previewCanvas: Color? = nil) {
             self.preset = preset
             self.accents = accents
-            var colors = preset.palette
-            if !accents.isEmpty {
+            self.interface = interface
+            self.amoled = amoled
+            var colors = interface == .nuvio ? preset.desktopPalette : preset.palette
+            if interface == .nuvio {
+                if let custom = NuvioPalette.customDesktop(accents) { colors = custom }
+            } else if !accents.isEmpty {
                 let gradient = accents.map { Color(hex: $0) }
                 colors.accentGradient = gradient
                 colors.secondary = gradient[gradient.count / 2]
                 colors.secondaryVariant = gradient[0]
                 colors.nativeAccentHex = "#" + accents[accents.count / 2]
             }
+            if let previewCanvas { colors.background = previewCanvas }
             palette = colors
-        }
-
-        var lamp: Color { accents.isEmpty ? Theme.defaultLamp : palette.secondary }
-    }
-
-    private static let selected = OSAllocatedUnfairLock(initialState: Selection(preset: .crimson, accents: []))
-    static func apply(preset: ThemePreset, accents: [String]) {
-        selected.withLock { current in
-            guard current.preset != preset || current.accents != accents else { return }
-            current = Selection(preset: preset, accents: accents)
+            canvas = previewCanvas ?? (interface == .nuvio ? (amoled ? .black : colors.background) : Fastio.canvas)
+            surface = interface == .nuvio ? colors.backgroundElevated : Fastio.surface
+            raised = interface == .nuvio ? colors.backgroundCard : Fastio.raised
+            lamp = interface == .nuvio || !accents.isEmpty ? colors.secondary : Fastio.lamp
+            glass = canvas.opacity(0.60)
+            accentFill = LinearGradient(colors: colors.accentGradient,
+                startPoint: interface == .nuvio ? .topLeading : .leading,
+                endPoint: interface == .nuvio ? .bottomTrailing : .trailing)
         }
     }
-    static var palette: NuvioPalette { selected.withLock { $0.palette } }
-    static var accentFill: LinearGradient {
-        LinearGradient(colors: palette.accentGradient, startPoint: .leading, endPoint: .trailing)
+
+    private final class Current: Observable, Sendable {
+        private let observation = ObservationRegistrar()
+        private let value = OSAllocatedUnfairLock(initialState: Selection(preset: .white, accents: [], interface: .nuvio, amoled: true))
+
+        var selection: Selection {
+            observation.access(self, keyPath: \.selection)
+            return value.withLock { $0 }
+        }
+
+        func apply(_ next: Selection) {
+            let unchanged = value.withLock {
+                $0.interface == next.interface && $0.preset == next.preset &&
+                $0.accents == next.accents && $0.amoled == next.amoled
+            }
+            guard !unchanged else { return }
+            observation.withMutation(of: self, keyPath: \.selection) {
+                value.withLock { $0 = next }
+            }
+        }
     }
 
-    // MARK: Home v2 tokens (docs/design/home-v2.md · Tokens)
+    private static let current = Current()
+    static func apply(_ appearance: AppearanceSettings) { current.apply(appearance.themeSelection) }
+    static var isNuvio: Bool { current.selection.nuvio }
+    static var amoledEnabled: Bool { current.selection.amoled }
+    static var palette: NuvioPalette { current.selection.palette }
+    static var accentFill: LinearGradient { current.selection.accentFill }
 
-    static let canvas = Color(hex: "0C0B0A")
-    static let surface = Color(hex: "151412")
-    static let raised = Color(hex: "1D1B19")
-    static let raised2 = Color(hex: "26241F")
-    static let line = Color.clear
+    private enum Fastio {
+        static let canvas = Color(hex: "0C0B0A")
+        static let surface = Color(hex: "151412")
+        static let raised = Color(hex: "1D1B19")
+        static let raised2 = Color(hex: "26241F")
+        static let ink = Color(hex: "F1ECE4")
+        static let ink2 = Color(hex: "ABA59B")
+        static let ink3 = Color(hex: "6F6A62")
+        static let lamp = Color(hex: "F04A2F")
+        static let lampInk = Color(hex: "FFF6F1")
+        static let ok = Color(hex: "7FB98A")
+        static let warn = Color(hex: "E3A953")
+        static let lampHover = Color(hex: "F35C43")
+        static let lampPressed = Color(hex: "D9412A")
+        static let numeralOutline = Color(hex: "48443E")
+        static let error = Color(hex: "E53935")
+        static let onSecondary = Color(hex: "111111")
+    }
+
+    private enum Desktop {
+        static let ink = Color(hex: "F5F7F8")
+        static let ink2 = Color(hex: "B8BEC5")
+        static let ink3 = Color(hex: "969CA3")
+        static let border = Color(hex: "252A2A")
+        static let line = border.opacity(0.55)
+        static let strong = Color(hex: "3A4040")
+        static let ok = Color(hex: "66BB6A")
+        static let warn = Color(hex: "FFC857")
+        static let error = Color(hex: "E36A8A")
+    }
+
+    static var canvas: Color { current.selection.canvas }
+    static var surface: Color { current.selection.surface }
+    static var raised: Color { current.selection.raised }
+    static var raised2: Color { isNuvio ? palette.backgroundCard : Fastio.raised2 }
+    static var line: Color { isNuvio ? Desktop.line : .clear }
     static let fill = Color.white.opacity(0.06)
     static let fill2 = Color.white.opacity(0.10)
-    static let glass = canvas.opacity(0.60)
-    static let ink = Color(hex: "F1ECE4")
-    static let ink2 = Color(hex: "ABA59B")
-    static let ink3 = Color(hex: "6F6A62")
-    private static let defaultLamp = Color(hex: "F04A2F")
-    static var lamp: Color { selected.withLock { $0.lamp } }
-    static let lampInk = Color(hex: "FFF6F1")
-    static let ok = Color(hex: "7FB98A")
-    static let warn = Color(hex: "E3A953")
-    static let lampHover = Color(hex: "F35C43")
-    static let lampPressed = Color(hex: "D9412A")
-    static let numeralOutline = Color(hex: "48443E")
-
+    static var glass: Color { current.selection.glass }
+    static var ink: Color { isNuvio ? Desktop.ink : Fastio.ink }
+    static var ink2: Color { isNuvio ? Desktop.ink2 : Fastio.ink2 }
+    static var ink3: Color { isNuvio ? Desktop.ink3 : Fastio.ink3 }
+    static var lamp: Color { current.selection.lamp }
+    static var lampInk: Color { isNuvio ? palette.onSecondary : Fastio.lampInk }
+    static var ok: Color { isNuvio ? Desktop.ok : Fastio.ok }
+    static var warn: Color { isNuvio ? Desktop.warn : Fastio.warn }
+    static var lampHover: Color { isNuvio ? palette.focusRing : Fastio.lampHover }
+    static var lampPressed: Color { isNuvio ? palette.secondaryVariant : Fastio.lampPressed }
+    static var numeralOutline: Color { isNuvio ? Desktop.strong : Fastio.numeralOutline }
     static var background: Color { canvas }
     static var backgroundElevated: Color { surface }
     static var backgroundCard: Color { raised }
-    static var border: Color { line }
-
+    static var border: Color { isNuvio ? Desktop.border : .clear }
     static var textPrimary: Color { ink }
     static var textSecondary: Color { ink2 }
     static var textTertiary: Color { ink3 }
-
-    static let onSecondary = Color(hex: "111111")
-
-    /// Crimson accent — `val Crimson` secondary.
+    static var onSecondary: Color { isNuvio ? palette.onSecondary : Fastio.onSecondary }
     static var accent: Color { palette.secondary }
     static var accentVariant: Color { palette.secondaryVariant }
-    static var focusRing: Color { ink }
+    static var focusRing: Color { isNuvio ? palette.focusRing : Fastio.ink }
     static var focusBackground: Color { palette.focusBackground }
-
-    static let error = Color(hex: "E53935")
+    static var error: Color { isNuvio ? Desktop.error : Fastio.error }
     static var success: Color { ok }
 }
 
@@ -241,11 +301,11 @@ enum Radius {
 }
 
 enum FFont {
-    static let display = Font.jbs(44, .bold)
-    static let page = Font.jbs(30, .bold)
-    static let section = Font.jbs(20, .semibold)
-    static let body = Font.jbs(13)
-    static let caption = Font.jbs(12)
+    static var display: Font { .jbs(Theme.isNuvio ? 38 : 44, .bold) }
+    static var page: Font { .jbs(Theme.isNuvio ? 26 : 30, Theme.isNuvio ? .semibold : .bold) }
+    static var section: Font { .jbs(Theme.isNuvio ? 18 : 20, .semibold) }
+    static var body: Font { .jbs(Theme.isNuvio ? 15 : 13) }
+    static var caption: Font { .jbs(12) }
     static let displayLineHeight: CGFloat = 48
     static let pageLineHeight: CGFloat = 36
     static let sectionLineHeight: CGFloat = 24
@@ -305,7 +365,7 @@ enum JBSWeight {
 
 extension Font {
     static func jbs(_ size: CGFloat, _ weight: JBSWeight = .regular) -> Font {
-        .system(size: size, weight: weight.system)
+        Theme.isNuvio ? NuvioDesktop.font(size, weight) : .system(size: size, weight: weight.system)
     }
 }
 
@@ -342,6 +402,9 @@ enum FontRegistrar {
         }
         for base in bases {
             if let bundle = Bundle(url: base.appendingPathComponent(bundleName)) {
+                if ext == "wav", let clip = bundle.url(forResource: name, withExtension: ext, subdirectory: "Controller") {
+                    return clip
+                }
                 if ext == "ttf", let font = bundle.url(forResource: name, withExtension: ext, subdirectory: "Fonts") {
                     return font
                 }

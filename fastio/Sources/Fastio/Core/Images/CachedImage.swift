@@ -1,10 +1,15 @@
 import SwiftUI
+import Foundation
 import CoreGraphics
+
+extension EnvironmentValues {
+    @Entry var artworkDemand: ArtworkDemand? = nil
+}
 
 // MARK: - CachedImage
 //
 // ImagePipeline downsamples away from the main thread. Only slow loads fade
-// in. The view releases its decoded image when it disappears or is covered.
+// in. A covered search pane may keep the pixels already on screen.
 // targetSize is measured in points and converted to pixels at display scale.
 
 struct CachedImage<Placeholder: View, Failure: View>: View {
@@ -21,6 +26,8 @@ struct CachedImage<Placeholder: View, Failure: View>: View {
 
     @Environment(\.screenIsActive) private var screenActive
     @Environment(\.artworkIsVisible) private var tabVisible
+    @Environment(\.artworkPhase) private var artwork
+    @Environment(\.artworkDemand) private var demand
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: CGImageBox?
@@ -55,21 +62,40 @@ struct CachedImage<Placeholder: View, Failure: View>: View {
         let profileRevision: UInt64
     }
 
+    private struct Work: Equatable {
+        let request: Request?
+        let paused: Bool
+    }
+
     private var request: Request? {
         let visibility = ArtworkVisibility.shared
+        let retired = artwork.map { $0 == .released } ?? visibility.suspended
         guard ArtworkRetention.permitsView(tab: tabVisible, screenActive: screenActive,
-                                           suspended: visibility.suspended, offscreenHost: visibility.offscreenHost)
+                                           suspended: retired, offscreenHost: visibility.offscreenHost)
         else { return nil }
-        let size = CGSize(width: targetSize.width.rounded(), height: targetSize.height.rounded())
-        return Request(url: url, size: size, scale: displayScale, diskOnly: diskOnly,
+        // Quantize at display resolution so half-point Retina cells keep
+        // their exact pixels without restarting work on subpixel movement.
+        let scale = displayScale.isFinite && displayScale > 0 ? displayScale : 1
+        let size = CGSize(width: (targetSize.width * scale).rounded(.up) / scale,
+                          height: (targetSize.height * scale).rounded(.up) / scale)
+        return Request(url: url, size: size, scale: scale, diskOnly: diskOnly,
                        profileRevision: visibility.profileRevision)
     }
 
     var body: some View {
         let request = request
         content(for: request)
-            .task(id: request) {
+            .task(id: Work(request: request, paused: artwork == .covered)) {
+                guard !Task.isCancelled else { return }
                 guard let request else { release(); return }
+                if loadedRequest == request, image != nil {
+                    if developing { developing = false }
+                    return
+                }
+                guard artwork != .covered else {
+                    if request != loadedRequest { release() }
+                    return
+                }
                 await load(request)
             }
             .onDisappear(perform: release)
@@ -140,9 +166,9 @@ struct CachedImage<Placeholder: View, Failure: View>: View {
         let box = if request.diskOnly {
             await ImagePipeline.shared.diskArtwork(for: url, targetSize: request.size, scale: request.scale)
         } else {
-            await ImagePipeline.shared.imageBox(for: url, targetSize: request.size, scale: request.scale)
+            await ImagePipeline.shared.imageBox(for: url, targetSize: request.size, scale: request.scale, demand: demand)
         }
-        guard !Task.isCancelled, self.request == request else { return }
+        guard !Task.isCancelled, self.request == request, !ArtworkVisibility.shared.suspended else { return }
         let fade = box != nil && !reduceMotion && !ArtworkVisibility.shared.offscreenHost &&
             ContinuousClock.now - started > .milliseconds(80)
         var still = Transaction()

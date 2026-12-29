@@ -20,6 +20,7 @@ struct SearchResultsView: View {
 
     @Environment(\.screenIsActive) private var active
     @Environment(\.mountsBrowseContent) private var mounted
+    @Environment(\.artworkIsVisible) private var selectedTab
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var searches = SearchHistoryStore.shared
@@ -48,7 +49,7 @@ struct SearchResultsView: View {
         // Retire the list and inspector only after the outgoing transition.
         // The field, typed scope, in-flight store, sheets and offsets survive.
         VStack(spacing: 0) {
-            if mounted || preservePane {
+            if mounted || preservePane || (selectedTab == true && ArtworkVisibility.shared.phase == .covered) {
                 SearchLiveResults(history: history, library: library, enrichment: enrichment) { playback in
                     results(playback: playback)
                 }

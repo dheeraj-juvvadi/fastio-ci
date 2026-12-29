@@ -48,6 +48,7 @@ struct SearchResultPane<Trailing: View>: View {
     @ViewBuilder var trailing: () -> Trailing
 
     @Environment(\.screenIsActive) private var active
+    @Environment(\.artworkIsVisible) private var selectedTab
     @FocusState private var focused: Bool
     private var selectionID: String? {
         get { memory.selectionID }
@@ -72,6 +73,9 @@ struct SearchResultPane<Trailing: View>: View {
             }
             if let selected { legend(person: selected.person != nil) }
         }
+        // Focus only controls input. Losing it must not replace the art
+        // in a selected window, including during a macOS Space transition.
+        .environment(\.artworkPhase, ArtworkVisibility.shared.phase.forPane(selected: selectedTab, active: active))
         .onChange(of: active) { _, now in if !now { focused = false } }
         .onChange(of: highlightedID) { _, value in
             if let value, let hit = projection.hits.first(where: {

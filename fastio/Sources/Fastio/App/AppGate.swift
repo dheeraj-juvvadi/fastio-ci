@@ -1,3 +1,4 @@
+import Combine
 import CoreSpotlight
 import SwiftUI
 
@@ -9,30 +10,44 @@ import SwiftUI
 // never touches local data when the account changes.
 
 struct AppGateView: View {
+    private let onInteractiveRoute: @MainActor () -> Void
+
+    init(onInteractiveRoute: @escaping @MainActor () -> Void = {}) {
+        self.onInteractiveRoute = onInteractiveRoute
+    }
+
     @ObservedObject private var auth = AuthStore.shared
     @ObservedObject private var onboarding = OnboardingLaunch.shared
     @ObservedObject private var settings = Settings.shared
 
     @ObservedObject private var appearance = AppearanceStore.shared
     @State private var offline = false
+    @State private var guidedSetup = false
     @State private var titleLinks = TitleLinkInbox()
 
     @State private var pendingUtility: UtilityDeepLink?
 
     private var titleProfile: UUID? { stage == .main ? settings.activeProfileID : nil }
 
-    private enum Stage {
+    enum Stage: Equatable {
         case loading, onboarding, auth, profiles, main
     }
 
     private var stage: Stage {
-        if offline { return autoProfile == nil ? .profiles : .main }
-        if onboarding.isPresented && auth.state != .loading { return .onboarding }
-        switch auth.state {
-        case .loading: return .loading
-        case .unauthenticated: return .auth
-        case .authenticated: return autoProfile == nil ? .profiles : .main
-        }
+        Self.route(session: auth.state, firstRun: onboarding.isPresented,
+                   nuvio: Theme.isNuvio, guidedSetup: guidedSetup, offline: offline,
+                   canEnter: autoProfile != nil)
+    }
+
+    /// The Desktop interface offers setup from sign-in. Once chosen, the
+    /// four-step flow owns the gate across both guest and account sign-in.
+    static func route(session: AuthState, firstRun: Bool, nuvio: Bool, guidedSetup: Bool,
+                      offline: Bool, canEnter: @autoclosure () -> Bool) -> Stage {
+        guard session != .loading else { return .loading }
+        if offline && !session.isLoggedIn { return canEnter() ? .main : .profiles }
+        if guidedSetup || (firstRun && !nuvio) { return .onboarding }
+        guard session.isLoggedIn else { return .auth }
+        return canEnter() ? .main : .profiles
     }
 
     /// Remembered profile wins, then a single profile. A locked profile always
@@ -52,9 +67,21 @@ struct AppGateView: View {
     var body: some View {
         Group {
             switch stage {
-            case .loading: loadingView
-            case .onboarding: OnboardingScreen(onFinish: onboarding.finish)
-            case .auth: authView
+            case .loading:
+                if Theme.isNuvio { NuvioLaunchMark() }
+                else { loadingView }
+            case .onboarding:
+                OnboardingScreen(onFinish: {
+                    onboarding.finish()
+                    guidedSetup = false
+                }, returnToSignIn: guidedSetup ? { guidedSetup = false } : nil)
+            case .auth:
+                if Theme.isNuvio {
+                    NuvioAccountGate(firstRun: onboarding.isPresented,
+                                     hasLocalProfiles: !settings.profiles.isEmpty,
+                                     useLocalProfiles: { offline = true },
+                                     openSetup: { guidedSetup = true })
+                } else { authView }
             case .profiles: profilePicker
             case .main:
                 AppShell()
@@ -71,6 +98,9 @@ struct AppGateView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.canvas)
+        .onChange(of: stage, initial: true) { _, route in
+            if route != .loading { onInteractiveRoute() }
+        }
         .onOpenURL { url in
             if let utility = UtilityDeepLink(url) {
                 titleLinks = TitleLinkInbox()
@@ -95,17 +125,24 @@ struct AppGateView: View {
             await ShortcutRouter.shared.deliverPending()
         }
         .onChange(of: titleProfile) { _, profile in
+            NuvioResumeSession.invalidate()
             titleLinks.profileChanged(to: profile)
             AppNavigator.shared.partyInvitation = nil
             AppNavigator.shared.addonInvitation = nil
             openPendingUtility(profile: profile)
         }
+        .onReceive(PlayerBridge.shared.$isRunning.removeDuplicates()) { running in
+            NuvioResumeSession.playbackChanged(running)
+        }
         .onChange(of: auth.state.userId) { _, _ in
+            NuvioResumeSession.invalidate()
             settings.clearProfileSession()
             offline = false
+            if auth.state.isLoggedIn && Theme.isNuvio && !guidedSetup { onboarding.finish() }
         }
         .task(id: appearance.settings.dockIcon) { appearance.settings.dockIcon.apply() }
         .environment(\.catalogCardStyle, settings.posters)
+        .modifier(NuvioLanguageHost())
         .preferredColorScheme(.dark)
     }
 

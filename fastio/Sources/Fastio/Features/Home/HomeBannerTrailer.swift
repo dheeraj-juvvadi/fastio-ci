@@ -45,8 +45,8 @@ enum HomeBannerTrailer {
     }
 
     static func shouldRequest(active: Bool, visible: Bool, movieActive: Bool,
-                              explicit: Bool, automatic: Bool, reduceMotion: Bool) -> Bool {
-        active && visible && !movieActive && (explicit || (automatic && !reduceMotion))
+                              explicit: Bool, automatic: Bool, reduceMotion: Bool, scrolling: Bool = false) -> Bool {
+        active && visible && !movieActive && !scrolling && (explicit || (automatic && !reduceMotion))
     }
 }
 
@@ -56,11 +56,14 @@ struct HomeTrailerPlayer: NSViewRepresentable {
     let videoID: String
     var muted = true
     var startSeconds = 0
+    var onPlaying: () -> Void = {}
     var onCompleted: () -> Void = {}
     let onFinish: () -> Void
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var finish: (() -> Void)?
+        var started: (() -> Void)?
+        var muted = true
         var completed: (() -> Void)?
         var timeout: Task<Void, Never>?
 
@@ -69,6 +72,7 @@ struct HomeTrailerPlayer: NSViewRepresentable {
             timeout = nil
             finish = nil
             completed = nil
+            started = nil
         }
         @MainActor func end() {
             let callback = finish
@@ -79,6 +83,8 @@ struct HomeTrailerPlayer: NSViewRepresentable {
             guard message.frameInfo.isMainFrame, let event = message.body as? String else { return }
             if event == "playing" {
                 timeout?.cancel()
+                started?()
+                started = nil
             } else if event == "completed" {
                 completed?()
                 end()
@@ -110,6 +116,8 @@ struct HomeTrailerPlayer: NSViewRepresentable {
         configuration.userContentController.add(coordinator, name: "trailer")
         coordinator.finish = onFinish
         coordinator.completed = onCompleted
+        coordinator.started = onPlaying
+        coordinator.muted = muted
         // A poster can take over on the same view-update pass as a hero.
         // Stop the previous embed before starting its replacement.
         if let previous = Self.activeView {
@@ -141,7 +149,7 @@ struct HomeTrailerPlayer: NSViewRepresentable {
             <script>
             function tell(value){window.webkit.messageHandlers.trailer.postMessage(value)}
             function onYouTubeIframeAPIReady(){
-              new YT.Player('player',{host:'https://www.youtube-nocookie.com',videoId:'\(id)',
+              window.trailerPlayer = new YT.Player('player',{host:'https://www.youtube-nocookie.com',videoId:'\(id)',
                 playerVars:{playsinline:1,start:\(min(5, max(0, start))),origin:location.origin},
                 events:{onReady:e=>{e.target.\(muted ? "mute" : "unMute")();e.target.playVideo()},
                   onStateChange:e=>{if(e.data===1)tell('playing');if(e.data===0)tell('completed')},
@@ -151,7 +159,12 @@ struct HomeTrailerPlayer: NSViewRepresentable {
             """
     }
 
-    func updateNSView(_ webView: WKWebView, context: Context) {}
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        guard context.coordinator.muted != muted else { return }
+        context.coordinator.muted = muted
+        let action = muted ? "mute" : "unMute"
+        webView.evaluateJavaScript("window.trailerPlayer?.\(action)()")
+    }
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.stop()
         if activeView === webView { activeView = nil }

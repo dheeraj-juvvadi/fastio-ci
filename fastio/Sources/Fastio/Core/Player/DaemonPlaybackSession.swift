@@ -34,6 +34,8 @@ struct PlaybackTestHooks {
     var reserveReport: (@MainActor (String) -> Void)?
     /// Fake TorBox/daemon side for the quiet link renewer. Nil in production.
     var renewal: LinkRenewalEnvironment?
+    /// Stands in for asking the helper why a read ended. Nil in production.
+    var sourceIssue: (@MainActor () async -> ProviderSourceIssue?)?
 }
 
 @MainActor
@@ -51,6 +53,17 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     /// Set by the player: the media really ended (EOF at the end), as opposed
     /// to a close, quit or failure.
     var onNaturalEnd: (@MainActor () -> Void)?
+    /// Consecutive automatic advances that led to this episode (PlayerBridge).
+    var autoplayStreak = 0
+    /// The Up next card's own countdown advanced. Nil falls back to `onNext`.
+    var onAutoNext: (@MainActor () -> Void)?
+    /// The viewer answered "still watching?" by staying, or it exited.
+    /// Nil closes the player itself on exit.
+    var onStillWatching: (@MainActor (StillWatching.Outcome) -> Void)?
+    /// Countdown length; a test seam, Nuvio uses 60 s.
+    var stillWatchingSeconds = StillWatching.countdownSeconds
+    private var stillPrompt = StillWatchingPrompt()
+    private var stillDeadline: Task<Void, Never>?
     private let initialURL: URL
     private var currentURL: URL
     private var outputDelay: AnyCancellable?
@@ -67,12 +80,17 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     private let onNext: @MainActor () -> Void
     private let onAnotherSource: @MainActor () -> Void
     private var ipc: MpvIPC?
+    private(set) var playerSocketPath = NvpDaemonClient.mpvSocketPath
     private var cachePoller: NvpCachePoller?
     private var eventsTask: Task<Void, Never>?
     private var startupTask: Task<Void, Never>?
+    private var healthTask: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     private var skipTask: Task<Void, Never>?
+    private var skipLookupSettings: SkipSourceSettings?
+    private var pendingSegments: [SkipSegment]?
+    private var skipOutputReady = false
     private var localSkip: LocalSkipCoordinator?
     private var durationKnown = false
     private var failedHosts: Set<String> = []
@@ -113,7 +131,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     /// Profile that started this session. A late tick or teardown write after
     /// a profile switch must not land in the new profile's history file.
     private var addonActivity = AddonPlayerActivity()
-    private let profileID: UUID?
+    let profileID: UUID?
     private let hooks: PlaybackTestHooks
     private let endGuard = PlaybackEndGuard()
     private let createdAt = Date()
@@ -164,7 +182,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         let profile = Settings.shared.activeProfileID
         profileID = profile
         let cacheKey = identity.cacheKey ?? "-/-/\(identity.sizeBytes.map(String.init) ?? "-")"
-        let resolveKey = Self.linkKey(identity: identity, source: source, account: DebridResolveKey.account(torboxKey))
+        let resolveKey = Self.linkKey(identity: identity, source: source, account: linkAccount)
         renewalTarget = requestHeaders.isEmpty ? LinkRenewalTarget.make(torrentID: torrentID, fileID: fileID,
             torboxKey: torboxKey, providerID: Settings.shared.debrid.providerID, cacheKey: cacheKey, url: url,
             profile: profile, playbackKey: identity.key, resolveKey: resolveKey,
@@ -200,6 +218,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     var linkRenewerForTests: PlaybackLinkRenewer? { renewer }
 
     func start() {
+        guard !stopped, !terminalFailure, startupTask == nil, eventsTask == nil else { return }
         if let events = hooks.events {
             opened = true
             eventMonitoring = true
@@ -216,23 +235,45 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
                                   preference: \.pauseOnLockOrDisplaySleep)
         if !usesDirectPlayer && !initialURL.isFileURL { playbackSpeed = PlaybackSpeedSession(profileID: profileID) }
         startupTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !stopped, !Task.isCancelled else { return }
             let daemon = NvpDaemonClient.shared
+            // The socket request already starts/connects nvp and verifies
+            // standalone support. Don't serialize a capability probe ahead
+            // of it. Register events and fetch preferences while mpv binds.
+            async let socket = daemon.standalonePlayerSocket()
+            let options = properties, headers = requestHeaders, title = identity.title
+            let hasNext = identity.nextEpisode != nil
+            async let setup = MpvIPC.prepareSetup(properties: options, headers: headers, title: title, hasNext: hasNext)
+            prepareSkipSegments()
             let events = await daemon.eventStream()
+            guard !stopped, !Task.isCancelled else { return }
             eventsTask = Task { [weak self] in
                 for await event in events {
                     guard !Task.isCancelled, let self, !self.stopped else { return }
                     if !self.usesDirectPlayer { self.handle(event) }
                 }
             }
-            guard await daemon.isAvailable(), !stopped, !Task.isCancelled else {
-                if !stopped { fail("The player daemon is unavailable. Try another source or restart the app.") }
+            if !usesDirectPlayer {
+                // Only a baseline for later deltas. A slow stats response
+                // must never gate loadfile or overwrite a live measurement.
+                healthTask = Task { [weak self] in
+                    guard !Task.isCancelled, let health = await daemon.startupHealth(),
+                          let self, !Task.isCancelled, !stopped, !opened, !terminalFailure else { return }
+                    _ = failureCounter.record(health)
+                }
+            }
+            guard let socketPath = await socket, !stopped, !Task.isCancelled else {
+                if !stopped && !Task.isCancelled { fail("The standalone player could not start.") }
                 return
             }
-            let connection = MpvIPC(path: NvpDaemonClient.mpvSocketPath)
+            let packet = await setup
+            guard !stopped, !terminalFailure, !Task.isCancelled else { return }
+            guard Settings.shared.activeProfileID == profileID else { finishCleanlyFromPlayer(); return }
+            playerSocketPath = socketPath
+            let connection = MpvIPC(path: socketPath)
             let endGuard = self.endGuard
             eventMonitoring = true
-            connection.onReady = { [weak self] in Task { @MainActor in self?.load() } }
+            connection.onReady = { [weak self] in Task { @MainActor in self?.load(packet) } }
             connection.onEvent = { [weak self] name, value in
                 let number = (value as? NSNumber).flatMap {
                     CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.doubleValue
@@ -270,28 +311,19 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         position = aligned
     }
 
-    private func load() {
-        guard !stopped else { return }
+    private func load(_ setup: MpvIPC.Setup) {
+        guard !stopped, !terminalFailure, !opened else { return }
+        guard Settings.shared.activeProfileID == profileID else { finishCleanlyFromPlayer(); return }
         outputDelay = PlaybackTrackPreferences.observeDelay { [weak self] seconds in
             self?.ipc?.command(["set_property", "audio-delay", seconds])
         }
-        for (name, value) in properties { ipc?.command(["set_property", name, value]) }
+        ipc?.configure(setup)
         attachTrackSelector()
-        if identity.nextEpisode != nil {
-            ipc?.command(["observe_property", 8103, "user-data/fastio-next-still"])
-        }
-        ipc?.command(["set_property", "http-header-fields", requestHeaders.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }])
-        // Open the player window at spawn, not at the first frame: `immediate`
-        // makes mpv create the window while the stream is still being opened,
-        // so the OSC "Loading…" state is visible instead of a 3-5 s black gap.
-        ipc?.command(["set_property", "force-window", "immediate"])
-        ipc?.command(["set_property", "keep-open", "yes"])
-        ipc?.scriptMessage("fastio-meta", identity.title)
         startupTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !stopped, !Task.isCancelled else { return }
             if let script, let ipc { await NvpDaemonClient.shared.loadOSCIfNeeded(path: script, ipc: ipc) }
-            ipc?.scriptMessage("fastio-reset", "")
             guard !stopped, !Task.isCancelled else { return }
+            ipc?.scriptMessage("fastio-reset", "")
             shortcutChanges = PlaybackStore.shared.$settings.map(\.playerShortcuts).removeDuplicates().sink { [weak self] keys in
                 self?.ipc?.command(["set_property", "user-data/fastio-shortcuts", keys.payload])
             }
@@ -307,12 +339,9 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
                 startHeartbeat()
                 return
             }
-            _ = await NvpDaemonClient.shared.setEmbedded(false)
-            let stats = await NvpDaemonClient.shared.playbackStats()
-            if let health = stats.health { _ = failureCounter.record(health) }
-            guard !stopped, !Task.isCancelled else { return }
             await alignInitialPosition()
             guard !stopped, !terminalFailure, !Task.isCancelled else { return }
+            guard Settings.shared.activeProfileID == profileID else { finishCleanlyFromPlayer(); return }
             self.opened = true
             timeline?.record("nvp open")
             let opened = await NvpDaemonClient.shared.open(
@@ -342,28 +371,55 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
 
     private var cacheKey: String { identity.cacheKey ?? "-/-/\(identity.sizeBytes.map(String.init) ?? "-")" }
 
+    /// Fetch independently of the daemon. A fast cache hit waits in memory
+    /// until the OSC reset, so it cannot be erased by that reset.
+    private func prepareSkipSegments() {
+        guard Settings.shared.playback.skipSegmentsEnabled, Settings.shared.activeProfileID == profileID else { return }
+        let settings = SkipSourceStore.shared.settings
+        guard skipLookupSettings != settings else { return }
+        skipTask?.cancel()
+        pendingSegments = nil
+        skipLookupSettings = settings
+        let anime = settings.animeSkipEnabled && !settings.animeSkipClientID.isEmpty && identity.episode != nil
+        // Local detection works on its own. With no online provider there
+        // is no reason to read the online cache or tracking credentials.
+        guard !settings.introDBAddress.isEmpty || anime else { return }
+        let enrichment = EnrichmentStore.shared.settings
+        let simklID = anime ? TrackingCredentialStore.shared.credentials.simklClientID : ""
+        skipTask = Task { [weak self, identity] in
+            guard !Task.isCancelled else { return }
+            let segments = await SkipSegmentRepository.shared.intervals(identity: identity,
+                settings: settings, enrichment: enrichment, simklClientID: simklID)
+            guard let self, !stopped, !terminalFailure, !Task.isCancelled,
+                  Settings.shared.activeProfileID == profileID else { return }
+            pendingSegments = segments
+            deliverSkipSegments()
+        }
+    }
+
+    private func deliverSkipSegments() {
+        guard skipOutputReady, let segments = pendingSegments else { return }
+        pendingSegments = nil
+        if let localSkip { localSkip.setOnline(segments); return }
+        ipc?.scriptMessage("fastio-skip", segments.map(\.payload).joined(separator: "\n"))
+    }
+
     private func loadSkipSegments() {
         let playback = Settings.shared.playback
         let options = [playback.skipSegmentsEnabled, playback.skipIntroEnabled, playback.skipRecap,
                        playback.skipOutro, playback.autoplayNextEpisode, playback.showLoadingOverlay]
         ipc?.scriptMessage("fastio-options", options.map { $0 ? "1" : "0" }.joined(separator: "|"))
+        ipc?.scriptMessage("fastio-sub-profiles", SubtitleRendering.profiles(playback))
         ipc?.scriptMessage("fastio-skip", "")
-        guard playback.skipSegmentsEnabled else { return }
+        guard playback.skipSegmentsEnabled else { skipTask?.cancel(); return }
+        prepareSkipSegments()
         let settings = SkipSourceStore.shared.settings
-        let enrichment = EnrichmentStore.shared.settings
-        let simklID = TrackingCredentialStore.shared.credentials.simklClientID
         localSkip?.stop()
         localSkip = LocalSkipCoordinator(identity: identity, settings: settings) { [weak self] segments in
             self?.ipc?.scriptMessage("fastio-skip", segments.map(\.payload).joined(separator: "\n"))
         }
-        skipTask = Task { [weak self] in
-            guard let self else { return }
-            let segments = await SkipSegmentRepository.shared.intervals(identity: identity,
-                settings: settings, enrichment: enrichment, simklClientID: simklID)
-            guard !stopped, !Task.isCancelled else { return }
-            if let localSkip { localSkip.setOnline(segments); return }
-            ipc?.scriptMessage("fastio-skip", segments.map(\.payload).joined(separator: "\n"))
-        }
+        skipOutputReady = true
+        deliverSkipSegments()
     }
 
     /// On-device detection waits whenever the player does.
@@ -412,6 +468,8 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         if name == "user-data/fastio-source", text == "another" { onAnotherSource(); return }
         guard !terminalFailure else { return }
         switch name {
+        case "user-data/fastio-sub-style":
+            if opened, let text { SubtitleRendering.persistSize(text, profileID: profileID) }
         case "playback-time", "time-pos":
             if opened, let number, number.isFinite, number >= 0 {
                 position = number
@@ -445,6 +503,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
                 excluding: localSkip?.segments ?? [])
             forwardState(force: true)
             if firstFrame && !switching { reportAddonPlaying(!paused) }
+            if stillPrompt.pauseChanged(paused) { keepWatching() }
         case "paused-for-cache":
             buffering = flag ?? false
             forYou?.bufferingChanged(buffering && !paused)
@@ -470,8 +529,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
                 self.publishNextCard()
             }
         case "user-data/fastio-next":
-            if firstFrame, identity.nextEpisode != nil, Settings.shared.activeProfileID == profileID,
-               nextAction.clicked(text, session: sessionID) { onNext() }
+            handleNextRequest(text)
         case "eof-reached":
             if flag == true, opened, firstFrame, !switching, duration > 0, position >= duration - 5 { finishAtEOF() }
         case "end-file":
@@ -524,8 +582,10 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     }
 
     private func publishNextCard() {
-        let metadata = identity.nextEpisode?.oscPayload(duration: duration,
+        var metadata = identity.nextEpisode?.oscPayload(duration: duration,
             preferences: Settings.shared.playback.upNext, session: sessionID) ?? ""
+        // The card asks before its countdown; the OSC sends `ask|session`.
+        if !metadata.isEmpty, holdsAutomaticAdvance { metadata += "\nask" }
         ipc?.scriptMessage("fastio-next", nextCard.payload(metadata))
     }
 
@@ -562,6 +622,18 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     }
 
     /// Synchronous last-chance write used on app termination.
+    var automationTracks: TrackAutoSelector? { trackSelector }
+
+    func advanceFromAgent() -> Bool {
+        guard playbackControlSample?.ready == true, identity.nextEpisode != nil,
+              !nextAction.dismissed, nextAction.clicked("play|" + sessionID.uuidString, session: sessionID)
+        else { return false }
+        closeStillWatching()
+        flushProgress()
+        onNext()
+        return true
+    }
+
     var playbackControlSample: PlaybackControlSample? {
         guard !stopped, !terminalFailure, Settings.shared.activeProfileID == profileID else { return nil }
         let key = [identity.mediaType.rawValue.lowercased(), identity.itemID,
@@ -618,6 +690,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         forYou?.end(.quit, position: position, duration: duration)
         outputDelay = nil
         nextCard.clear()
+        stillDeadline?.cancel(); stillDeadline = nil
         stopped = true
         reportAddonPlaying(nil)
         finishTracking()
@@ -625,6 +698,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
             ready: firstFrame && durationKnown && !switching && !buffering && !reserveReport.seeking && !terminalFailure,
             stopping: true, excluding: localSkip?.segments ?? [])
         startupTask?.cancel()
+        healthTask?.cancel()
         eventsTask?.cancel()
         heartbeat?.cancel()
         recoveryTask?.cancel()
@@ -651,7 +725,7 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
             self.forYou?.userSwitchedTrack(audio: kind == .audio)
         }
         selector.attach(plan: TrackAutoSelector.plan(identity: identity, profileID: profileID, settings: Settings.shared.playback),
-                        socketPath: NvpDaemonClient.mpvSocketPath)
+                        socketPath: playerSocketPath)
         trackSelector = selector
     }
 
@@ -660,8 +734,8 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
     private func finishAtEOF() {
         forYou?.end(.completed, position: position, duration: duration)
         if identity.nextEpisode != nil, Settings.shared.activeProfileID == profileID,
-           nextAction.atEnd(enabled: Settings.shared.playback.autoplayNextEpisode, ready: firstFrame && !switching,
-                            position: position, duration: duration) { onNextAtEnd() }
+           nextAction.atEnd(enabled: Settings.shared.playback.autoplayNextEpisode && !holdsAutomaticAdvance,
+                            ready: firstFrame && !switching, position: position, duration: duration) { onNextAtEnd() }
         if !stopped, !terminalFailure { onNaturalEnd?() }
         finishCleanlyFromPlayer()
     }
@@ -677,6 +751,9 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
         stopPlaybackObservations()
         forYou?.end(truncatedEnd ? .badCopy : .networkError, position: position, duration: duration)
         terminalFailure = true
+        startupTask?.cancel()
+        healthTask?.cancel()
+        skipTask?.cancel()
         finishTracking()
         ipc?.scriptMessage("fastio-status", "failed\n" + message)
         onState(.failed(message))
@@ -882,5 +959,95 @@ final class DaemonPlaybackSession: PlaybackSessionControlling {
             throw DebridError.unexpectedShape("The remembered file is no longer available.")
         }
         return url
+    }
+}
+
+// MARK: Are you still watching?
+
+extension DaemonPlaybackSession {
+    /// The next automatic advance must ask first (Nuvio `shouldEnterStillWatchingPrompt`),
+    /// or the question is already on screen.
+    private var holdsAutomaticAdvance: Bool {
+        stillPrompt.isOpen || (!stillPrompt.resolved && StillWatching.shouldPrompt(Settings.shared.playback,
+            hasNext: identity.nextEpisode != nil, consecutiveAutoPlays: autoplayStreak))
+    }
+
+    private func handleNextRequest(_ payload: String?) {
+        guard firstFrame, identity.nextEpisode != nil, !stopped, !terminalFailure,
+              Settings.shared.activeProfileID == profileID else { return }
+        switch nextAction.request(payload, session: sessionID, holdAutomatic: holdsAutomaticAdvance) {
+        case .play?:
+            closeStillWatching()
+            onNext()
+        case .automatic?:
+            (onAutoNext ?? onNext)()
+        case .ask?:
+            openStillWatching()
+        case .exit?, .dismiss?:
+            // The prompt's Exit, or a dismissal while it is up (Nuvio `onDismiss`).
+            if stillPrompt.isOpen { exitStillWatching() }
+        case nil:
+            break
+        }
+    }
+
+    private func openStillWatching() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard holdsAutomaticAdvance, !stillPrompt.isOpen else {
+            // Settings changed since the card was published: count down as usual.
+            if !stillPrompt.isOpen { ipc?.scriptMessage("fastio-still", "clear|" + sessionID.uuidString) }
+            return
+        }
+        guard stillPrompt.open(now: now, paused: paused, seconds: stillWatchingSeconds) else { return }
+        ipc?.command(["set_property", "pause", true])
+        ipc?.scriptMessage("fastio-still", "open|\(stillWatchingSeconds)|" + sessionID.uuidString)
+        scheduleStillDeadline(after: Double(max(1, stillWatchingSeconds)))
+    }
+
+    /// One wakeup for the whole minute; the OSC draws the seconds itself.
+    private func scheduleStillDeadline(after seconds: Double) {
+        stillDeadline?.cancel()
+        stillDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.expireStillWatching()
+        }
+    }
+
+    private func expireStillWatching() {
+        stillDeadline = nil
+        guard !stopped, let deadline = stillPrompt.deadline else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Uptime stops while the Mac sleeps but the task's clock does not:
+        // an early wake waits out the rest instead of leaving no timer.
+        guard stillPrompt.expired(now: now) else {
+            scheduleStillDeadline(after: max(0.05, deadline - now))
+            return
+        }
+        exitStillWatching()
+    }
+
+    /// Resume while asked: keep watching this episode, no autoplay at its end.
+    private func keepWatching() {
+        stillDeadline?.cancel(); stillDeadline = nil
+        nextAction.dismiss()
+        ipc?.scriptMessage("fastio-still", "done|" + sessionID.uuidString)
+        if Settings.shared.activeProfileID == profileID { onStillWatching?(.kept) }
+    }
+
+    private func exitStillWatching() {
+        guard !stopped else { return }
+        stillPrompt.close()
+        stillDeadline?.cancel(); stillDeadline = nil
+        nextAction.dismiss()
+        ipc?.scriptMessage("fastio-still", "done|" + sessionID.uuidString)
+        flushProgress()
+        if let onStillWatching { onStillWatching(.exited) } else { finishCleanlyFromPlayer() }
+    }
+
+    /// Continue (or any explicit Next) answers the prompt without exiting.
+    private func closeStillWatching() {
+        guard stillPrompt.isOpen else { return }
+        stillPrompt.close()
+        stillDeadline?.cancel(); stillDeadline = nil
     }
 }

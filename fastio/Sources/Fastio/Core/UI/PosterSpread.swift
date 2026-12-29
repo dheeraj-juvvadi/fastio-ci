@@ -40,6 +40,7 @@ struct PosterSpread: View {
     let height: CGFloat
     var onFailure: () -> Void = {}
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.motionPolicy) private var motion
     @VisibleArtworkRevision private var revision
     @State private var image: CGImage?
     @State private var loaded: DirectArtworkRequest?
@@ -61,6 +62,7 @@ struct PosterSpread: View {
         }
         .frame(width: width, height: height)
         .clipped()
+        .animation(image == nil ? nil : motion.fade(0.16), value: loaded)
         .task(id: request) {
             guard !Task.isCancelled else { return }
             guard let request else { release(); return }
@@ -90,7 +92,7 @@ struct PosterSpread: View {
             guard let composed else { failure = request; onFailure(); return }
             Self.index.remember(composed.image, for: request, size: pixels)
             loaded = request
-            withAnimation(.easeOut(duration: 0.2)) { image = composed.image }
+            image = composed.image
         }
         .onDisappear(perform: release)
     }

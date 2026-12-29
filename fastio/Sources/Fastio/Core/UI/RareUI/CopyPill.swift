@@ -4,14 +4,13 @@ import SwiftUI
 // SwiftUI port of Rare UI's CopyButton (https://rareui.com).
 // Copyright (c) 2026 Swami Malode. Licence notice: RareUINotice.swift.
 
-/// A pill that copies text and says so: the copy glyph blurs out, a check
-/// blurs in a beat later, and the title reads "Copied" for 1.5 s.
+/// A copy action with immediate confirmation that clears after 1.5 s.
 struct CopyPill: View {
     let title: String
     let text: () -> String?
     var height: CGFloat = 32
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
     @FocusState private var focused: Bool
     @State private var copied = false
     @State private var reset: Task<Void, Never>?
@@ -22,19 +21,14 @@ struct CopyPill: View {
                 ZStack {
                     Image(systemName: "doc.on.doc")
                         .opacity(copied ? 0 : 1)
-                        .blur(radius: copied ? 3 : 0)
-                        .animation(.easeIn(duration: 0.14), value: copied)
                     Image(systemName: "checkmark")
                         .foregroundStyle(Theme.ok)
                         .opacity(copied ? 1 : 0)
-                        .blur(radius: copied ? 0 : 3)
-                        .animation(.easeOut(duration: 0.16).delay(copied ? 0.07 : 0), value: copied)
                 }
                 .font(.system(size: 14, weight: .medium))
+                .animation(motion.fade(0.09), value: copied)
                 Text(copied ? "Copied" : title)
                     .jbs(13, .semibold).lineLimit(1)
-                    .contentTransition(reduceMotion ? .identity : .opacity)
-                    .animation(.easeOut(duration: 0.16), value: copied)
             }
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, 16)
@@ -46,6 +40,7 @@ struct CopyPill: View {
         .focusEffectDisabled()
         .environment(\.fButtonFocused, focused)
         .accessibilityLabel(copied ? "Copied" : title)
+        .onDisappear { reset?.cancel(); copied = false }
     }
 
     private func copy() {

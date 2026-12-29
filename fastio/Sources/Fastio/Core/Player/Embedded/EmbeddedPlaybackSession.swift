@@ -3,6 +3,43 @@ import Network
 import AppKit
 import Foundation
 
+/// Neither branch can submit a file. The owning session does that once,
+/// after both have succeeded and the owner is still current.
+@MainActor
+enum EmbeddedPlaybackOpen {
+    enum Source: Equatable, Sendable {
+        case direct
+        case proxy(URL)
+    }
+
+    private enum Step: Sendable { case source(Source), renderer, failed }
+
+    static func run(prepare: @escaping @MainActor @Sendable () async -> Source?,
+                    renderer: @escaping @MainActor @Sendable () async -> Bool) async -> Source? {
+        await withTaskGroup(of: Step.self) { group -> Source? in
+            group.addTask {
+                guard !Task.isCancelled, let source = await prepare() else { return .failed }
+                return .source(source)
+            }
+            group.addTask {
+                guard !Task.isCancelled, await renderer() else { return .failed }
+                return .renderer
+            }
+            var source: Source?
+            for await step in group {
+                switch step {
+                case .failed:
+                    group.cancelAll()
+                    return nil
+                case .source(let prepared): source = prepared
+                case .renderer: break
+                }
+            }
+            return Task.isCancelled ? nil : source
+        }
+    }
+}
+
 /// Playback backed by the app's own libmpv. nvp still prepares and serves the
 /// local proxy; this class only drives the in-process player and the window.
 @MainActor
@@ -11,6 +48,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private let source: PlayerBridge.PlaybackSource?
     private var outputDelay: AnyCancellable?
     private var shortcutChanges: AnyCancellable?
+    private var profileChanges: AnyCancellable?
     private let properties: [String: String]
     private let script: String?
     private let timeline: PlaybackTimeline?
@@ -41,10 +79,15 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var firstFrame = false
     private var startupProgress = PlaybackStartupProgress()
     private var truncatedEnd = false
+    /// The first picture of this load waits for a small reserve.
+    private var startingReserve = false
+    /// The picture is up and mpv is still filling that first reserve.
+    private var openingReserve = false
     private var playbackRate = 1.0
     private var paused = false
     private var buffering = false
     private var seeking = false
+    private var seekSerial: UInt64 = 0
     private var recovery = EmbeddedBufferRecovery()
     private var publishedRecovery = EmbeddedBufferRecovery.Status.clear
     private var recoveryGeneration = 0
@@ -62,13 +105,16 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         identity: identity, profileID: profileID, sendToTrackers: hooks.events == nil
     )
     private var reserveReport = PlaybackReserveReport()
+    private var packetBudget: EmbeddedPacketBudget?
+    private var packetCalibration: EmbeddedPacketBudget.Calibration?
+    private var packetRevision: UInt64 = 0
     private var scenePreview = ScenePreview()
+    private var replacingSceneSource = false
     private var previewClock = PreviewPlaybackClock()
-    private var sceneTasks: [Int: Task<Void, Never>] = [:]
-    private var sceneWindow = PreviewReadWindow()
-    private var sceneRetarget: Task<Void, Never>?
-    private var sceneRequest: ScenePreviewRequest?
-    private var sceneNetwork = false
+    private var sceneHover = SceneHover()
+    private var sceneTask: Task<Void, Never>?
+    private var sceneRequest: ScenePreviewRequest? { sceneHover.request }
+    private var sceneArchiveSetup: Task<Void, Never>?
     private var previewSetup: Task<Void, Never>?
     private var sceneStartup: Task<Void, Never>?
     private var timelineBuilder: Task<Void, Never>?
@@ -82,14 +128,14 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var previewConfigured = false
     private var checkedListing = false
     private var requestedListing = false
-    private var sceneAwaitingReserve = false
+    private var sceneAwaitingReserve: Bool { sceneHover.phase == .reserve }
     private var sceneProbe: Task<Void, Never>?
     private var helperReserve: (seconds: Double, at: Double)?
     private var lastSceneProbe = -Double.infinity
     private var lastSceneReport = -Double.infinity
     private let sessionID = UUID()
     private lazy var forYou = ForYouPlayback(identity: identity, session: sessionID, profileID: profileID)
-    private let profileID: UUID?
+    let profileID: UUID?
     private var addonActivity = AddonPlayerActivity()
     private let torrentToken: UUID?
     private let usesDirectPlayer: Bool
@@ -119,6 +165,17 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     /// Set by the player: the media really ended (EOF at the end), as opposed
     /// to a close, quit or failure.
     var onNaturalEnd: (@MainActor () -> Void)?
+    /// Consecutive automatic advances that led to this episode (PlayerBridge).
+    var autoplayStreak = 0
+    /// The Up next card's own countdown advanced. Nil falls back to `onNext`.
+    var onAutoNext: (@MainActor () -> Void)?
+    /// The viewer answered "still watching?" by staying, or it exited.
+    /// Nil closes the player itself on exit.
+    var onStillWatching: (@MainActor (StillWatching.Outcome) -> Void)?
+    /// Countdown length; a test seam, Nuvio uses 60 s.
+    var stillWatchingSeconds = StillWatching.countdownSeconds
+    private var stillPrompt = StillWatchingPrompt()
+    private var stillDeadline: Task<Void, Never>?
     /// The start source's current link. Renewal moves it on; `startURL` keeps
     /// the resolved identity used for rejections.
     private var startLink: URL
@@ -223,20 +280,76 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         }
         walkAway = WalkAwayPause(player: self, sessionID: sessionID, profileID: profileID,
                                   preference: \.pauseOnLockOrDisplaySleep)
+        profileChanges = Settings.shared.$activeProfileID.removeDuplicates().dropFirst().sink { [weak self] next in
+            guard let self, next != self.profileID else { return }
+            if !self.opened { self.finishCleanlyFromPlayer(); return }
+            self.releaseScenePreviews()
+            SubtitleSyncController.shared.detach(owner: self.sessionID)
+        }
         if !usesDirectPlayer && !startLink.isFileURL { playbackSpeed = PlaybackSpeedSession(profileID: profileID) }
         startupTask = Task { [weak self] in
-            guard let self, !self.stopped, !Task.isCancelled else { return }
+            guard let self, self.canContinueStartup() else { return }
             let player = EmbeddedMPV()
             // Keep cancellation armed through the hop back to AppKit. A new
             // episode can be requested while this task awaits initialization.
             await withTaskCancellationHandler {
-                await self.preparePlayer(player)
+                guard let source = await EmbeddedPlaybackOpen.run(
+                    prepare: { await self.prepareSource() },
+                    renderer: { await self.prepareRenderer(player) }
+                ) else { return }
+                await self.load(source, into: player)
             } onCancel: {
                 player.stop()
             }
-            guard !self.stopped, !Task.isCancelled, self.mpv === player else { return }
-            await self.load()
         }
+    }
+
+    private func canContinueStartup() -> Bool {
+        guard !opened, !stopped, !terminalFailure, !Task.isCancelled else { return false }
+        guard Settings.shared.activeProfileID == profileID else {
+            finishCleanlyFromPlayer()
+            return false
+        }
+        return true
+    }
+
+    private func prepareSource() async -> EmbeddedPlaybackOpen.Source? {
+        guard canContinueStartup() else { return nil }
+        guard !usesDirectPlayer else {
+            timeline?.record("embedded direct")
+            return .direct
+        }
+        let daemon = NvpDaemonClient.shared
+        timeline?.record("nvp open")
+        let enabled = await daemon.setEmbedded(true)
+        guard canContinueStartup() else { return nil }
+        guard enabled else { fail("The cache could not enable embedded playback."); return nil }
+        timeline?.record("daemon embedded acknowledged")
+        let accepted = await daemon.open(
+            key: cacheKey, url: startURL.absoluteString, start: position, windowID: nil,
+            sizeBytes: identity.sizeBytes, durationSeconds: identity.durationSeconds, owner: sessionID)
+        guard canContinueStartup() else { return nil }
+        let result: NvpProxyResult
+        if accepted {
+            timeline?.record("daemon open acknowledged")
+            result = await daemon.waitForProxy(key: cacheKey, owner: sessionID)
+        } else {
+            result = await daemon.embeddedProxyStatus(key: cacheKey, owner: sessionID) ?? .unavailable
+        }
+        guard canContinueStartup(), let proxy = resolveProxy(result) else { return nil }
+        timeline?.record("proxy URL ready (not media bytes)")
+        return .proxy(proxy)
+    }
+
+    private func resolveProxy(_ result: NvpProxyResult) -> URL? {
+        switch result {
+        case .ready(let url): return url
+        case .failed(let issue): failSource(issue, key: cacheKey)
+        case .cancelled: finishCleanlyFromPlayer()
+        case .timedOut: fail("The cache did not finish preparing this source.")
+        case .unavailable: fail("The player could not open this source.")
+        }
+        return nil
     }
 
     private func preparePlayer(_ player: EmbeddedMPV) async {
@@ -268,21 +381,27 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         }
         timeline?.record("mpv initialized")
         player.onEvent = { [weak self] event in
-            Task { @MainActor in self?.handle(event.name, event.value) }
+            self?.handle(event.name, event.value)
         }
+        player.onPreviewInvalidated = { [weak self] in self?.cancelHover() }
         player.onShutdown = { [weak self] in
             Task { @MainActor in self?.finishCleanlyFromPlayer() }
         }
         let captions = PlayerCaptionChoices(identity: identity, settings: Settings.shared)
         EmbeddedPlayerWindowController.shared.present(mpv: player, title: identity.title, captions: captions,
-                                                       sessionID: sessionID, profileID: profileID)
+                                                       sessionID: sessionID, profileID: profileID, identity: identity)
         EmbeddedPlayerWindowController.shared.onClose = { [weak self] in
             Task { @MainActor in self?.finishCleanlyFromPlayer() }
         }
         player.startEvents()
         timeline?.record("player window presented")
-        NowPlayingBridge.shared.attach(owner: sessionID, client: self)
-        loadNowPlayingArtwork()
+        // Synthetic players must never advertise a fixture to Control
+        // Center or take a play/pause command meant for the viewer.
+        if !IsolatedRun.isActive, !SnapshotHarness.isActive,
+           !OfflinePlaybackHarness.isActive, !StartupPlaybackHarness.isActive {
+            NowPlayingBridge.shared.attach(owner: sessionID, client: self)
+            loadNowPlayingArtwork()
+        }
         startHeartbeat()
         startupDeadline = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -301,8 +420,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         position = aligned
     }
 
-    private func load() async {
-        guard !stopped, let player = mpv else { return }
+    private func prepareRenderer(_ player: EmbeddedMPV) async -> Bool {
+        await preparePlayer(player)
+        guard canContinueStartup(), mpv === player else { return false }
         outputDelay = PlaybackTrackPreferences.observeDelay { [weak player] seconds in
             player?.setProperty("audio-delay", String(seconds))
         }
@@ -320,63 +440,42 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             player?.setProperty("user-data/fastio-shortcuts", keys.payload)
         }
         loadSkipSegments()
-        // On a Mac where CGL is supplied by Core Animation on first draw,
-        // yield to the window instead of submitting a file to a missing VO.
-        if !player.rendererReady {
-            let deadline = ContinuousClock.now + .seconds(3)
-            while !player.rendererReady && ContinuousClock.now < deadline {
-                guard await pause(seconds: 0.016) else { return }
-            }
-            guard player.rendererReady else {
-                fail("The video display could not start. Reopen the player and try again.")
-                return
-            }
+        let ready = await player.waitForRenderer()
+        guard canContinueStartup(), mpv === player else { return false }
+        guard ready else {
+            fail("The video display could not start. Reopen the player and try again.")
+            return false
         }
         timeline?.record("renderer ready")
-        timeline?.record(usesDirectPlayer ? "embedded direct" : "nvp open")
-        if usesDirectPlayer {
-            await alignInitialPosition()
-            guard !stopped, !terminalFailure, !Task.isCancelled else { return }
+        return true
+    }
+
+    private func load(_ source: EmbeddedPlaybackOpen.Source, into player: EmbeddedMPV) async {
+        guard canContinueStartup(), mpv === player else { return }
+        await alignInitialPosition()
+        guard canContinueStartup(), mpv === player, player.rendererReady else { return }
+        switch source {
+        case .direct:
             opened = true
             timeline?.record("loadfile submitted direct")
             player.loadFile(url: currentURL.absoluteString, start: position)
-            return
+        case .proxy(let proxy):
+            let daemon = NvpDaemonClient.shared
+            let health = position >= 1 ? await daemon.startupHealth() : nil
+            let supply = health?.key == cacheKey ? health?.recentSupplyBps : nil
+            let status = await daemon.confirmEmbeddedProxy(key: cacheKey, owner: sessionID)
+            guard canContinueStartup(), mpv === player, player.rendererReady,
+                  let confirmed = resolveProxy(status) else { return }
+            guard proxy == confirmed else { finishCleanlyFromPlayer(); return }
+            let memory = EmbeddedPlaybackMemory(sizeBytes: identity.sizeBytes, durationSeconds: identity.durationSeconds)
+            startingReserve = memory.needsStartingReserve(start: position, supplyBps: supply)
+            if startingReserve { timeline?.record("collecting 2 s before playback (slow supply measured)") }
+            opened = true
+            currentURL = proxy
+            configurePacketBudget(size: identity.sizeBytes, proxy: proxy)
+            timeline?.record("loadfile submitted proxy")
+            player.loadFile(url: proxy.absoluteString, start: position, proxyMemory: memory, supplyBps: supply)
         }
-        let daemon = NvpDaemonClient.shared
-        guard await daemon.setEmbedded(true) else {
-            guard !stopped, !Task.isCancelled else { return }
-            fail("The cache could not enable embedded playback.")
-            return
-        }
-        guard !stopped, !Task.isCancelled else { return }
-        timeline?.record("daemon embedded acknowledged")
-        let open = await daemon.open(
-            key: cacheKey, url: currentURL.absoluteString, start: position, windowID: nil,
-            sizeBytes: identity.sizeBytes, durationSeconds: identity.durationSeconds)
-        guard !stopped, !Task.isCancelled else { return }
-        guard open else { fail("The player could not open this source."); return }
-        timeline?.record("daemon open acknowledged")
-        var proxy: URL?
-        for _ in 0..<75 {
-            if let value = await daemon.proxyURL() { proxy = value; break }
-            if await daemon.knownSourceIssue(for: cacheKey) == .placeholder {
-                guard !stopped, !Task.isCancelled else { return }
-                failSource(.placeholder, key: cacheKey)
-                return
-            }
-            if stopped || Task.isCancelled { return }
-            do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
-        }
-        guard !stopped, !Task.isCancelled else { return }
-        guard let proxy else { fail("The cache did not finish preparing this source."); return }
-        await alignInitialPosition()
-        guard !stopped, !terminalFailure, !Task.isCancelled else { return }
-        opened = true
-        currentURL = proxy
-        timeline?.record("proxy URL ready (not media bytes)")
-        timeline?.record("loadfile submitted proxy")
-        player.loadFile(url: proxy.absoluteString, start: position,
-                        proxyMemory: .init(sizeBytes: identity.sizeBytes, durationSeconds: identity.durationSeconds))
     }
 
     func rejectPlaceholderSource(cacheKey observed: String?) {
@@ -398,6 +497,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         let options = [playback.skipSegmentsEnabled, playback.skipIntroEnabled, playback.skipRecap,
                        playback.skipOutro, playback.autoplayNextEpisode, playback.showLoadingOverlay]
         player.scriptMessage("fastio-options", options.map { $0 ? "1" : "0" }.joined(separator: "|"))
+        player.scriptMessage("fastio-sub-profiles", SubtitleRendering.profiles(playback))
         player.scriptMessage("fastio-skip", "")
         guard !startURL.isFileURL, playback.skipSegmentsEnabled else { return }
         let settings = SkipSourceStore.shared.settings
@@ -424,17 +524,6 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                            stalled: buffering || seeking || !firstFrame)
     }
 
-    /// The player's subtitle menu reports "scale|box|delay"; the size is kept
-    /// for next time. Box and sync stay with this session (sync differs per file).
-    private func saveSubtitleSize(_ payload: String) {
-        guard let scale = payload.split(separator: "|").first.flatMap({ Double($0) }),
-              scale.isFinite, scale > 0 else { return }
-        let size = Int((scale * 100).rounded())
-        if Settings.shared.playback.subtitleStyle.fontSize != size {
-            Settings.shared.playback.subtitleStyle.fontSize = size
-        }
-    }
-
     func handle(_ name: String, _ value: Any?) {
         guard !stopped else { return }
         if name == "user-data/fastio-source", let action = value as? String {
@@ -452,10 +541,15 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             return
         }
         if name == "user-data/fastio-sub-style", let text = value as? String {
-            saveSubtitleSize(text)
+            if opened && !terminalFailure { SubtitleRendering.persistSize(text, profileID: profileID) }
             return
         }
         guard !terminalFailure else { return }
+        // This playback is over and only its reason is still being looked up.
+        // A late seek or restart must not revive it. Quitting still works.
+        if explainingFailure {
+            guard name == "end-file", let reason = value as? String, reason == "quit" || reason == "stop" else { return }
+        }
         defer { if Self.nowPlayingEvents.contains(name) || (name == "time-pos" && (paused || seeking)) { publishNowPlaying() } }
         switch name {
         case "time-pos":
@@ -474,12 +568,16 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                 }
             }
         case "demuxer-cache-duration":
-            reserveReport.observe(value as? Double)
+            let playing = opened && firstFrame && !paused && !seeking && !switching && !usesDirectPlayer
+            if reserveReport.observe(value as? Double, playing: playing) {
+                forwardState(force: true)
+            }
             updateSceneAdmission()
         case "duration":
             guard opened, let number = value as? Double, number.isFinite, number > 0 else { return }
             duration = number
             durationKnown = true
+            if firstFrame && !archiveConfigured { prepareFirstHover() }
             pushMetadata()
         case "file-loaded":
             if opened { timeline?.record("mpv file loaded (demux ready)") }
@@ -494,6 +592,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         case "speed":
             if let rate = value as? Double, rate.isFinite, rate > 0 {
                 playbackRate = rate
+                if rate != 1 { restorePacketBudget() }
                 updateSceneAdmission()
             }
         case "pause":
@@ -509,15 +608,33 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                 excluding: localSkip?.segments ?? [])
             if firstFrame && !switching { reportAddonPlaying(!paused) }
             syncLinkRenewal()
+            if stillPrompt.pauseChanged(paused) { keepWatching() }
         case "paused-for-cache":
             buffering = value as? Bool ?? false
+            if buffering { restorePacketBudget() }
             if buffering { previewClock = PreviewPlaybackClock() }
             forYou?.bufferingChanged(buffering && !paused)
             updateSceneAdmission()
             forwardState(force: true)
+            if !buffering, openingReserve {
+                // Later stalls resume after mpv's usual second.
+                openingReserve = false
+                mpv?.setProperty("cache-pause-wait", "1")
+            }
             if !buffering { clearRecovery() }
             if buffering, !firstFrame { onState(.buffering) }
             syncLinkRenewal()
+        case "seek":
+            // mpv's seeking property can also describe startup buffering.
+            // Forward only the discrete seek event on an already playing file.
+            guard opened, firstFrame, !usesDirectPlayer, !switching, !replacingSceneSource,
+                  hooks.events == nil, Settings.shared.activeProfileID == profileID,
+                  let port = currentURL.port else { return }
+            let key = upgraded ? (upgrade?.cacheKey ?? cacheKey) : cacheKey
+            seekSerial &+= 1
+            Task { [sessionID, seekSerial] in
+                await NvpDaemonClient.shared.commitSeek(key: key, owner: sessionID, port: port, serial: seekSerial)
+            }
         case "seeking":
             let next = value as? Bool ?? false
             if next != seeking {
@@ -529,6 +646,10 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                 if next && !switching { scrobble.beginSeek() }
                 previewClock = PreviewPlaybackClock()
                 reserveReport.seek(next)
+                if next {
+                    mpv?.discardHover()
+                    restorePacketBudget()
+                }
                 updateSceneAdmission()
                 forwardState(force: true)
                 clearRecovery()
@@ -558,8 +679,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                 self.publishNextCard()
             }
         case "user-data/fastio-next":
-            if firstFrame, identity.nextEpisode != nil, Settings.shared.activeProfileID == profileID,
-               nextAction.clicked(value as? String, session: sessionID) { onNext() }
+            handleNextRequest(value as? String)
         case "end-file":
             let reason = value as? String
             if switching, reason == "stop" || reason == "redirect" {
@@ -586,24 +706,33 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         fail(issue.message)
     }
 
-    private func explainReadFailure() {
-        let fallback = "Fastio couldn’t open this video. The file may be unavailable or in an unsupported format."
+    private func explainReadFailure(
+        fallback: String = "Fastio couldn’t open this video. The file may be unavailable or in an unsupported format."
+    ) {
         guard !usesDirectPlayer else { fail(fallback); return }
         guard !explainingFailure else { return }
+        // Tests replay events without a helper to ask.
+        guard hooks.events == nil || hooks.sourceIssue != nil else { fail(fallback); return }
         explainingFailure = true
+        cancelHover()
         let key = upgraded ? upgrade?.cacheKey ?? cacheKey : cacheKey
+        let lookup = hooks.sourceIssue
         Task { [weak self] in
-            let daemon = NvpDaemonClient.shared
-            var issue = await daemon.knownSourceIssue(for: key)
-            if issue != .placeholder {
-                let health = await daemon.playbackStats().health
-                if health?.key == key, let observed = health?.sourceIssue { issue = observed }
-                if let latest = await daemon.knownSourceIssue(for: key) { issue = latest }
-            }
+            let issue: ProviderSourceIssue?
+            if let lookup { issue = await lookup() } else { issue = await Self.sourceIssue(for: key) }
             guard let self, !self.stopped, !self.terminalFailure else { return }
             if let issue { self.failSource(issue, key: key) }
             else { self.fail(fallback) }
         }
+    }
+
+    private static func sourceIssue(for key: String) async -> ProviderSourceIssue? {
+        let daemon = NvpDaemonClient.shared
+        let known = await daemon.knownSourceIssue(for: key)
+        if known == .placeholder { return known }
+        let health = await daemon.playbackStats().health
+        let latest = await daemon.knownSourceIssue(for: key)
+        return .explaining(current: health?.key == key ? health?.sourceIssue : nil, remembered: latest ?? known)
     }
 
     private func handleEOF() {
@@ -616,13 +745,13 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         if firstFrame, duration <= 0 || position >= duration - 5 {
             forYou?.end(.completed, position: position, duration: duration)
             if identity.nextEpisode != nil, Settings.shared.activeProfileID == profileID,
-               nextAction.atEnd(enabled: Settings.shared.playback.autoplayNextEpisode, ready: firstFrame,
-                                position: position, duration: duration) { onNextAtEnd() }
+               nextAction.atEnd(enabled: Settings.shared.playback.autoplayNextEpisode && !holdsAutomaticAdvance,
+                                ready: firstFrame, position: position, duration: duration) { onNextAtEnd() }
             if !stopped, !terminalFailure { onNaturalEnd?() }
             finishCleanlyFromPlayer()
         } else {
             truncatedEnd = true
-            fail(firstFrame ? "The stream ended early. Try another source."
+            explainReadFailure(fallback: firstFrame ? "The stream ended early. Try another source."
                  : "This source returned no playable video. Try another source or play from the beginning.")
         }
     }
@@ -634,8 +763,70 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         if let report = hooks.reserveReport { report(line); return }
         guard hooks.events == nil else { return }
         let key = upgraded ? (upgrade?.cacheKey ?? cacheKey) : cacheKey
-        let message = advancingHover ? line + " preview_progress=1" : line
-        Task { await NvpDaemonClient.shared.forwardMPVState(message, key: key) }
+        let port = canReducePackets ? currentURL.port : nil
+        let healthy = PlaybackDeviceHeadroom.shared.allowsExtraWork
+        if !healthy, sceneRequest == nil, timelineBuilder != nil || sceneStartup != nil {
+            cancelScenePreparation()
+        }
+        let message = line + (advancingHover ? " preview_progress=1" : "")
+            + (healthy && port != nil ? " extra_fill=1" : "")
+        let started = ProcessInfo.processInfo.systemUptime
+        packetRevision &+= 1
+        let revision = packetRevision
+        Task { [weak self, sessionID] in
+            let reserve = await NvpDaemonClient.shared.forwardMPVState(message, key: key, packetPort: port,
+                                                                       owner: sessionID)
+            guard let self, let port, self.currentURL.port == port, revision == self.packetRevision,
+                  self.canReducePackets, Settings.shared.activeProfileID == self.profileID else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            let fresh = elapsed < 1 ? reserve : nil
+            if let calibrated = self.packetCalibration?.receive(fresh) {
+                self.packetBudget = calibrated
+                self.mpv?.setProperty("demuxer-donate-buffer", "no")
+            }
+            if self.packetCalibration?.remaining == 0 { self.packetCalibration = nil }
+            let next = self.packetBudget?.observe(fresh, packets: self.reserveReport.seconds,
+                                                   now: started)
+            self.applyPacketLimits(next)
+        }
+    }
+
+    private var canReducePackets: Bool {
+        (packetBudget != nil || packetCalibration != nil)
+            && !stopped && !terminalFailure && firstFrame && playbackRate == 1
+            && !paused && !buffering && !seeking && !switching && !usesDirectPlayer
+    }
+
+    private func configurePacketBudget(size: Int64?, proxy: URL) {
+        restorePacketBudget()
+        packetBudget = nil
+        packetCalibration = nil
+        guard let port = proxy.port, (1...65535).contains(port),
+              proxy.absoluteString == "http://127.0.0.1:\(port)/stream" else { return }
+        packetBudget = EmbeddedPacketBudget(sizeBytes: size, duration: identity.durationSeconds)
+        packetCalibration = .init(size: size, duration: identity.durationSeconds)
+        // On a slow fill, mpv otherwise gives almost the entire forward
+        // allowance to already-played packets. Reserve that RAM for new data.
+        // This only affects the excess, never the configured rewind budget.
+        mpv?.setProperty("demuxer-donate-buffer", packetBudget == nil ? "yes" : "no")
+    }
+
+    private func restorePacketBudget() {
+        packetRevision &+= 1
+        let limits = packetBudget?.restore(now: ProcessInfo.processInfo.systemUptime)
+        applyPacketLimits(limits)
+    }
+
+    private func applyPacketLimits(_ limits: EmbeddedPacketBudget.Limits?) {
+        guard let limits, let mpv, !stopped else { return }
+        mpv.setProperty("demuxer-max-back-bytes", "\(limits.backMiB)MiB")
+        mpv.setProperty("demuxer-max-bytes", "\(limits.forwardMiB)MiB")
+        mpv.setProperty("cache-secs", String(limits.seconds))
+    }
+
+    private var previewSeconds: Double? {
+        guard let packetBudget, let packets = reserveReport.seconds, packets >= 2 else { return reserveReport.seconds }
+        return packetBudget.availableForPreviews(packets: packets, now: ProcessInfo.processInfo.systemUptime)
     }
 
     private var advancingHover: Bool {
@@ -644,9 +835,13 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     }
 
     private var sceneNetworkReady: Bool {
+        !usesDirectPlayer && sceneReserveReady
+    }
+
+    private var sceneReserveReady: Bool {
         let helper = helperReserve.flatMap { ProcessInfo.processInfo.systemUptime - $0.at <= 2 ? $0.seconds : nil }
-        return !usesDirectPlayer && ScenePreview.mayFetch(paused: paused, buffering: buffering,
-            seeking: seeking, ahead: reserveReport.seconds, rate: playbackRate, growing: reserveReport.growing(),
+        return ScenePreview.mayFetch(paused: paused, buffering: buffering,
+            seeking: seeking, ahead: previewSeconds, rate: playbackRate, growing: reserveReport.growing(),
             helperAhead: sceneRequest == nil ? nil : helper, advancing: advancingHover)
     }
 
@@ -662,38 +857,52 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     // A held hover can retry on the existing playback heartbeat.
     private func checkSceneReserve() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard sceneProbe == nil, sceneRequest != nil, !sceneNetworkReady, now - lastSceneProbe >= 0.5,
+        guard sceneProbe == nil, let target = sceneRequest, !sceneNetworkReady, now - lastSceneProbe >= 0.5,
               firstFrame, !usesDirectPlayer, !switching, !stopped, !terminalFailure, !seeking,
               !buffering, !paused, playbackRate <= 1, (reserveReport.seconds ?? 0) >= 0.75,
               let port = currentURL.port, Settings.shared.activeProfileID == profileID else { return }
         lastSceneProbe = now
         let key = upgraded ? upgrade?.cacheKey ?? cacheKey : cacheKey
+        let worker = scenePreview, proxy = currentURL
         sceneProbe = Task { [weak self] in
             let seconds = await NvpDaemonClient.shared.previewReserve(key: key, port: port)
             guard let self, !Task.isCancelled else { return }
             sceneProbe = nil
-            guard let seconds, currentURL.port == port, sceneRequest != nil, !stopped,
-                  Settings.shared.activeProfileID == profileID else { return }
+            guard let seconds, ownsSceneSource(worker, url: proxy), let latest = sceneRequest,
+                  latest.width == target.width, latest.height == target.height, !buffering else { return }
             helperReserve = (seconds, now)
             updateSceneAdmission()
         }
     }
 
     private func updateSceneAdmission() {
-        if !paused && (reserveReport.seconds ?? 0) < 8 * max(1, playbackRate), timelineBuilder != nil {
+        if !paused && (previewSeconds ?? 0) < 8 * max(1, playbackRate), timelineBuilder != nil {
             timelineBuilder?.cancel()
             timelineBuilder = nil
         }
-        if seeking || buffering {
+        if seeking || Settings.shared.activeProfileID != profileID {
+            cancelHover()
+            return
+        }
+        if buffering {
             cancelScenePreparation()
             clearSceneProbe()
         }
-        // A stationary pointer produces no more hover events. Retry a cache
-        // miss once a previously unavailable network slot becomes eligible.
-        if (sceneNetwork && !sceneNetworkReady) || (sceneAwaitingReserve && sceneNetworkReady) {
-            requestScenePreview(sceneRequest)
-        } else if sceneAwaitingReserve {
-            checkSceneReserve()
+        guard let request = sceneRequest else { return }
+        if sceneHover.phase == .remote && !sceneReserveReady {
+            sceneTask?.cancel()
+            sceneTask = nil
+            // Reserve loss after an attempt started consumes the same bounded
+            // retry as a busy helper. A flapping reserve cannot restart a loop.
+            if !sceneHover.miss(request, reason: .busy, at: ProcessInfo.processInfo.systemUptime) {
+                finishScene(request, frame: nil)
+                return
+            }
+        }
+        if sceneAwaitingReserve || (sceneHover.phase == .delayed && !sceneReserveReady) {
+            sceneTask?.cancel()
+            sceneTask = nil
+            admitScene(request)
         }
     }
 
@@ -701,22 +910,24 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     // decoding while the player is seeking, starved or off the current file.
     private func prepareFirstHover() {
         guard firstFrame, opened, durationKnown, duration > 1, !stopped, !switching, !terminalFailure,
+              mpv != nil, !explainingFailure, !replacingSceneSource,
               !usesDirectPlayer, !seeking, !buffering, upgrade == nil, identity.scenePreview == nil,
               let profileID, Settings.shared.activeProfileID == profileID else { return }
         let worker = scenePreview, proxy = currentURL
         if !archiveConfigured {
             archiveConfigured = true
             let item = identity.itemID, key = identity.cacheKey, size = identity.sizeBytes, runtime = duration
-            Task { [weak self] in
+            sceneArchiveSetup = Task { [weak self] in
                 let status = await worker.configure(proxy: proxy, profile: profileID, item: item,
                                                     duration: runtime, size: size, key: key)
-                guard let self, self.scenePreview === worker, !self.stopped else { return }
+                guard let self, self.ownsSceneSource(worker, url: proxy) else { return }
+                self.sceneArchiveSetup = nil
                 self.mpv?.setProperty("user-data/fastio-preview-archive", status)
             }
         }
-        guard sceneRequest == nil, let start = firstSceneTime,
+        guard sceneRequest == nil, PlaybackDeviceHeadroom.shared.allowsExtraWork, let start = firstSceneTime,
               ProcessInfo.processInfo.systemUptime - start >= 5,
-              paused || (reserveReport.seconds ?? 0) >= 8 * max(1, playbackRate) else { return }
+              paused || (previewSeconds ?? 0) >= 8 * max(1, playbackRate) else { return }
         if !connectionPrepared && !previewConfigured && previewSetup == nil {
             connectionPrepared = true
             sceneStartup = Task(priority: .utility) { await worker.prime(proxy) }
@@ -729,8 +940,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         let indexOnly = previewBuildPaused
         guard (!indexOnly || lastCoverage == nil), identity.mediaType == .movie, timelineBuilder == nil, now >= nextPreparation,
               let start = firstSceneTime, now - start >= 7, duration >= 60,
-              !ProcessInfo.processInfo.isLowPowerModeEnabled,
-              ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,
+              PlaybackDeviceHeadroom.shared.allowsExtraWork,
               !paused || NSApp?.isActive == true else { return }
         if indexOnly {
             // Avoid repeated probes if this source does not offer cues.
@@ -748,9 +958,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         let at = position, token = previewConfigured ? sessionID : nil
         timelineBuilder = Task(priority: .utility) { [weak self] in
             let coverage = await worker.prepareTimeline(proxy, position: at, token: token, indexOnly: indexOnly)
-            guard let self, !Task.isCancelled, self.scenePreview === worker else { return }
+            guard let self, self.ownsSceneSource(worker, url: proxy) else { return }
             self.timelineBuilder = nil
-            guard !self.stopped, let coverage, self.lastCoverage != coverage else { return }
+            guard self.sceneRequest == nil, !self.buffering, let coverage, self.lastCoverage != coverage else { return }
             if indexOnly { self.nextPreparation = now }
             self.lastCoverage = coverage
             self.mpv?.setProperty("user-data/fastio-preview-coverage", coverage)
@@ -769,10 +979,13 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     // A cached resume may need one refresh after startup to locate 720p.
     private func preparePreviewIfReady() {
         let afterStartup = firstSceneTime.map { ProcessInfo.processInfo.systemUptime - $0 >= 5 } ?? false
-        guard !previewConfigured, previewSetup == nil, !requestedListing, !checkedListing || sceneRequest != nil || afterStartup,
+        guard !explainingFailure, !replacingSceneSource, sceneHover.phase != .local,
+              !previewConfigured, previewSetup == nil, !requestedListing,
+              !checkedListing || sceneRequest != nil || afterStartup,
               firstFrame, durationKnown, duration > 1, !stopped, !terminalFailure, !switching,
               upgrade == nil, sceneNetworkReady,
-              sceneRequest != nil || paused || (reserveReport.seconds ?? 0) >= 8 * max(1, playbackRate),
+              sceneRequest != nil || PlaybackDeviceHeadroom.shared.allowsExtraWork,
+              sceneRequest != nil || paused || (previewSeconds ?? 0) >= 8 * max(1, playbackRate),
               identity.mediaType == .movie, identity.scenePreview == nil, let port = currentURL.port,
               let source, source.type == "movie", source.season == nil, source.episode == nil,
               let filename = source.matchName, let bytes = identity.sizeBytes, bytes >= 10_000_000_000,
@@ -783,180 +996,201 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         checkedListing = true
         requestedListing = demand
         let scope = PlaybackSourceAttempt.Scope.current
+        let worker = scenePreview, proxy = currentURL
         previewSetup = Task(priority: .utility) { [weak self] in
             let candidate = await PreviewRendition.candidate(client: client, id: source.id, filename: filename,
                                                             playingBytes: bytes, allowRefresh: demand)
-            guard let self, !Task.isCancelled else { return }
-            defer { previewSetup = nil }
+            guard let self, self.ownsSceneSource(worker, url: proxy) else { return }
+            defer { if !Task.isCancelled { self.previewSetup = nil } }
             guard let candidate, let url = candidate.url, let size = candidate.exactSizeBytes,
                   !stopped, !terminalFailure, !switching, sceneNetworkReady, currentURL.port == port,
                   Settings.shared.activeProfileID == profileID, PlaybackSourceAttempt.Scope.current == scope,
                   Settings.shared.addons.contains(where: { $0.enabled && $0.manifestURL == base }),
                   !RejectedPlaybackSources.shared.excludes(candidate, scope: scope) else { return }
-            previewConfigured = await NvpDaemonClient.shared.preparePreview(key: cacheKey, port: port,
+            let prepared = await NvpDaemonClient.shared.preparePreview(key: cacheKey, port: port,
                 token: sessionID, url: url, bytes: size, duration: duration)
+            guard self.ownsSceneSource(worker, url: proxy), self.sceneNetworkReady,
+                  PlaybackSourceAttempt.Scope.current == scope,
+                  Settings.shared.addons.contains(where: { $0.enabled && $0.manifestURL == base }) else { return }
+            self.previewConfigured = prepared
         }
     }
 
-    private func cancelSceneReads() {
-        sceneRetarget?.cancel()
-        sceneRetarget = nil
-        sceneTasks.values.forEach { $0.cancel() }
-        sceneTasks.removeAll(keepingCapacity: true)
-        sceneWindow = PreviewReadWindow()
-        sceneNetwork = false
+    private var sceneInput: ScenePreview.Input {
+        if currentURL.isFileURL { return .file(currentURL) }
+        return usesDirectPlayer ? .none : .proxy(currentURL)
+    }
+
+    private var sceneSheet: ScenePreviewSheet? {
+        upgraded ? upgrade?.scenePreview : identity.scenePreview
+    }
+
+    /// The worker is private to one load, even if a replacement reuses the
+    /// same loopback port. A request also owns its exact dimensions and ID.
+    private func ownsSceneSource(_ worker: ScenePreview, url: URL) -> Bool {
+        !Task.isCancelled && scenePreview === worker && currentURL == url && mpv != nil
+            && opened && firstFrame && !stopped && !switching && !terminalFailure
+            && !explainingFailure && !replacingSceneSource && !seeking && Settings.shared.activeProfileID == profileID
+    }
+
+    private func ownsScene(_ request: ScenePreviewRequest, worker: ScenePreview, url: URL) -> Bool {
+        sceneRequest == request && ownsSceneSource(worker, url: url) && mpv?.isCurrentScene(request.id) == true
+    }
+
+    private func cancelSceneSetup() {
+        clearSceneProbe()
+        if sceneArchiveSetup != nil {
+            sceneArchiveSetup?.cancel()
+            sceneArchiveSetup = nil
+            archiveConfigured = false
+        }
+        previewSetup?.cancel()
+        previewSetup = nil
+    }
+
+    private func cancelHover() {
+        let hadWork = sceneRequest != nil || sceneTask != nil || timelineBuilder != nil
+        let through = sceneRequest?.id ?? 0
+        sceneTask?.cancel()
+        sceneTask = nil
+        sceneHover.cancel()
+        cancelScenePreparation()
+        cancelSceneSetup()
+        if hadWork {
+            let worker = scenePreview
+            Task { await worker.cancelOutstanding(through: through) }
+        }
     }
 
     private func requestScenePreview(_ request: ScenePreviewRequest?) {
-        cancelScenePreparation()
-        sceneRetarget?.cancel()
-        sceneRetarget = nil
-        let readmission = request == sceneRequest
-        sceneRequest = request
-        sceneAwaitingReserve = false
-        guard let request, opened, firstFrame, !switching, !stopped, mpv != nil else {
-            cancelSceneReads()
-            clearSceneProbe()
+        guard let request, ownsSceneSource(scenePreview, url: currentURL) else {
+            cancelHover()
             return
         }
-        let sheet = upgraded ? upgrade?.scenePreview : identity.scenePreview
-        // Direct files, sheets, and cache-only work do not need parallel
-        // network reads. An admission change revokes every earlier transfer.
-        if readmission || !sceneNetwork || !sceneNetworkReady || sheet != nil {
-            cancelSceneReads()
-        } else {
-            let delay = min(0.10, sceneWindow.delay(at: ProcessInfo.processInfo.systemUptime))
-            if delay > 0 {
-                let saturated = sceneWindow.active.count == PreviewReadWindow.capacity
-                let deadline = ContinuousClock.now + .seconds(delay)
-                sceneRetarget = Task { [weak self] in
-                    // While three remote reads run, the fourth destination
-                    // can use saved or resident bytes. Coalesce rapid events
-                    // before asking the helper, without extending the deadline.
-                    if saturated {
-                        do { try await Task.sleep(for: .milliseconds(24)) } catch { return }
-                        guard let self, !Task.isCancelled, self.sceneRequest == request else { return }
-                        if await self.resolveLocalScene(request) { return }
-                    }
-                    do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-                    guard let self, !Task.isCancelled, self.sceneRequest == request else { return }
-                    self.startSceneRead(request)
-                }
-                return
+        let previous = sceneRequest
+        guard sceneHover.replace(with: request, at: ProcessInfo.processInfo.systemUptime) else { return }
+        sceneTask?.cancel()
+        cancelScenePreparation()
+        if let previous, previous.width != request.width || previous.height != request.height {
+            cancelSceneSetup()
+            let worker = scenePreview
+            Task { await worker.cancelOutstanding(through: previous.id) }
+        }
+        let worker = scenePreview, url = currentURL, input = sceneInput, sheet = sceneSheet
+        // Never put local work behind remote pacing, a reserve probe or a
+        // sleeping retry. A reversal replaces the sole pending destination.
+        sceneTask = Task(priority: .userInitiated) { [weak self] in
+            let local = await worker.localFrame(request, input: input, sheet: sheet)
+            guard let self, self.ownsScene(request, worker: worker, url: url) else { return }
+            self.sceneTask = nil
+            if let local {
+                self.finishScene(request, frame: local)
+            } else if !self.usesDirectPlayer || sheet != nil {
+                self.admitScene(request)
+            } else {
+                self.finishScene(request, frame: nil)
             }
         }
-        startSceneRead(request)
     }
 
-    private func resolveLocalScene(_ request: ScenePreviewRequest) async -> Bool {
-        guard !usesDirectPlayer, !currentURL.isFileURL, !stopped, !switching,
-              !seeking, !buffering, Settings.shared.activeProfileID == profileID else { return false }
-        let worker = scenePreview
-        let started = ProcessInfo.processInfo.systemUptime
-        guard let frame = await worker.frame(request, input: .proxy(currentURL), sheet: nil, network: false),
-              let cue = frame.cue, cue.contains(request.time),
-              !Task.isCancelled, !stopped, !switching, !seeking, !buffering,
-              scenePreview === worker, sceneRequest == request,
-              Settings.shared.activeProfileID == profileID else { return false }
-        sceneRetarget = nil
-        cancelSceneReads()
-        let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-        mpv?.setProperty("user-data/fastio-preview-timing",
-            "\(request.id)|local|\(elapsed)|\(frame.requestMS)|\(frame.decodeMS)|\(frame.bytesIn)")
-        mpv?.scriptMessage("fastio-scene-preview",
-            "\(request.id)\n\(frame.url.path)\n\(cue.lowerBound)\n\(cue.upperBound)")
-        return true
-    }
-
-    private func startSceneRead(_ request: ScenePreviewRequest) {
-        sceneRetarget = nil
-        guard !stopped, !switching, !terminalFailure, sceneRequest == request,
-              Settings.shared.activeProfileID == profileID else { return }
-        if !sceneNetworkReady { cancelSceneReads() }
-        let input: ScenePreview.Input = currentURL.isFileURL ? .file(currentURL) :
-            (usesDirectPlayer ? .none : .proxy(currentURL))
-        let sheet = upgraded ? upgrade?.scenePreview : identity.scenePreview
-        if sheet == nil { checkSceneReserve() }
+    private func admitScene(_ request: ScenePreviewRequest) {
+        let worker = scenePreview, url = currentURL
+        guard ownsScene(request, worker: worker, url: url) else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if sceneNetworkReady, !paused, (reserveReport.seconds ?? 0) < 8 * max(1, playbackRate),
+        switch sceneHover.admit(request, ready: sceneReserveReady, at: now) {
+        case .ignore: return
+        case .reserve:
+            checkSceneReserve()
+            return
+        case .delay(let seconds):
+            sceneTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                guard let self, self.ownsScene(request, worker: worker, url: url) else { return }
+                self.sceneTask = nil
+                self.admitScene(request)
+            }
+            return
+        case .start: break
+        }
+        if !usesDirectPlayer, !paused, (reserveReport.seconds ?? 0) < 8 * max(1, playbackRate),
            now - lastSceneReport >= 0.5 {
             lastSceneReport = now
             forwardState(force: true)
         }
         preparePreviewIfReady()
-        let token = previewConfigured && Settings.shared.activeProfileID == profileID ? sessionID : nil
-        let worker = scenePreview
-        let network = sceneNetworkReady
-        sceneNetwork = network
-        if let retired = sceneWindow.start(request.id, at: now) {
-            sceneTasks.removeValue(forKey: retired)?.cancel()
-        }
-        let requestedAt = ProcessInfo.processInfo.systemUptime
-        sceneTasks[request.id] = Task(priority: .utility) { [weak self] in
-            let image = await worker.frame(request, input: input, sheet: sheet, network: network, token: token) { [weak self] in
-                guard let self, self.scenePreview === worker else { return false }
-                return await self.renewPreviewLink()
-            }
-            guard let self, !Task.isCancelled, self.scenePreview === worker,
-                  let latest = self.sceneRequest, !self.stopped else { return }
-            self.sceneTasks.removeValue(forKey: request.id)
-            self.sceneWindow.finish(request.id)
-            self.sceneNetwork = !self.sceneTasks.isEmpty && network
-            if latest != request && !Self.covers(request, current: latest, cue: image?.cue) {
-                // The original sequence lets the overlay advance during a
-                // sweep without letting out-of-order replies move it back.
-                // Only an exact match can resolve the pending request.
-                if let image, let span = image.cue, latest.width == request.width,
-                   latest.height == request.height, self.profileID == Settings.shared.activeProfileID {
-                    self.mpv?.scriptMessage("fastio-scene-stored",
-                        "\(latest.id)\n\(image.url.path)\n\(span.lowerBound)\n\(span.upperBound)\n\(request.id)")
+        let input = sceneInput, sheet = sceneSheet
+        let token = previewConfigured ? sessionID : nil
+        sceneTask = Task(priority: .utility) { [weak self] in
+            let frame: ScenePreview.Frame?
+            let miss: PreviewMiss
+            do {
+                frame = try await worker.remoteFrame(request, input: input, sheet: sheet, token: token) { [weak self] in
+                    guard let self, self.sceneHover.attempts == 1 else { return false }
+                    return await self.renewPreviewLink(for: request, worker: worker, url: url)
                 }
+                miss = .unavailable
+            } catch {
+                frame = nil
+                miss = error as? PreviewMiss ?? .unavailable
+            }
+            guard let self, self.ownsScene(request, worker: worker, url: url) else { return }
+            self.sceneTask = nil
+            if frame == nil, self.sceneHover.miss(request, reason: miss, at: ProcessInfo.processInfo.systemUptime) {
+                self.admitScene(request)
                 return
             }
-            self.cancelSceneReads()
-            let elapsed = Int((ProcessInfo.processInfo.systemUptime - requestedAt) * 1000)
-            // Session-local timing only. Do not log media IDs or source URLs.
-            let timing = "\(latest.id)|\(image?.source ?? "miss")|\(elapsed)|\(image?.requestMS ?? 0)|\(image?.decodeMS ?? 0)|\(image?.bytesIn ?? 0)"
-            self.mpv?.setProperty("user-data/fastio-preview-timing", timing)
-            if image == nil, !network, !self.usesDirectPlayer {
-                self.sceneAwaitingReserve = true
-                self.updateSceneAdmission()
-            }
-            if let image {
-                let bounds = image.cue.map { "\n\($0.lowerBound)\n\($0.upperBound)" } ?? ""
-                self.mpv?.scriptMessage("fastio-scene-preview", "\(latest.id)\n\(image.url.path)\(bounds)")
-            }
+            self.finishScene(request, frame: frame)
         }
+    }
+
+    private func finishScene(_ request: ScenePreviewRequest, frame: ScenePreview.Frame?) {
+        guard sceneRequest == request, let mpv else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        sceneHover.finish(request, at: now)
+        let counts = mpv.pointerCounts
+        let timing = sceneHover.timing(frame: frame, at: now, moves: counts.moves, activity: counts.activity)
+        var payload: String?
+        if let frame, frame.cue == nil || Self.covers(request, current: request, cue: frame.cue) {
+            let bounds = frame.cue.map { "\n\($0.lowerBound)\n\($0.upperBound)" } ?? ""
+            payload = "\(request.id)\n\(frame.url.path)\(bounds)"
+        }
+        mpv.presentScene(id: request.id, timing: timing, payload: payload)
     }
 
     nonisolated static func covers(_ sampled: ScenePreviewRequest, current: ScenePreviewRequest,
                                    cue: Range<Double>?) -> Bool {
-        sampled.width == current.width && sampled.height == current.height &&
-            cue?.contains(current.time) == true
+        guard sampled == current || sampled.id < current.id,
+              sampled.width == current.width, sampled.height == current.height,
+              let cue, cue.contains(sampled.time) else { return false }
+        return SceneTimeline.interval(from: cue.lowerBound, to: cue.upperBound, containing: current.time) != nil
     }
 
     // Renew only a verified file on this profile. Do not reload mpv or
     // replace the playback stream just because a thumbnail URL expired.
-    private func renewPreviewLink() async -> Bool {
-        guard !stopped, !switching, !upgraded, !terminalFailure, sceneNetworkReady,
-              Settings.shared.activeProfileID == profileID, let file = identity.cloudCaptions,
+    private func renewPreviewLink(for request: ScenePreviewRequest, worker: ScenePreview, url: URL) async -> Bool {
+        guard ownsScene(request, worker: worker, url: url), !upgraded, sceneNetworkReady,
+              let file = identity.cloudCaptions, let port = url.port,
               Settings.shared.debrid.providerID.lowercased() == "torbox" else { return false }
         let key = Settings.shared.debrid.torboxAPIKey
         guard !key.isEmpty, DownloadItem.identity(for: key) == file.account,
               let fresh = try? await TorBoxClient(apiKey: key).requestDownloadURL(
                   torrentID: file.torrentID, fileID: file.videoID, failedHost: nil, forceRefresh: true),
-              fresh.scheme == "https", !stopped, !switching, !upgraded, !terminalFailure,
-              Settings.shared.activeProfileID == profileID, Settings.shared.debrid.torboxAPIKey == key,
-              let port = currentURL.port else { return false }
-        return await NvpDaemonClient.shared.updatePreviewURL(key: cacheKey, port: port, url: fresh.absoluteString)
+              ownsScene(request, worker: worker, url: url), !upgraded, sceneNetworkReady,
+              fresh.scheme == "https", Settings.shared.debrid.torboxAPIKey == key,
+              Settings.shared.debrid.providerID.lowercased() == "torbox" else { return false }
+        let updated = await NvpDaemonClient.shared.updatePreviewURL(key: cacheKey, port: port, url: fresh.absoluteString)
+        return updated && ownsScene(request, worker: worker, url: url) && sceneNetworkReady
+            && !upgraded && Settings.shared.debrid.torboxAPIKey == key
     }
 
     private func releaseScenePreviews() {
         previewClock = PreviewPlaybackClock()
-        requestScenePreview(nil)
-        previewSetup?.cancel()
-        previewSetup = nil
+        mpv?.discardHover()
+        cancelHover()
+        sceneHover.resetSource()
         previewConfigured = false
+        checkedListing = false
+        requestedListing = false
         firstSceneTime = nil
         connectionPrepared = false
         archiveConfigured = false
@@ -983,11 +1217,26 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         reportAddonPlaying(!paused)
         startupDeadline?.cancel()
         truncatedEnd = false
-        buffering = false
+        if startingReserve {
+            // mpv still holds this first picture until the reserve is there and
+            // reports that itself. The option also applies to every seek, so
+            // only the opening uses it.
+            startingReserve = false
+            openingReserve = true
+            mpv?.setProperty("cache-pause-initial", "no")
+        } else { buffering = false }
+        if !archiveConfigured { prepareFirstHover() }
         forwardState(force: true)
         mpv?.scriptMessage("fastio-first-frame", "")
         mpv?.scriptMessage("fastio-status", "")
         pushMetadata()
+        // PlayerBridge attaches ordinary streams. For header-authenticated
+        // direct playback this is the owner of the actual media request.
+        if !requestHeaders.isEmpty, mpv != nil, hooks.events == nil,
+           Settings.shared.activeProfileID == profileID, PlayerBridge.shared.agentSession === self {
+            SubtitleSyncController.shared.attach(mediaURL: currentURL, session: PlayerBridge.shared.playGeneration,
+                socketPath: NvpDaemonClient.embeddedMpvSocketPath, requestHeaders: requestHeaders, owner: sessionID)
+        }
         onState(.playing)
         if upgradeTask == nil, let upgrade, !usesDirectPlayer {
             upgradeTask = Task { [weak self] in await self?.runUpgrade(upgrade) }
@@ -1102,7 +1351,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             if duration > 0, at > duration - 60 { return }
             guard await daemon.warmUpgrade(key: target.cacheKey, url: target.url,
                                            at: at, sizeBytes: target.sizeBytes) else { return }
-            timeline?.record(String(format: "upgrade warming at %.0f s", at))
+            timeline?.record("upgrade warming")
             switch await waitReady(target, at: at) {
             case .timedOut:
                 timeline?.record("upgrade not ready in 90 s; staying on start source")
@@ -1144,28 +1393,44 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         return !stopped && !terminalFailure
     }
 
+    /// Keep the short handoff budget for an already-warmed upgrade. Losing
+    /// the owner must also suppress any attempt to reopen the previous file.
+    private func replacementProxy(key: String, url: String, at: Double, size: Int64?) async -> NvpProxyResult {
+        guard !stopped, !terminalFailure, !Task.isCancelled, Settings.shared.activeProfileID == profileID else {
+            return .cancelled
+        }
+        let daemon = NvpDaemonClient.shared
+        guard await daemon.open(key: key, url: url, start: at, windowID: nil, sizeBytes: size,
+                                durationSeconds: identity.durationSeconds, owner: sessionID) else {
+            return await daemon.embeddedProxyStatus(key: key, owner: sessionID) ?? .unavailable
+        }
+        let result = await daemon.waitForProxy(key: key, owner: sessionID, timeout: .milliseconds(200))
+        guard case .ready = result else { return result }
+        return await daemon.confirmEmbeddedProxy(key: key, owner: sessionID)
+    }
+
     private func switchToUpgrade(_ target: UpgradeTarget) async {
         guard !stopped, let player = mpv else { return }
-        let daemon = NvpDaemonClient.shared
+        replacingSceneSource = true
+        defer { replacingSceneSource = false }
+        releaseScenePreviews()
         let at = position
-        guard await daemon.open(key: target.cacheKey, url: target.url, start: at, windowID: nil,
-                                sizeBytes: target.sizeBytes, durationSeconds: identity.durationSeconds),
-              let proxy = await daemon.proxyURL(), !stopped else {
-            guard !stopped, !Task.isCancelled else { return }
+        let result = await replacementProxy(key: target.cacheKey, url: target.url, at: at, size: target.sizeBytes)
+        guard !stopped, !Task.isCancelled, mpv === player, player.rendererReady, result != .cancelled,
+              Settings.shared.activeProfileID == profileID else { return }
+        guard case .ready(let proxy) = result else {
             timeline?.record("upgrade open failed; staying on start source")
-            _ = await daemon.open(key: cacheKey, url: startLink.absoluteString, start: position,
-                                  windowID: nil, sizeBytes: identity.sizeBytes,
-                                  durationSeconds: identity.durationSeconds)
+            _ = await replacementProxy(key: cacheKey, url: startLink.absoluteString, at: position, size: identity.sizeBytes)
             return
         }
         clearRecovery()
         reserveReport = PlaybackReserveReport()
-        releaseScenePreviews()
         // Never renew the pre-upgrade link once the pick takes over.
         stopLinkRenewal()
         switching = true
         currentURL = proxy
-        timeline?.record(String(format: "switching to %@ at %.1f s", target.label, at))
+        timeline?.record("switching to upgrade")
+        configurePacketBudget(size: target.sizeBytes, proxy: proxy)
         player.loadFile(url: proxy.absoluteString, start: at,
                         proxyMemory: .init(sizeBytes: target.sizeBytes, durationSeconds: identity.durationSeconds))
     }
@@ -1173,7 +1438,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private func finishSwitch() {
         switching = false
         upgraded = true
-        timeline?.record("upgraded to \(upgrade?.label ?? "pick")")
+        timeline?.record("upgrade complete")
         mpv?.scriptMessage("fastio-status", "")
         let startKey = cacheKey
         Task { await NvpDaemonClient.shared.forget(key: startKey) }
@@ -1184,16 +1449,19 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private func revertSwitch() async {
         switching = false
         guard !stopped, let player = mpv else { return }
+        replacingSceneSource = true
+        defer { replacingSceneSource = false }
+        releaseScenePreviews()
         timeline?.record("upgrade failed to decode; back to start source")
-        let daemon = NvpDaemonClient.shared
-        guard await daemon.open(key: cacheKey, url: startLink.absoluteString, start: position,
-                                windowID: nil, sizeBytes: identity.sizeBytes,
-                                durationSeconds: identity.durationSeconds),
-              let proxy = await daemon.proxyURL(), !stopped else {
+        let result = await replacementProxy(key: cacheKey, url: startLink.absoluteString, at: position, size: identity.sizeBytes)
+        guard !stopped, !Task.isCancelled, mpv === player, player.rendererReady, result != .cancelled,
+              Settings.shared.activeProfileID == profileID else { return }
+        guard case .ready(let proxy) = result else {
             fail("The embedded player could not decode this stream.")
             return
         }
         currentURL = proxy
+        configurePacketBudget(size: identity.sizeBytes, proxy: proxy)
         player.loadFile(url: proxy.absoluteString, start: position,
                         proxyMemory: .init(sizeBytes: identity.sizeBytes, durationSeconds: identity.durationSeconds))
     }
@@ -1207,8 +1475,10 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     }
 
     private func publishNextCard() {
-        let metadata = identity.nextEpisode?.oscPayload(duration: duration,
+        var metadata = identity.nextEpisode?.oscPayload(duration: duration,
             preferences: Settings.shared.playback.upNext, session: sessionID) ?? ""
+        // The card asks before its countdown; the OSC sends `ask|session`.
+        if !metadata.isEmpty, holdsAutomaticAdvance { metadata += "\nask" }
         mpv?.scriptMessage("fastio-next", nextCard.payload(metadata))
     }
 
@@ -1216,8 +1486,11 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         heartbeat = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, !stopped else { return }
+                if !paused, packetBudget?.expired(now: ProcessInfo.processInfo.systemUptime) == true {
+                    restorePacketBudget()
+                }
                 forwardState()
-                if sceneAwaitingReserve { updateSceneAdmission() }
+                if sceneRequest != nil { updateSceneAdmission() }
                 preparePreviewIfReady()
                 prepareFirstHover()
                 forYou?.sample(position: position, duration: duration, paused: paused, buffering: buffering,
@@ -1303,6 +1576,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         else if next == .clear, !stopped, !terminalFailure, Settings.shared.activeProfileID == profileID { onState(.playing) }
     }
 
+    var automationTracks: TrackAutoSelector? { trackSelector }
+    func advanceFromAgent() -> Bool { perform(.next) }
+
     var playbackControlSample: PlaybackControlSample? {
         guard !stopped, !terminalFailure, Settings.shared.activeProfileID == profileID else { return nil }
         let key = [identity.mediaType.rawValue.lowercased(), identity.itemID,
@@ -1354,13 +1630,16 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
 
     func stop() {
         shortcutChanges?.cancel(); shortcutChanges = nil
+        profileChanges?.cancel(); profileChanges = nil
         guard !stopped else { return }
         stopPlaybackObservations()
         forYou?.end(.quit, position: position, duration: duration)
         outputDelay = nil
         nextCard.clear()
+        stillDeadline?.cancel(); stillDeadline = nil
         stopped = true
         releaseScenePreviews()
+        if !requestHeaders.isEmpty { SubtitleSyncController.shared.detach(owner: sessionID) }
         reportAddonPlaying(nil)
         finishTracking()
         resumeMatch?.checkpoint(position: position, duration: duration,
@@ -1382,6 +1661,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         }
         mpv?.stop()
         mpv = nil
+        if !usesDirectPlayer, hooks.events == nil {
+            Task { [sessionID] in await NvpDaemonClient.shared.releaseEmbedded(owner: sessionID) }
+        }
     }
 
     /// Owns its own IPC connection to this session's mpv; mpv already has
@@ -1416,12 +1698,18 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
 
 @MainActor
 protocol PlaybackSessionControlling: PlaybackControlling {
+    var profileID: UUID? { get }
+    var automationTracks: TrackAutoSelector? { get }
+    func advanceFromAgent() -> Bool
     func stopForReplacement()
     func stop()
     func flushProgress()
 }
 
 extension PlaybackSessionControlling {
+    var profileID: UUID? { nil }
+    var automationTracks: TrackAutoSelector? { nil }
+    func advanceFromAgent() -> Bool { false }
     func stopForReplacement() { stop() }
 }
 
@@ -1456,6 +1744,7 @@ extension EmbeddedPlaybackSession: NowPlayingClient {
         guard !stopped, !terminalFailure, let player = mpv, Settings.shared.activeProfileID == profileID else { return false }
         if action == .next {
             guard canPlayNext, nextAction.clicked("play|" + sessionID.uuidString, session: sessionID) else { return false }
+            closeStillWatching()
             flushProgress()
             onNext()
             return true
@@ -1474,5 +1763,95 @@ extension EmbeddedPlaybackSession: NowPlayingClient {
             guard let self, !Task.isCancelled, !self.stopped, let image = box?.image else { return }
             NowPlayingBridge.shared.setArtwork(image, owner: owner)
         }
+    }
+}
+
+// MARK: Are you still watching?
+
+extension EmbeddedPlaybackSession {
+    /// The next automatic advance must ask first (Nuvio `shouldEnterStillWatchingPrompt`),
+    /// or the question is already on screen.
+    private var holdsAutomaticAdvance: Bool {
+        stillPrompt.isOpen || (!stillPrompt.resolved && StillWatching.shouldPrompt(Settings.shared.playback,
+            hasNext: identity.nextEpisode != nil, consecutiveAutoPlays: autoplayStreak))
+    }
+
+    private func handleNextRequest(_ payload: String?) {
+        guard firstFrame, identity.nextEpisode != nil, !stopped, !terminalFailure,
+              Settings.shared.activeProfileID == profileID else { return }
+        switch nextAction.request(payload, session: sessionID, holdAutomatic: holdsAutomaticAdvance) {
+        case .play?:
+            closeStillWatching()
+            onNext()
+        case .automatic?:
+            (onAutoNext ?? onNext)()
+        case .ask?:
+            openStillWatching()
+        case .exit?, .dismiss?:
+            // The prompt's Exit, or a dismissal while it is up (Nuvio `onDismiss`).
+            if stillPrompt.isOpen { exitStillWatching() }
+        case nil:
+            break
+        }
+    }
+
+    private func openStillWatching() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard holdsAutomaticAdvance, !stillPrompt.isOpen else {
+            // Settings changed since the card was published: count down as usual.
+            if !stillPrompt.isOpen { mpv?.scriptMessage("fastio-still", "clear|" + sessionID.uuidString) }
+            return
+        }
+        guard stillPrompt.open(now: now, paused: paused, seconds: stillWatchingSeconds) else { return }
+        mpv?.setProperty("pause", "yes")
+        mpv?.scriptMessage("fastio-still", "open|\(stillWatchingSeconds)|" + sessionID.uuidString)
+        scheduleStillDeadline(after: Double(max(1, stillWatchingSeconds)))
+    }
+
+    /// One wakeup for the whole minute; the OSC draws the seconds itself.
+    private func scheduleStillDeadline(after seconds: Double) {
+        stillDeadline?.cancel()
+        stillDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.expireStillWatching()
+        }
+    }
+
+    private func expireStillWatching() {
+        stillDeadline = nil
+        guard !stopped, let deadline = stillPrompt.deadline else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Uptime stops while the Mac sleeps but the task's clock does not:
+        // an early wake waits out the rest instead of leaving no timer.
+        guard stillPrompt.expired(now: now) else {
+            scheduleStillDeadline(after: max(0.05, deadline - now))
+            return
+        }
+        exitStillWatching()
+    }
+
+    /// Resume while asked: keep watching this episode, no autoplay at its end.
+    private func keepWatching() {
+        stillDeadline?.cancel(); stillDeadline = nil
+        nextAction.dismiss()
+        mpv?.scriptMessage("fastio-still", "done|" + sessionID.uuidString)
+        if Settings.shared.activeProfileID == profileID { onStillWatching?(.kept) }
+    }
+
+    private func exitStillWatching() {
+        guard !stopped else { return }
+        stillPrompt.close()
+        stillDeadline?.cancel(); stillDeadline = nil
+        nextAction.dismiss()
+        mpv?.scriptMessage("fastio-still", "done|" + sessionID.uuidString)
+        flushProgress()
+        if let onStillWatching { onStillWatching(.exited) } else { finishCleanlyFromPlayer() }
+    }
+
+    /// Continue (or any explicit Next) answers the prompt without exiting.
+    private func closeStillWatching() {
+        guard stillPrompt.isOpen else { return }
+        stillPrompt.close()
+        stillDeadline?.cancel(); stillDeadline = nil
     }
 }

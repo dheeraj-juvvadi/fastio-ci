@@ -43,6 +43,7 @@ public final class AddonClient: Sendable {
     public let baseURL: URL
 
     public static let defaultTimeout: TimeInterval = 15
+    static let emptyStreamsTTL: TimeInterval = 15
 
     private let addonQuery: String?
 
@@ -110,16 +111,24 @@ public final class AddonClient: Sendable {
 
     /// RFC 3986 pchar minus "/" and "?" — safe inside a path segment while
     /// still carrying Stremio id forms like "tt123:1:2" and "search=foo".
-    static func percentEncodeSegment(_ s: String) -> String {
+    private static let segmentCharacters: CharacterSet = {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~:@!$&'()*+,;=")
-        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+        return allowed
+    }()
+
+    private static let queryCharacters: CharacterSet = {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return allowed
+    }()
+
+    static func percentEncodeSegment(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: segmentCharacters) ?? s
     }
 
     static func percentEncodeQueryComponent(_ s: String) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+        s.addingPercentEncoding(withAllowedCharacters: queryCharacters) ?? s
     }
 
     /// Escapes characters that are invalid inside a URL path (spaces,
@@ -127,7 +136,15 @@ public final class AddonClient: Sendable {
     /// can pass pre-encoded segment values without double-encoding. "?" and
     /// "#" are always escaped because the path is finished when this runs.
     static func sanitizeEncodedPath(_ path: String) -> String {
+        // Most requests already consist solely of safe path bytes.
+        if path.utf8.allSatisfy({ byte in
+            switch byte {
+            case 48...57, 65...90, 97...122, 45, 46, 47, 58, 61, 95: true
+            default: false
+            }
+        }) { return path }
         var out = ""
+        out.reserveCapacity(path.utf8.count)
         var index = path.startIndex
         let allowed = "-._~:@!$&'()*+,;=/"
         while index < path.endIndex {
@@ -198,8 +215,7 @@ public final class AddonClient: Sendable {
 
     public func fetchManifest(forceRefresh: Bool = false) async throws -> AddonManifest {
         if forceRefresh {
-            let data = try await fetch(url: manifestURL, kind: .manifest, forceRefresh: true)
-            return try decode(data, url: manifestURL)
+            return try await fetch(url: manifestURL, kind: .manifest, forceRefresh: true)
         }
         return try await get(manifestURL, kind: .manifest)
     }
@@ -223,9 +239,7 @@ public final class AddonClient: Sendable {
         guard let url = makeURL(path: path) else {
             throw AddonError.invalidURL(path)
         }
-        let response: CatalogResponse = try await get(url, kind: .catalog)
-        TitleIndex.shared.ingest(response.metas, manifestURL: manifestURL.absoluteString, firstRank: skip ?? 0)
-        return response
+        return try await get(url, kind: .catalog, firstRank: skip ?? 0)
     }
 
     /// GET /catalog/{type}/{id}/search={query}.json
@@ -236,9 +250,7 @@ public final class AddonClient: Sendable {
         guard let url = makeURL(path: path, queryParts: extra) else {
             throw AddonError.invalidURL(path)
         }
-        let response: CatalogResponse = try await get(url, kind: .catalog)
-        TitleIndex.shared.ingest(response.metas, manifestURL: manifestURL.absoluteString, firstRank: TitleIndex.searchRank)
-        return response
+        return try await get(url, kind: .catalog, firstRank: TitleIndex.searchRank)
     }
 
     /// GET /meta/{type}/{id}.json
@@ -255,10 +267,13 @@ public final class AddonClient: Sendable {
     func cachedMovieStreams(id: String) async -> StreamResponse? {
         let (pathID, extra) = AddonClient.splitExtra(id)
         let path = "stream/movie/\(AddonClient.percentEncodeSegment(pathID)).json"
-        guard let url = makeURL(path: path, queryParts: extra),
-              let entry = await ResponseCache.shared.lookup(url.absoluteString),
-              entry.isFresh(ttl: CacheKind.streams.ttl) else { return nil }
-        return try? decode(entry.data, url: url)
+        guard let url = makeURL(path: path, queryParts: extra) else { return nil }
+        let key = ResourceKey(url: url, stage: .preview)
+        return try? await SingleFlight.shared.value(for: key) { [self] () -> StreamResponse? in
+            guard let entry = await ResponseCache.shared.lookup(url.absoluteString),
+                  entry.isFresh(ttl: CacheKind.streams.ttl) else { return nil }
+            return try decode(entry.data, url: url) as StreamResponse
+        }
     }
 
     /// GET /stream/{type}/{id}.json
@@ -269,17 +284,13 @@ public final class AddonClient: Sendable {
             throw AddonError.invalidURL(path)
         }
         if forceRefresh {
-            if let host = url.host, await RateLimiter.shared.isBlocked(host: host) {
-                throw AddonError.transport(description: "provider is temporarily unavailable", url: url)
-            }
-            let data = try await fetch(url: url, kind: .streams, forceRefresh: true)
-            return try decode(data, url: url)
+            return try await fetch(url: url, kind: .streams, forceRefresh: true)
         }
         return try await get(url, kind: .streams)
     }
 
     func subtitles(_ selection: AddonCaptionRequest, retry: Bool = false) async throws -> [AddonCaption] {
-        struct Response: Decodable { let subtitles: [AddonCaption]? }
+        struct Response: Decodable, Sendable { let subtitles: [AddonCaption]? }
         guard let url = selection.resourceURL(self) else { throw AddonError.invalidURL("subtitles") }
         if retry { await ResponseCache.shared.clearNegative(url.absoluteString) }
         let response: Response = try await get(url, kind: .general)
@@ -288,81 +299,168 @@ public final class AddonClient: Sendable {
 
     // MARK: Transport
 
-    private func get<T: Decodable>(_ url: URL, kind: CacheKind) async throws -> T {
-        let key = url.absoluteString
-        // Catalog failures must remain immediately retryable from the UI.
-        let cachesFailures: Bool
-        if case .catalog = kind { cachesFailures = false } else { cachesFailures = true }
-        try Task.checkCancellation()
+    // A force refresh cannot join a cache hit, but it can join a physical
+    // fetch. Speculative previews can only share other cache-only reads.
+    struct ResourceKey: Hashable, Sendable {
+        enum Stage: Hashable, Sendable { case preview, lookup(firstRank: Int?), network }
+        let url: URL
+        let stage: Stage
+        let session = HTTP.sessionOverride.map { ObjectIdentifier($0) }
+    }
 
-        let permitsStale: Bool
-        if case .streams = kind { permitsStale = false } else { permitsStale = true }
-        var refreshExpiredLinks = false
-        if let entry = await ResponseCache.shared.lookup(key, retainInMemory: kind.keepsEncodedBytesInMemory) {
-            let fresh = entry.isFresh(ttl: kind.ttl)
-            if fresh || permitsStale {
-                if let decoded: T = try? decode(entry.data, url: url) {
-                    if !fresh, !(await ResponseCache.shared.isNegative(key)) {
-                        // Request clients are temporary; retain this one until
-                        // its background revalidation has finished.
-                        Task(priority: .utility) {
-                            do { _ = try await self.fetch(url: url, kind: kind, forceRefresh: true) }
-                            catch { if cachesFailures { await ResponseCache.shared.markFailure(key) } }
-                        }
-                    }
-                    return decoded
-                }
-                await ResponseCache.shared.invalidate(key)
-            } else {
-                // A stale stream list may contain signed or retired media URLs.
-                // Keep other addon results flowing while refreshing this one.
-                refreshExpiredLinks = true
+    private func get<T: Decodable & Sendable>(
+        _ url: URL, kind: CacheKind, firstRank: Int? = nil
+    ) async throws -> T {
+        let key = ResourceKey(url: url, stage: .lookup(firstRank: firstRank))
+        return try await SingleFlight.shared.value(for: key) { [self] in
+            let result: T = try await cachedOrFetch(url, kind: kind)
+            try Task.checkCancellation()
+            if let firstRank, let catalog = result as? CatalogResponse {
+                TitleIndex.shared.ingest(catalog.metas, manifestURL: manifestURL.absoluteString, firstRank: firstRank)
             }
+            return result
         }
+    }
 
-        if cachesFailures, await ResponseCache.shared.isNegative(key) {
+    private func cachedOrFetch<T: Decodable & Sendable>(_ url: URL, kind: CacheKind) async throws -> T {
+        let key = url.absoluteString
+        let cache = ResponseCache.shared
+        // A slow catalog or stream provider must be immediately retryable.
+        let cachesFailures = kind != .catalog && kind != .streams
+        let retain = kind.keepsEncodedBytesInMemory
+        let entry = await cache.lookup(key, retainInMemory: retain)
+        try Task.checkCancellation()
+        if let entry {
+            let fresh = entry.isFresh(ttl: kind.ttl)
+            if !fresh && kind == .streams {
+                // A stale list may contain retired or expired signed links.
+                return try await fetch(url: url, kind: kind, forceRefresh: true)
+            }
+            if let decoded: T = try? decode(entry.data, url: url) {
+                if let list = decoded as? StreamResponse, list.streams?.isEmpty != false,
+                   !entry.isFresh(ttl: Self.emptyStreamsTTL) {
+                    return try await fetch(url: url, kind: kind, forceRefresh: true)
+                }
+                if !fresh {
+                    await Self.revalidations.schedule(url, cachesFailures: cachesFailures) { [self] in
+                        let _: T = try await fetch(url: url, kind: kind, forceRefresh: true)
+                    }
+                }
+                return decoded
+            }
+            await cache.invalidate(key)
+        }
+        if cachesFailures, await cache.isNegative(key) {
             throw AddonError.transport(description: "addon temporarily unavailable", url: url)
         }
 
         do {
-            let data = try await fetch(url: url, kind: kind, forceRefresh: refreshExpiredLinks)
-            return try decode(data, url: url)
+            return try await fetch(url: url, kind: kind, forceRefresh: entry != nil)
         } catch {
             try Task.checkCancellation()
-            if cachesFailures { await ResponseCache.shared.markFailure(key) }
-            if permitsStale, let entry = await ResponseCache.shared.lookup(key, retainInMemory: kind.keepsEncodedBytesInMemory),
-               let decoded: T = try? decode(entry.data, url: url) {
+            if cachesFailures { await Self.rememberFailure(url) }
+            // A concurrent refresh may have populated the cache during the miss.
+            if kind != .streams, let fallback = await cache.lookup(key, retainInMemory: retain),
+               let decoded: T = try? decode(fallback.data, url: url) {
                 return decoded
             }
             throw error
         }
     }
 
-    /// Coalesced network hop. Concurrent callers of the same URL share a Task.
-    private func fetch(url: URL, kind: CacheKind, forceRefresh: Bool = false) async throws -> Data {
-        let key = url.absoluteString
-        var request = HTTP.request(url: url, timeout: AddonClient.defaultTimeout)
-        if forceRefresh { request.cachePolicy = .reloadIgnoringLocalCacheData }
+    private static let revalidations = Revalidations()
 
-        return try await SingleFlight.shared.run(key: forceRefresh ? "refresh:" + key : key) { [request, url, key] in
+    private static func rememberFailure(_ url: URL) async {
+        guard !Task.isCancelled else { return }
+        // A temporary host block already suppresses requests. Do not turn
+        // it into a three-minute negative entry for every unrelated title.
+        if let host = url.host, await RateLimiter.shared.isBlocked(host: host) { return }
+        await ResponseCache.shared.markFailure(url.absoluteString)
+    }
+
+    private actor Revalidations {
+        private var pending = Set<String>()
+
+        // Keep the stale read independent of the negative-cache check, HTTP
+        // latency and disk write. Only one background owner per URL is needed.
+        func schedule(_ url: URL, cachesFailures: Bool,
+                      operation: @escaping @Sendable () async throws -> Void) {
+            let key = url.absoluteString
+            guard pending.insert(key).inserted else { return }
+            Task(priority: .utility) {
+                defer { pending.remove(key) }
+                guard !(await ResponseCache.shared.isNegative(key)) else { return }
+                do { try await operation() }
+                catch {
+                    if cachesFailures { await AddonClient.rememberFailure(url) }
+                }
+            }
+        }
+    }
+
+    // The local manifest model accepts older settings with missing fields.
+    // Check remote identities using the same JSON parse as the full model.
+    private struct RemoteManifest: Decodable {
+        private struct Identity: Decodable { let id, name: String }
+        let value: AddonManifest
+
+        init(from decoder: Decoder) throws {
+            let identity = try Identity(from: decoder)
+            guard !identity.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !identity.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                       debugDescription: "Missing manifest name or ID."))
+            }
+            value = try AddonManifest(from: decoder)
+        }
+    }
+
+    private func fetch<T: Decodable & Sendable>(
+        url: URL, kind: CacheKind, forceRefresh: Bool
+    ) async throws -> T {
+        let key = ResourceKey(url: url, stage: .network)
+        return try await SingleFlight.shared.value(for: key) { [self] in
+            // Do not occupy one of the limited fan-out slots sleeping on a
+            // blocked provider. Manual retries already clear guessed blocks.
+            if let host = url.host, await RateLimiter.shared.isBlocked(host: host) {
+                throw AddonError.transport(description: "provider is temporarily unavailable", url: url)
+            }
+            var request = HTTP.request(url: url, timeout: Self.defaultTimeout)
+            // Signed links and manual manifest installs must always get a
+            // network answer once the app-level cache has been bypassed.
+            if forceRefresh || kind == .streams || kind == .manifest {
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+            }
             do {
                 let (data, http) = try await HTTP.data(for: request, kind: .addon)
                 guard (200..<300).contains(http.statusCode) else {
                     throw AddonError.http(status: http.statusCode, url: url)
                 }
-                if case .manifest = kind {
-                    // Stored settings from older versions decode leniently; remote installs
-                    // must be actual manifests before replacing any cached response.
-                    struct Identity: Decodable { let id, name: String }
-                    guard let identity = try? JSONDecoder().decode(Identity.self, from: data),
-                          !identity.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                          !identity.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                try Task.checkCancellation()
+                let decoded: T
+                if kind == .manifest {
+                    guard let manifest = try? JSONDecoder().decode(RemoteManifest.self, from: data),
+                          let typed = manifest.value as? T else {
                         throw AddonError.decoding(description: "Missing manifest name or ID.", url: url)
                     }
+                    decoded = typed
+                } else if case .streams = kind {
+                    // A broken refresh must not replace the last usable listing.
+                    // Return that validated instance to every waiter.
+                    let listing: StreamResponse = try decode(data, url: url)
+                    guard let typed = listing as? T else {
+                        throw AddonError.decoding(description: "Unexpected stream response type.", url: url)
+                    }
+                    decoded = typed
+                } else {
+                    decoded = try decode(data, url: url)
                 }
                 try Task.checkCancellation()
-                await ResponseCache.shared.store(key, data: data, retainInMemory: kind.keepsEncodedBytesInMemory)
-                return data
+                await ResponseCache.shared.store(url.absoluteString, data: data,
+                                                 retainInMemory: kind.keepsEncodedBytesInMemory)
+                return decoded
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as AddonError {
                 throw error
             } catch let error as URLError where Self.isOffline(error) {

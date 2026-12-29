@@ -60,10 +60,10 @@ enum ZeroWaitPlan {
             guard let season = current.season, let episode = current.episode else { break }
             let first = result.isEmpty
             result.append(Target(season: season, episode: episode,
-                                 fileIdx: first ? row?.stream.fileIdx : nil,
+                                 fileIdx: first ? row?.stream.debridFileIdx : nil,
                                  sizeBytes: first ? row?.stream.exactSizeBytes : nil,
                                  playbackKey: current.playbackKey))
-            step = current.following
+            if result.count < limit { step = current.following }
         }
         return result
     }
@@ -79,6 +79,13 @@ enum ZeroWaitPlan {
         var reused = 0
         var warmKey: String?
         var warmURL: String?
+        var torrentID: String?
+    }
+
+    struct Ready: Sendable {
+        let key: String
+        let url: String
+        let sizeBytes: Int64?
     }
 
     /// One pass: mint/refresh/reuse every target's link. Pure dependencies so
@@ -86,34 +93,59 @@ enum ZeroWaitPlan {
     static func run(
         current: Current, row: ScoredStream?, targets: [Target], provider: DebridProvider,
         account: String?, linkCache: DebridLinkCache, resolver: SpeculativeResolver,
-        files cachedFiles: [DebridFile]?, now: @Sendable () -> Date = { Date() }
+        files cachedFiles: [DebridFile]?, now: @Sendable () -> Date = { Date() },
+        cachedTorrentID: String? = nil,
+        shouldContinue: @Sendable () async -> Bool = { true },
+        onReady: (@Sendable (Ready) async -> Void)? = nil
     ) async -> (Outcome, files: [DebridFile]?) {
         var outcome = Outcome()
-        guard samePack(current, row: row), let first = targets.first else { return (outcome, cachedFiles) }
+        guard !Task.isCancelled, DebridLinkCache.linkLifetime > 0, samePack(current, row: row),
+              let first = targets.first else { return (outcome, cachedFiles) }
         let currentKey = DebridResolveKey.make(hash: current.hash, fileIdx: current.fileIdx,
                                                season: current.season, episode: current.episode, account: account)
-        guard let torrentID = await linkCache.entry(for: currentKey)?.torrentID, !torrentID.isEmpty else {
+        guard let playing = await linkCache.entry(for: currentKey), !playing.torrentID.isEmpty,
+              !Task.isCancelled, await shouldContinue() else {
             return (outcome, cachedFiles)
         }
-        var files = cachedFiles
-        if files == nil { files = (try? await provider.torrent(torrentID: torrentID))?.files }
-        guard let files, !files.isEmpty else { return (outcome, nil) }
+        let torrentID = playing.torrentID
+        var usedFiles = Set([playing.fileID].compactMap { $0 })
+        var files = cachedTorrentID == nil || cachedTorrentID == torrentID ? cachedFiles : nil
+        if files == nil {
+            guard let torrent = try? await provider.torrent(torrentID: torrentID), torrent.id == torrentID,
+                  torrent.hash.map({ $0.lowercased() == current.hash }) != false else { return (outcome, nil) }
+            files = torrent.files
+        }
+        guard !Task.isCancelled, let files, !files.isEmpty else { return (outcome, nil) }
+        outcome.torrentID = torrentID
 
-        for target in targets {
-            if Task.isCancelled { break }
+        for target in targets.prefix(batch) {
+            guard !Task.isCancelled, await shouldContinue() else { break }
             let key = DebridResolveKey.make(hash: current.hash, fileIdx: target.fileIdx,
                                             season: target.season, episode: target.episode, account: account)
-            guard let fileID = DebridFilePicker.select(files: files, fileIdx: target.fileIdx, season: target.season,
-                                                       episode: target.episode, sizeBytes: target.sizeBytes)?.id else { continue }
-            var entry = await linkCache.entry(for: key)
-            if entry?.fileID != fileID { entry = nil }
+            guard let file = await DebridFilePicker.resolve(files: files, fileIdx: target.fileIdx, season: target.season,
+                    episode: target.episode, sizeBytes: target.sizeBytes,
+                    filename: target == first ? row?.stream.behaviorHints?.filename : nil),
+                  !Task.isCancelled else { continue }
+            let fileID = file.id
+            // A missing tag must never make lookahead mint the currently
+            // playing file again, or use one file for two planned episodes.
+            guard !usedFiles.contains(fileID) else { continue }
+            if let tag = DebridFilePicker.episodeTag(in: file.name) {
+                guard !tag.combined, tag.season == target.season, tag.episode == target.episode else { continue }
+            } else if target != first { continue }
+            usedFiles.insert(fileID)
+            var entry = await linkCache.entry(for: key, playbackKey: target.playbackKey)
+            if entry?.fileID != fileID || entry?.torrentID != torrentID ||
+                (entry?.playbackKey != nil && entry?.playbackKey != target.playbackKey) { entry = nil }
             // The batch minted this episode by name one episode earlier; the
             // discovered row now has an exact key. Same file: reuse it.
             if entry == nil, target.fileIdx != nil {
                 let byName = DebridResolveKey.make(hash: current.hash, fileIdx: nil, season: target.season,
                                                    episode: target.episode, account: account)
-                if let earlier = await linkCache.entry(for: byName), earlier.torrentID == torrentID,
-                   earlier.fileID == fileID, !needsMint(earlier, now: now(), lifetime: DebridLinkCache.linkLifetime) {
+                if let earlier = await linkCache.entry(for: byName, playbackKey: target.playbackKey),
+                   !Task.isCancelled, earlier.torrentID == torrentID, earlier.fileID == fileID,
+                   earlier.playbackKey == nil || earlier.playbackKey == target.playbackKey,
+                   !needsMint(earlier, now: now(), lifetime: DebridLinkCache.linkLifetime) {
                     await linkCache.store(earlier, for: key)
                     entry = earlier
                     outcome.reused += 1
@@ -121,16 +153,27 @@ enum ZeroWaitPlan {
             }
             if needsMint(entry, now: now(), lifetime: DebridLinkCache.linkLifetime) {
                 let refresh = entry != nil
+                guard !Task.isCancelled, await shouldContinue() else { break }
                 guard let fresh = await resolver.prepareKnown(
                     key: key, torrentID: torrentID, fileID: fileID, budgetKey: target.playbackKey,
-                    playbackKey: target.playbackKey, refresh: refresh, provider: provider
+                    playbackKey: target.playbackKey, refresh: refresh, provider: provider, sizeBytes: file.sizeBytes
                 ) else { continue }
                 entry = fresh
                 if refresh { outcome.refreshed += 1 } else { outcome.minted += 1 }
             }
-            if target == first, let entry {
-                outcome.warmKey = NvpDaemonClient.cacheKey(hash: current.hash, fileIdx: target.fileIdx, size: target.sizeBytes)
-                outcome.warmURL = entry.url
+            if target == first, let entry, !Task.isCancelled, let url = QuickStart.linkURL(Stream(url: entry.url)) {
+                var byteKey = NvpDaemonClient.cacheKey(hash: current.hash, fileIdx: target.fileIdx, size: target.sizeBytes)
+                var size = target.sizeBytes
+                if SeasonPackKeys.isFileAgnostic(byteKey) {
+                    size = entry.sizeBytes
+                    byteKey = SeasonPackKeys.byteCacheKey(hash: current.hash, torrentID: torrentID,
+                        fileID: fileID, sizeBytes: size, account: account ?? "")
+                }
+                outcome.warmKey = byteKey
+                outcome.warmURL = url
+                // Hand off the first file before the secondary mint. The
+                // driver schedules daemon work independently of this loop.
+                await onReady?(Ready(key: byteKey, url: url, sizeBytes: size))
             }
         }
         return (outcome, files)
@@ -142,68 +185,112 @@ enum ZeroWaitPlan {
 @MainActor
 final class ZeroWaitEpisodes {
     private var task: Task<Void, Never>?
+    private var generation: UInt64 = 0
     private var lastPlan: String?
     private var lastRun = Date.distantPast
-    /// The playing pack's file list, keyed by its info hash so a different
-    /// pack never reuses it.
-    private var files: (hash: String, list: [DebridFile])?
-    private var warmed: String?
+    private var files: (scope: PlaybackSourceAttempt.Scope, hash: String, torrent: String, list: [DebridFile])?
     private let linkCache: DebridLinkCache
     private let resolver: SpeculativeResolver
+    private let slot: PlaybackWarmSlot
 
-    init(linkCache: DebridLinkCache = .shared, resolver: SpeculativeResolver = .shared) {
+    init(linkCache: DebridLinkCache = .shared, resolver: SpeculativeResolver = .shared,
+         slot: PlaybackWarmSlot? = nil) {
         self.linkCache = linkCache
         self.resolver = resolver
+        self.slot = slot ?? PlaybackWarmSlot()
     }
 
-    func reset() {
-        task?.cancel()
-        task = nil
+    /// Keep a head already admitted for this episode across a brief pause.
+    /// No more lookahead requests should follow while playback is stalled.
+    func suspend() {
+        if slot.cancelPending() { lastRun = .distantPast }
+        cancelLookup()
+    }
+
+    private func cancelLookup() {
+        guard let task else { return }
+        generation &+= 1
+        task.cancel()
+        self.task = nil
+        lastRun = .distantPast
+    }
+
+    func reset() { reset(keeping: nil) }
+
+    func reset(keeping playbackKey: String?) {
+        cancelLookup()
+        if let playbackKey, playbackKey == lastPlan { slot.handOff() }
+        else { slot.cancel() }
         lastPlan = nil
         lastRun = .distantPast
-        // The nvp warm is kept on purpose: Next resets the prefetcher before
-        // it plays the warmed episode. nvp's two-title limit bounds it.
     }
 
-    /// Cheap check before the caller ranks rows: at most one pass per plan
-    /// per minute, never two at once.
     func isDue(_ plan: NextEpisodePlan, now: Date = Date()) -> Bool {
-        task == nil && !(lastPlan == plan.playbackKey && now.timeIntervalSince(lastRun) < ZeroWaitPlan.recheckInterval)
+        lastPlan != plan.playbackKey || (task == nil && now.timeIntervalSince(lastRun) >= ZeroWaitPlan.recheckInterval)
     }
 
     func prime(identity: PlaybackIdentity, plan: NextEpisodePlan, row: ScoredStream?, now: Date = Date()) {
         guard isDue(plan, now: now) else { return }
-        // Recorded before the pack check, so a non-pack title is not
-        // re-ranked on every one-second sample.
+        if lastPlan != plan.playbackKey { reset() }
         lastPlan = plan.playbackKey
         lastRun = now
-        guard let current = ZeroWaitPlan.current(daemonKey: identity.cacheKey, season: identity.season, episode: identity.episode),
-              ZeroWaitPlan.samePack(current, row: row),
-              let provider = Settings.shared.makeDebridProvider() else { return }
+        let scope = PlaybackSourceAttempt.Scope.current
+        guard identity.cacheKey != nil, let row, row.stream.availability.canStartAutomatically,
+              identity.sourceAttempt.map({ $0.scope == scope }) != false,
+              !Settings.shared.playback.externalPlayerEnabled,
+              !(Settings.shared.playback.torrent.enabled && TorrentSource.identity(row.stream) != nil),
+              !RejectedPlaybackSources.shared.excludes(row.stream, scope: scope) else {
+            slot.cancel()
+            return
+        }
+
+        // A selected HTTP row will open its own URL, even if it also carries
+        // a hash. Warming a different provider URL would waste a cache title.
+        if let url = QuickStart.linkURL(row.stream) {
+            let source = PlayerBridge.nextSource(row, plan: plan)
+            let key = PlayerBridge.byteCacheKey(itemID: plan.itemID, season: plan.season,
+                                                episode: plan.episode, source: source)
+            guard key != identity.cacheKey else { slot.cancel(); return }
+            slot.start(.init(kind: .next, scope: scope, key: key, url: url,
+                             durationSeconds: source.durationSeconds ?? identity.durationSeconds,
+                             sizeBytes: row.stream.exactSizeBytes, playbackKey: plan.playbackKey))
+            return
+        }
+
+        guard row.stream.url?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+              row.stream.siloSelection == nil, DebridLinkCache.linkLifetime > 0,
+              let current = ZeroWaitPlan.current(daemonKey: identity.cacheKey, season: identity.season, episode: identity.episode),
+              ZeroWaitPlan.samePack(current, row: row), let provider = Settings.shared.makeDebridProvider()
+        else { slot.cancel(); return }
         let targets = ZeroWaitPlan.targets(plan, row: row)
         let account = (provider as? TorBoxClient)?.cacheAccount
-        let known = files?.hash == current.hash ? files?.list : nil
+        let known = files?.scope == scope && files?.hash == current.hash ? files : nil
         let duration = identity.durationSeconds
         let linkCache = linkCache, resolver = resolver
+        generation &+= 1
+        let epoch = generation
+        let deliver: @Sendable (ZeroWaitPlan.Ready) async -> Void = { [weak self] ready in
+            await self?.warm(ready, duration: duration, scope: scope, epoch: epoch)
+        }
         task = Task { [weak self] in
             let (outcome, list) = await ZeroWaitPlan.run(
                 current: current, row: row, targets: targets, provider: provider, account: account,
-                linkCache: linkCache, resolver: resolver, files: known
+                linkCache: linkCache, resolver: resolver, files: known?.list, cachedTorrentID: known?.torrent,
+                shouldContinue: { await MainActor.run { scope == .current && Settings.shared.playback.preloadNextEpisodeSources } },
+                onReady: deliver
             )
-            guard let self, !Task.isCancelled else { return }
-            if let list { self.files = (current.hash, list) }
-            if outcome.minted + outcome.refreshed + outcome.reused > 0 {
-                // Counts only: links carry the account key.
-                print("zerowait: minted=\(outcome.minted) refreshed=\(outcome.refreshed) reused=\(outcome.reused)")
-            }
-            if let key = outcome.warmKey, let url = outcome.warmURL, self.warmed != key + url.suffix(8) {
-                let daemon = NvpDaemonClient.shared
-                if await daemon.isAvailable(), await daemon.warmNext(key: key, url: url, durationSeconds: duration,
-                                                                    sizeBytes: targets.first?.sizeBytes) {
-                    self.warmed = key + url.suffix(8)
-                }
-            }
-            self.task = nil
+            guard let self, !Task.isCancelled, generation == epoch else { return }
+            task = nil
+            guard scope == .current else { slot.cancel(); return }
+            if let list, let torrent = outcome.torrentID { files = (scope, current.hash, torrent, list) }
         }
+    }
+
+    private func warm(_ ready: ZeroWaitPlan.Ready, duration: Double?, scope: PlaybackSourceAttempt.Scope, epoch: UInt64) {
+        guard !Task.isCancelled, generation == epoch, scope == .current,
+              Settings.shared.playback.preloadNextEpisodeSources,
+              !RejectedPlaybackSources.shared.excludes(Stream(url: ready.url), scope: scope) else { return }
+        slot.start(.init(kind: .next, scope: scope, key: ready.key, url: ready.url,
+                         durationSeconds: duration, sizeBytes: ready.sizeBytes))
     }
 }

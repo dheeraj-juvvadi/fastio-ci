@@ -16,6 +16,7 @@ import SwiftUI
 
     private var owner: UUID?
     private var task: Task<Void, Never>?
+    private var previewResolver: Task<String?, Never>?
     private let wait: @MainActor (Double) async throws -> Void
     private let resolve: @MainActor (MediaItem) async -> String?
 
@@ -25,19 +26,35 @@ import SwiftUI
         self.resolve = resolve
     }
 
-    func begin(_ id: UUID, item: MediaItem, preferences: PosterHoverPreferences, reduceMotion: Bool) {
+    func begin(_ id: UUID, item: MediaItem, preferences: PosterHoverPreferences, reduceMotion: Bool,
+               desktop: Bool = false, ready: (@MainActor () -> Void)? = nil) {
         task?.cancel()
+        previewResolver?.cancel()
+        previewResolver = nil
         owner = id
         presentation = nil
         guard preferences.enabled else { return }
+        let videoAllowed = preferences.trailers && !reduceMotion && !SnapshotHarness.isActive
+        if desktop && videoAllowed {
+            // The source begins trailer resolution after one second, independently
+            // of the popup dwell. A result cannot take over an unrelated card.
+            previewResolver = Task { @MainActor [weak self] in
+                guard let self else { return nil }
+                do { try await wait(1) } catch { return nil }
+                guard !Task.isCancelled, owner == id else { return nil }
+                return await resolve(item)
+            }
+        }
         task = Task { @MainActor [weak self] in
             guard let self else { return }
             do { try await wait(preferences.delay) } catch { return }
             guard !Task.isCancelled, owner == id else { return }
-            let videoAllowed = preferences.trailers && !reduceMotion && !SnapshotHarness.isActive
             presentation = Presentation(owner: id, reservesTrailer: videoAllowed)
-            guard videoAllowed else { return }
-            let key = await resolve(item)
+            ready?()
+            guard videoAllowed, !Task.isCancelled, owner == id else { return }
+            let key: String?
+            if let previewResolver { key = await previewResolver.value }
+            else { key = await resolve(item) }
             guard !Task.isCancelled, owner == id else { return }
             presentation = Presentation(owner: id, reservesTrailer: key != nil, videoID: key)
         }
@@ -53,16 +70,21 @@ import SwiftUI
         owner = nil
         task?.cancel()
         task = nil
+        previewResolver?.cancel()
+        previewResolver = nil
         presentation = nil
     }
 }
 
 extension View {
     /// Only a hovered card instantiates the preview view and listens to playback.
-    func posterPreview(item: MediaItem, hovered: Bool, preferences: PosterHoverPreferences, profile: UUID?) -> some View {
+    func posterPreview(item: MediaItem, hovered: Bool, preferences: PosterHoverPreferences, profile: UUID?,
+                       onOpen: (@MainActor () -> Void)? = nil, onWatched: (@MainActor () -> Void)? = nil,
+                       onLibrary: (@MainActor () -> Void)? = nil) -> some View {
         overlay {
             if hovered && preferences.enabled {
-                PosterHoverHost(item: item, preferences: preferences)
+                PosterHoverHost(item: item, preferences: preferences, onOpen: onOpen,
+                                onWatched: onWatched, onLibrary: onLibrary)
                     .id("\(profile?.uuidString ?? "")/\(item.type.rawValue)/\(item.id)")
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -74,6 +96,11 @@ extension View {
 private struct PosterHoverHost: View {
     let item: MediaItem
     let preferences: PosterHoverPreferences
+    let onOpen: (@MainActor () -> Void)?
+    let onWatched: (@MainActor () -> Void)?
+    let onLibrary: (@MainActor () -> Void)?
+    @Environment(\.nuvioHover) private var hover
+    @Environment(\.isEnabled) private var enabled
     @State private var owner = UUID()
     // The host is mounted by a real pointer enter. Scroll visibility can revoke
     // it afterwards; standalone posters also work without a ScrollView.
@@ -85,20 +112,25 @@ private struct PosterHoverHost: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var session = PosterHoverSession.shared
 
-    private struct Request: Equatable {
+    private struct Request: Hashable {
         let preferences: PosterHoverPreferences
         let reduceMotion: Bool
     }
 
     private var request: Request? {
-        guard onscreen && activeTab && scenePhase == .active && !movieActive && !sheetPresented else { return nil }
+        guard enabled && onscreen && activeTab && scenePhase == .active && !movieActive && !sheetPresented else { return nil }
         return Request(preferences: preferences, reduceMotion: reduceMotion)
     }
 
     var body: some View {
         ZStack {
             Color.clear
-            if let state = session.presentation, state.owner == owner, request != nil {
+            if let hover, let request {
+                NuvioHoverAnchor(presenter: hover, item: item, preferences: request.preferences,
+                                 reduced: request.reduceMotion, onOpen: onOpen, onWatched: onWatched,
+                                 onLibrary: onLibrary)
+                    .id(request)
+            } else if hover == nil, let state = session.presentation, state.owner == owner, request != nil {
                 PosterPreviewPanel(item: item, videoID: state.videoID, preferences: preferences,
                                    onFinish: { session.finishTrailer(owner) })
             }
@@ -106,7 +138,7 @@ private struct PosterHoverHost: View {
         .onScrollVisibilityChange(threshold: 0.4) { onscreen = $0 }
         .onReceive(PlayerBridge.shared.$state.map(\.isActive).removeDuplicates()) { movieActive = $0 }
         .onChange(of: request, initial: true) { _, value in
-            if let value {
+            if hover == nil, let value {
                 session.begin(owner, item: item, preferences: value.preferences, reduceMotion: value.reduceMotion)
             } else { session.leave(owner) }
         }

@@ -77,23 +77,50 @@ public final class CollectionStore: ObservableObject {
     @Published public private(set) var collections: [UserCollection] = []
 
     public static var fileURL: URL { shared.currentFile }
-    private(set) var currentFile: URL
+    private let document = ProfileLibraryDocument("collections", empty: [UserCollection](), key: \.collections)
+    var currentFile: URL { document.file }
+    var isHydrated: Bool { document.isHydrated }
     private let storageDirectory: URL?
 
     init(storageDirectory: URL? = nil) {
         self.storageDirectory = storageDirectory
-        currentFile = storageDirectory?.appendingPathComponent("collections.json") ?? ProfileLibraryStorage.file("collections", profileID: nil)
-        load()
+        if let storageDirectory { open(storageDirectory.appendingPathComponent("collections.json")) }
+    }
+
+    func bind(_ batch: ProfileLibraryBootstrap?) {
+        document.bind(batch)
+        if !collections.isEmpty { collections = [] }
+        if persistenceError != nil { persistenceError = nil }
+    }
+
+    @discardableResult
+    func hydrate(_ batch: ProfileLibraryBootstrap? = nil) -> Bool {
+        document.hydrate(batch) { collections = $0 }
+    }
+
+    private func canEdit() -> Bool {
+        guard hydrate() else {
+            persistenceError = "Could not load collections. Check folder permissions before editing."
+            return false
+        }
+        return true
     }
 
     public func syncProfile(_ profileID: UUID?, migrateLegacy: Bool) {
-        let file = storageDirectory.map { $0.appendingPathComponent("profiles/\(profileID?.uuidString ?? "guest")/collections.json") } ?? ProfileLibraryStorage.file("collections", profileID: profileID)
-        guard currentFile != file else { return }
-        if storageDirectory == nil { ProfileLibraryStorage.prepare(file, legacyName: "collections", migrateLegacy: migrateLegacy) }
-        currentFile = file
-        collections = []
+        if let storageDirectory {
+            open(storageDirectory.appendingPathComponent("profiles/\(profileID?.uuidString ?? "guest")/collections.json"))
+        } else if let profileID {
+            open(ProfileLibraryStorage.file("collections", profileID: profileID), migrateLegacy: migrateLegacy)
+        } else {
+            bind(nil)
+        }
+    }
+
+    private func open(_ file: URL, migrateLegacy: Bool = false) {
+        guard currentFile != file || !isHydrated else { return }
         persistenceError = nil
-        load()
+        document.open(file, migrateLegacy: migrateLegacy) { collections = $0 }
+        if !isHydrated { persistenceError = "Could not load collections. Check folder permissions before editing." }
     }
 
     /// Pinned collections first, preserving explicit order within each group.
@@ -115,13 +142,14 @@ public final class CollectionStore: ObservableObject {
             title: trimmed.isEmpty ? "New Collection" : trimmed,
             backdropImageUrl: backdropImageUrl
         )
+        guard canEdit() else { return collection }
         collections.append(collection)
         save()
         return collection
     }
 
     public func rename(id: String, title: String) {
-        guard let index = collections.firstIndex(where: { $0.id == id }) else { return }
+        guard canEdit(), let index = collections.firstIndex(where: { $0.id == id }) else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         collections[index].title = trimmed
@@ -129,18 +157,19 @@ public final class CollectionStore: ObservableObject {
     }
 
     public func describe(id: String, description: String) {
-        guard let index = collections.firstIndex(where: { $0.id == id }) else { return }
+        guard canEdit(), let index = collections.firstIndex(where: { $0.id == id }) else { return }
         collections[index].description = description.trimmingCharacters(in: .whitespacesAndNewlines)
         save()
     }
 
     public func setPinned(_ pinned: Bool, id: String) {
-        guard let index = collections.firstIndex(where: { $0.id == id }) else { return }
+        guard canEdit(), let index = collections.firstIndex(where: { $0.id == id }) else { return }
         collections[index].pinToTop = pinned
         save()
     }
 
     public func delete(id: String) {
+        guard canEdit() else { return }
         collections.removeAll { $0.id == id }
         // Drop the membership from every saved item.
         for item in LibraryStore.shared.items {
@@ -151,8 +180,26 @@ public final class CollectionStore: ObservableObject {
         save()
     }
 
+    /// Commit a new draft in one write. Never create a placeholder while
+    /// the editor is open, or write into a profile that replaced its owner.
+    func createDefinition(_ collection: UserCollection, expectedFile: URL) throws {
+        guard expectedFile == currentFile, canEdit() else {
+            throw CollectionDefinitionError.invalid("The active profile changed. Reopen the editor.")
+        }
+        guard !collections.contains(where: { $0.id == collection.id }) else {
+            throw CollectionDefinitionError.invalid("This collection already exists.")
+        }
+        try Self.validate([collection])
+        collections.append(collection)
+        save()
+        if let persistenceError {
+            collections.removeLast()
+            throw CollectionDefinitionError.invalid(persistenceError)
+        }
+    }
+
     func updateDefinition(_ collection: UserCollection, expectedFile: URL) throws {
-        guard expectedFile == currentFile else { throw CollectionDefinitionError.invalid("The active profile changed. Reopen the editor.") }
+        guard expectedFile == currentFile, canEdit() else { throw CollectionDefinitionError.invalid("The active profile changed. Reopen the editor.") }
         guard let index = collections.firstIndex(where: { $0.id == collection.id }) else { throw CollectionDefinitionError.invalid("This collection was removed.") }
         try Self.validate([collection])
         // Keep membership changes made while the definition editor was open.
@@ -165,8 +212,20 @@ public final class CollectionStore: ObservableObject {
     }
 
     func move(id: String, by offset: Int) {
-        guard let index = collections.firstIndex(where: { $0.id == id }), collections.indices.contains(index + offset) else { return }
+        guard canEdit(), let index = collections.firstIndex(where: { $0.id == id }), collections.indices.contains(index + offset) else { return }
         collections.swapAt(index, index + offset); save()
+    }
+
+    /// A pinned collection can only move past a sibling in the same group.
+    /// Respect the displayed order even when the stored groups are interleaved.
+    func moveWithinGroup(id: String, by step: Int) {
+        guard canEdit(), let index = collections.firstIndex(where: { $0.id == id }), step == 1 || step == -1 else { return }
+        let group = collections.indices.filter { collections[$0].pinToTop == collections[index].pinToTop }
+        guard let slot = group.firstIndex(of: index), group.indices.contains(slot + step) else { return }
+        let other = group[slot + step]
+        collections.swapAt(index, other)
+        save()
+        if persistenceError != nil { collections.swapAt(index, other) }
     }
 
     static func validate(_ values: [UserCollection]) throws {
@@ -184,7 +243,7 @@ public final class CollectionStore: ObservableObject {
     }
 
     func importDefinitions(_ data: Data, expectedFile: URL) throws {
-        guard expectedFile == currentFile else { throw CollectionDefinitionError.invalid("The active profile changed.") }
+        guard expectedFile == currentFile, canEdit() else { throw CollectionDefinitionError.invalid("The active profile changed.") }
         guard data.count <= 5_000_000 else { throw CollectionDefinitionError.invalid("Collection import is limited to 5 MB.") }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         guard let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
@@ -204,6 +263,7 @@ public final class CollectionStore: ObservableObject {
     }
 
     func exportDefinitions() throws -> Data {
+        guard hydrate() else { throw CollectionDefinitionError.invalid("Could not load collections.") }
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(collections)
@@ -216,7 +276,7 @@ public final class CollectionStore: ObservableObject {
     }
 
     public func add(_ item: MediaItem, to collectionID: String) {
-        guard let index = collections.firstIndex(where: { $0.id == collectionID }) else { return }
+        guard canEdit(), let index = collections.firstIndex(where: { $0.id == collectionID }) else { return }
         guard !collections[index].contains(id: item.id, type: item.type.rawValue) else { return }
         collections[index].items.append(item.toLibraryItem())
         LibraryStore.shared.addToList(listKey: collectionID, id: item.id, type: item.type.rawValue)
@@ -224,7 +284,7 @@ public final class CollectionStore: ObservableObject {
     }
 
     public func remove(id: String, type: String, from collectionID: String) {
-        guard let index = collections.firstIndex(where: { $0.id == collectionID }) else { return }
+        guard canEdit(), let index = collections.firstIndex(where: { $0.id == collectionID }) else { return }
         collections[index].items.removeAll { $0.id == id && $0.type.lowercased() == type.lowercased() }
         LibraryStore.shared.removeFromList(listKey: collectionID, id: id, type: type)
         save()
@@ -232,6 +292,7 @@ public final class CollectionStore: ObservableObject {
 
     @discardableResult
     public func toggle(_ item: MediaItem, in collectionID: String) -> Bool {
+        guard canEdit() else { return false }
         if contains(collectionID: collectionID, id: item.id, type: item.type.rawValue) {
             remove(id: item.id, type: item.type.rawValue, from: collectionID)
             return false
@@ -243,6 +304,7 @@ public final class CollectionStore: ObservableObject {
     // MARK: Persistence
 
     private func save() {
+        guard isHydrated else { return }
         do {
             try FileManager.default.createDirectory(at: currentFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
@@ -256,11 +318,4 @@ public final class CollectionStore: ObservableObject {
         }
     }
 
-    private func load() {
-        guard let raw = try? Data(contentsOf: currentFile) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        do { collections = try decoder.decode([UserCollection].self, from: raw) }
-        catch { ProfileLibraryStorage.preserveUnreadable(currentFile) }
-    }
 }

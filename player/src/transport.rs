@@ -1,8 +1,9 @@
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
 };
@@ -10,18 +11,19 @@ use ureq::unversioned::transport::{
 pub const SOCKET_CAP: usize = 3;
 
 fn socket_cap(priority: u8) -> usize {
-    if priority == 0 { SOCKET_CAP.saturating_sub(1).max(1) } else { SOCKET_CAP }
+    if priority >= 2 { SOCKET_CAP } else { SOCKET_CAP - 1 }
 }
 
 fn can_preempt(priority: u8, request_scope: u64, generation: u64,
     held_priority: u8, held_scope: u64, held_generation: u64, busy: bool) -> bool {
-    (priority > 0 && held_scope == request_scope && held_generation < generation)
-        || (!busy && priority >= held_priority) || priority > held_priority
+    priority > held_priority || (priority == held_priority && (!busy ||
+        (priority >= 2 && held_scope == request_scope && held_generation != 0 && held_generation < generation)))
 }
 
 thread_local! {
     static PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PRIORITY: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+    static PRIORITY: std::cell::RefCell<Priority> =
+        const { std::cell::RefCell::new(Priority::PLAYBACK) };
     static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OWNER: std::cell::RefCell<Option<Arc<Cancellation>>> = const { std::cell::RefCell::new(None) };
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -31,6 +33,82 @@ thread_local! {
     static ADMIT_REQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// A click can adopt a queued warm, an in-flight redirect walk, or a cache
+// whose head is still waiting for a socket. Share that one-way promotion
+// with the head thread without changing the priority of later prefetches.
+#[derive(Clone, Debug)]
+pub(crate) enum Priority {
+    Fixed(u8),
+    Warm(Arc<AtomicBool>),
+}
+
+impl Priority {
+    pub(crate) const PLAYBACK: Self = Self::Fixed(2);
+    pub(crate) fn warm() -> Self { Self::Warm(Arc::new(AtomicBool::new(false))) }
+
+    pub(crate) fn promote(&self) {
+        if let Self::Warm(promoted) = self {
+            promoted.store(true, Ordering::Release);
+            budget().changed.notify_all();
+            crate::origin::policy().wake();
+        }
+    }
+
+    pub(crate) fn level(&self) -> u8 {
+        match self {
+            Self::Fixed(level) => *level,
+            Self::Warm(promoted) => if promoted.load(Ordering::Acquire) { 2 } else { 0 },
+        }
+    }
+
+    pub(crate) fn foreground(&self) -> bool { self.level() >= 2 }
+
+    // The opening head normally asks for playback pacing. A speculative
+    // title gets it only when Play adopts that very preparation.
+    pub(crate) fn for_request(level: u8) -> Self {
+        match Self::current() {
+            warm @ Self::Warm(_) if level == 2 => warm,
+            _ => Self::Fixed(level),
+        }
+    }
+
+    // Other speculative metadata can use foreground pacing to skip the
+    // seek pause, but its socket must still yield to startup and seeks.
+    fn for_socket() -> Self {
+        if SPECULATIVE.with(std::cell::Cell::get) { Self::Fixed(priority().min(1)) }
+        else { Self::current() }
+    }
+
+    pub(crate) fn current() -> Self { PRIORITY.with(|p| p.borrow().clone()) }
+
+    pub(crate) fn run<T>(&self, operation: impl FnOnce() -> T) -> T {
+        PRIORITY.with(|p| {
+            let previous = p.replace(self.clone());
+            let result = operation();
+            p.replace(previous);
+            result
+        })
+    }
+
+    // Each gate queues by a fixed priority. On promotion, leave just the
+    // pending queue and rejoin it once as playback. Never repeat a grant,
+    // a dial, or a request that has already gone on the wire.
+    pub(crate) fn admit<T, E>(&self, mut wait: impl FnMut(u8, &dyn Fn() -> bool) -> Result<T, E>)
+        -> Result<T, E> {
+        let initial = self.level();
+        if matches!(self, Self::Fixed(_)) || initial >= 2 { return wait(initial, &|| false); }
+        let requeue = std::cell::Cell::new(false);
+        let changed = || {
+            if self.foreground() { requeue.set(true); }
+            requeue.get()
+        };
+        match wait(initial, &changed) {
+            Err(_) if requeue.get() => wait(self.level(), &|| false),
+            result => result,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Cancellation { cancelled: AtomicBool, sockets: Mutex<Vec<Weak<Socket>>> }
 
@@ -38,8 +116,8 @@ impl Cancellation {
     pub fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        let sockets = self.sockets.lock().expect("owned sockets").clone();
+        if self.cancelled.swap(true, Ordering::AcqRel) { return; }
+        let sockets = std::mem::take(&mut *self.sockets.lock().expect("owned sockets"));
         for socket in sockets.into_iter().filter_map(|socket| socket.upgrade()) {
             let owner = socket.owner.lock().expect("socket owner");
             if owner.as_ref().is_some_and(|owner| std::ptr::eq(owner.as_ptr(), self)) {
@@ -52,10 +130,13 @@ impl Cancellation {
 
     fn attach(self: &Arc<Self>, socket: &Arc<Socket>) {
         let mut owner = socket.owner.lock().expect("socket owner");
+        // The same body reader can arrive here thousands of times. Register
+        // only on ownership changes, including reuse of a pooled connection.
+        if owner.as_ref().is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self.as_ref())) { return; }
         *owner = Some(Arc::downgrade(self));
         let mut sockets = self.sockets.lock().expect("owned sockets");
         sockets.retain(|socket| socket.strong_count() > 0);
-        if !sockets.iter().any(|entry| entry.ptr_eq(&Arc::downgrade(socket))) {
+        if !sockets.iter().any(|entry| std::ptr::eq(entry.as_ptr(), socket.as_ref())) {
             sockets.push(Arc::downgrade(socket));
         }
         if self.cancelled() { drop(sockets); socket.close(); }
@@ -90,14 +171,10 @@ pub fn preview<T>(enabled: bool, operation: impl FnOnce() -> T) -> T {
 }
 
 pub fn background<T>(operation: impl FnOnce() -> T) -> T {
-    PRIORITY.with(|priority| {
-        let old = priority.replace(0);
-        let was_speculative = SPECULATIVE.with(|speculative| speculative.replace(true));
-        let result = operation();
-        SPECULATIVE.with(|speculative| speculative.set(was_speculative));
-        priority.set(old);
-        result
-    })
+    let was_speculative = SPECULATIVE.with(|speculative| speculative.replace(true));
+    let result = Priority::Fixed(0).run(operation);
+    SPECULATIVE.with(|speculative| speculative.set(was_speculative));
+    result
 }
 
 pub fn scoped_generation<T>(generation: u64, operation: impl FnOnce() -> T) -> T {
@@ -153,27 +230,46 @@ pub fn preadmitted_request<T>(operation: impl FnOnce() -> T) -> T {
     })
 }
 
+fn take_request_admission() -> bool {
+    // A pooled first hop did not run SocketConnector. Its unused connection
+    // exemption must not carry over to a redirect on another authority.
+    ADMIT_CONN.with(|admitted| admitted.set(false));
+    ADMIT_REQ.with(|admitted| admitted.replace(false))
+}
+
 fn pausable() -> bool { PAUSABLE.with(std::cell::Cell::get) }
 
 fn scope() -> u64 { SCOPE.with(std::cell::Cell::get) }
 
 fn generation() -> u64 { GENERATION.with(std::cell::Cell::get) }
 
-pub(crate) fn priority() -> u8 { PRIORITY.with(std::cell::Cell::get) }
+pub(crate) fn priority() -> u8 {
+    PRIORITY.with(|p| p.borrow().level())
+}
 
 pub fn scoped_priority<T>(level: u8, operation: impl FnOnce() -> T) -> T {
-    PRIORITY.with(|priority| {
-        let old = priority.replace(level);
-        let result = operation();
-        priority.set(old);
-        result
-    })
+    Priority::for_request(level).run(operation)
 }
 
 #[derive(Debug, Default)]
 struct BudgetState {
     sequence: usize,
     sockets: Vec<(usize, Weak<Socket>)>,
+    waiting: Vec<(usize, u8)>,
+}
+
+impl BudgetState {
+    fn cap(&self, priority: u8, preview: bool) -> usize {
+        // A pending dial has no socket to interrupt yet. Allow an assist or
+        // an interactive preview into the third position only when playback
+        // can already reclaim a connected socket. Three cold background
+        // requests must never sit in the kernel lease queue ahead of play.
+        if (priority == 1 || preview) && self.sockets.iter().any(|(_, entry)| {
+            entry.upgrade().is_some_and(|socket| !socket.closed.load(Ordering::Acquire)
+                && (!socket.busy.load(Ordering::Acquire)
+                    || !socket.priority.lock().expect("socket priority").foreground()))
+        }) { SOCKET_CAP } else { socket_cap(priority) }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -184,38 +280,74 @@ pub struct Budget {
 }
 
 impl Budget {
+    #[cfg(test)]
     fn acquire(&self, priority: u8, generation: u64) -> Result<usize, ureq::Error> {
+        self.acquire_unless(priority, generation, cancelled)
+    }
+
+    fn acquire_unless(&self, priority: u8, generation: u64, obsolete: impl Fn() -> bool)
+        -> Result<usize, ureq::Error> {
         let mut state = self.state.lock().expect("socket budget");
-        let waiting_since = std::time::Instant::now();
+        let waiting_since = Instant::now();
         let mut logged_at = waiting_since;
+        let preview = PREVIEW.with(std::cell::Cell::get);
+        // A hover may be eligible for a spare socket that ordinary prefetch
+        // cannot use. Both still rank below assist and user playback.
+        let rank = if priority == 0 { u8::from(preview) } else { priority.saturating_add(1) };
+        state.sequence += 1;
+        let id = state.sequence;
+        let position = state.waiting.partition_point(|&(_, level)| level >= rank);
+        state.waiting.insert(position, (id, rank));
+        if generation != 0 && state.waiting.len() > 1 { self.changed.notify_all(); }
         loop {
-            if cancelled() { return Err(ureq::Error::ConnectionFailed); }
-            let cap = if PREVIEW.with(|flag| flag.get()) {
-                SOCKET_CAP
-            } else { socket_cap(priority) };
-            if state.sockets.len() < cap {
-                state.sequence += 1;
-                let id = state.sequence;
+            if obsolete() {
+                state.waiting.retain(|&(entry, _)| entry != id);
+                self.changed.notify_all();
+                return Err(ureq::Error::ConnectionFailed);
+            }
+            let cap = state.cap(priority, preview);
+            let first = state.waiting.first() == Some(&(id, rank));
+            if first && state.sockets.len() < cap {
+                state.waiting.remove(0);
                 state.sockets.push((id, Weak::new()));
                 self.peak.fetch_max(state.sockets.len(), Ordering::Relaxed);
+                if !state.waiting.is_empty() { self.changed.notify_all(); }
                 return Ok(id);
             }
-            let victim = state.sockets.iter().rev().filter_map(|(_, socket)| socket.upgrade())
-                .find(|socket| {
-                    can_preempt(priority, scope(), generation,
-                        socket.priority.load(Ordering::Relaxed), socket.scope,
-                        socket.generation.load(Ordering::Relaxed), socket.busy.load(Ordering::Acquire))
-                });
-            if let Some(socket) = victim {
+            // Close an idle lease before interrupting an active body. Within
+            // each tier reclaim the lowest priority, newest socket first.
+            // A seek in a different scope can be the only waiter eligible
+            // to supersede its own previous generation.
+            let victim = state.sockets.iter().rev()
+                .filter_map(|(_, socket)| socket.upgrade())
+                .filter_map(|socket| {
+                    if socket.closed.load(Ordering::Acquire) { return None; }
+                    let busy = socket.busy.load(Ordering::Acquire);
+                    let held = socket.priority.lock().expect("socket priority").level();
+                    // Only a scope-specific generation replacement may jump
+                    // an equal-priority waiter. Ordinary reclamation is FIFO.
+                    let replacement = priority >= 2 && held == priority && busy && state.sockets.len() >= cap;
+                    if !(first || replacement) { return None; }
+                    can_preempt(priority, scope(), generation, held, socket.scope.load(Ordering::Relaxed),
+                        socket.generation.load(Ordering::Relaxed), busy).then_some(((busy, held), socket))
+                }).min_by_key(|(rank, _)| *rank);
+            if let Some((_, socket)) = victim {
+                if socket.closed.swap(true, Ordering::AcqRel) { continue; }
+                if !first {
+                    // This waiter superseded its own scope. An unrelated
+                    // earlier opener cannot take the reclaimed position.
+                    state.waiting.retain(|&(entry, _)| entry != id);
+                    state.waiting.insert(0, (id, rank));
+                }
                 drop(state);
-                socket.close();
+                socket.finish_close();
                 state = self.state.lock().expect("socket budget");
             } else {
-                let (next, _) = self.changed.wait_timeout(state, std::time::Duration::from_millis(100))
+                let (next, _) = self.changed.wait_timeout(state, Duration::from_millis(100))
                     .expect("socket budget");
                 state = next;
-                if logged_at.elapsed() >= std::time::Duration::from_secs(5) {
-                    logged_at = std::time::Instant::now();
+                if logged_at.elapsed() >= Duration::from_secs(5) {
+                    logged_at = Instant::now();
                     let wait_ms = waiting_since.elapsed().as_millis() as u64;
                     eprintln!("nvp: socket-wait gen={generation} wait_ms={wait_ms} live={}",
                         state.sockets.len());
@@ -248,9 +380,11 @@ struct Socket {
     transport: Mutex<Option<TcpStream>>,
     shutdown: Mutex<Option<TcpStream>>,
     busy: AtomicBool,
-    priority: AtomicU8,
+    // Retain a warm's promotion through a pending response. Checkout
+    // replaces the entire priority so a pooled socket cannot inherit it.
+    priority: Mutex<Priority>,
     generation: AtomicU64,
-    scope: u64,
+    scope: AtomicU64,
     closed: AtomicBool,
     id: usize,
     node: u64,
@@ -261,31 +395,30 @@ struct Socket {
 
 impl Socket {
     fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        if !self.closed.swap(true, Ordering::AcqRel) { self.finish_close(); }
+    }
+
+    fn finish_close(&self) {
         eprintln!("nvp: tcp-close id={} live_before={}", self.id, self.budget.live());
         let mut interrupted = self.busy.load(Ordering::Acquire);
         if let Some(stream) = self.shutdown.lock().expect("socket shutdown").take() {
             if interrupted {
-                let mut byte = 0u8;
-                let pending = unsafe {
-                    libc::recv(stream.as_raw_fd(), (&mut byte as *mut u8).cast(), 1,
-                        libc::MSG_PEEK | libc::MSG_DONTWAIT)
-                };
                 // EOF from the peer already ended this stream.
-                interrupted = pending != 0;
+                interrupted = !matches!(peek_now(&stream), Ok(0));
             }
             let _ = stream.shutdown(Shutdown::Both);
         }
         self.transport.lock().expect("socket transport").take();
         let permit = self.permit.lock().expect("origin permit").take();
-        self.budget.release(self.id);
         // Pooled sockets keep their lease. An interrupted socket keeps just
         // the shared slot past local shutdown, without blocking the caller.
-        if let Some(OriginLease { _shared: Some(lease), .. }) = permit {
-            if interrupted { crate::transfer_slots::retire_interrupted(lease); }
+        if let Some(OriginLease { _host, _shared }) = permit {
+            drop(_host);
+            if let Some(lease) = _shared {
+                if interrupted { crate::transfer_slots::retire_interrupted(lease); }
+            }
         }
+        self.budget.release(self.id);
     }
 }
 
@@ -306,79 +439,213 @@ struct OriginLease {
     _shared: Option<std::fs::File>,
 }
 
-fn connect(details: &ConnectionDetails) -> Result<(TcpStream, OriginLease), ureq::Error> {
-    connect_with(&crate::origin::policy_for(scope()), details)
+// A per-call nonblocking peek does not change O_NONBLOCK on the duplicate
+// descriptor used to interrupt a concurrent read. An idle HTTP socket must
+// have neither a queued byte nor EOF.
+fn peek_now(stream: &TcpStream) -> io::Result<usize> {
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: stream owns a valid fd and byte is writable for one byte.
+        let result = unsafe {
+            libc::recv(stream.as_raw_fd(), (&mut byte as *mut u8).cast(), 1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT)
+        };
+        if result >= 0 { return Ok(result as usize); }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+    }
 }
 
-fn connect_with(policy: &Arc<crate::origin::Policy>, details: &ConnectionDetails)
-    -> Result<(TcpStream, OriginLease), ureq::Error> {
+fn configure_tcp(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    // Idle seek sockets are pooled for 60 s. Keep their NAT mapping warm
+    // without an HTTP ping or another request admission. Kernel keepalive is
+    // best effort: an unsupported option must not tear down a good socket.
+    let set = |level, option, value: libc::c_int| {
+        // SAFETY: the fd is live and both integer options take a c_int.
+        unsafe {
+            libc::setsockopt(stream.as_raw_fd(), level, option,
+                (&value as *const libc::c_int).cast(), std::mem::size_of_val(&value) as libc::socklen_t)
+        };
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    #[cfg(target_os = "linux")]
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30);
+    #[cfg(target_os = "macos")]
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, 30);
+    Ok(())
+}
+
+fn obsolete(policy: &crate::origin::Policy) -> bool {
+    let generation = generation();
+    cancelled() || (generation != 0 && policy.is_superseded(scope(), generation))
+}
+
+struct Target<'a> {
+    proxy: Option<&'a ureq::Proxy>,
+    addresses: Vec<SocketAddr>,
+    node: u64,
+}
+
+// Keep the resolver's first choice. If that family is unreachable the
+// second attempt should try the other family, even with many AAAA records.
+fn ordered_addresses<'a>(addresses: impl IntoIterator<Item = &'a SocketAddr>) -> Vec<SocketAddr> {
+    let mut candidates = Vec::new();
+    for &address in addresses {
+        if !candidates.contains(&address) { candidates.push(address); }
+    }
+    if let Some(first) = candidates.first() {
+        if let Some(other) = candidates.iter().position(|addr| addr.is_ipv4() != first.is_ipv4()) {
+            candidates[1..=other].rotate_right(1);
+        }
+    }
+    candidates
+}
+
+// Charge once per logical connection. DNS, provider cooldowns and rate
+// waits must not occupy a socket reservation or evict an active reader.
+fn prepare_connection<'a>(policy: &crate::origin::Policy, details: &'a ConnectionDetails)
+    -> Result<Target<'a>, ureq::Error> {
+    let host = details.uri.host().unwrap_or("");
+    crate::transfer_slots::respect_backoff(host, || obsolete(policy))?;
     let proxy = details.config.proxy().filter(|proxy| {
         matches!(proxy.protocol(), ureq::ProxyProtocol::Socks5 | ureq::ProxyProtocol::Socks5h)
             && !proxy.is_no_proxy(details.uri)
     });
     let addresses = match proxy {
-        Some(proxy) => details.resolver.resolve(proxy.uri(), details.config, details.timeout)?,
-        None => details.addrs.clone(),
+        Some(proxy) => ordered_addresses(&details.resolver.resolve(proxy.uri(), details.config, details.timeout)?),
+        None => ordered_addresses(&details.addrs),
     };
-    // One admission per socket, however many addresses the resolver returned.
-    // A dual-stack host whose first address fails must not spend two of its
-    // six per-minute connections on one request.
-    let priority = PRIORITY.with(|priority| priority.get());
+    if obsolete(policy) { return Err(ureq::Error::ConnectionFailed); }
+    let node = crate::origin::key(details.uri);
     if !ADMIT_CONN.with(|admitted| admitted.replace(false)) {
-        policy.acquire_with_pacing(scope(), crate::origin::key(details.uri),
+        Priority::current().admit(|level, changed| policy.acquire_with_pacing(scope(), node,
             crate::origin::file_identity(&details.uri.to_string()), true,
-            priority == 0, pausable(), generation(),
-            crate::origin::is_torbox_media_host(details.uri.host().unwrap_or("")), cancelled)?;
+            level == 0, pausable(), generation(), crate::origin::is_torbox_media_host(host),
+            || cancelled() || changed()))?;
+    } else if !policy.provider_ready(node) {
+        return Err(ureq::Error::ConnectionFailed);
     }
-    let mut failure = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-    for address in &addresses {
-        let permit = policy.acquire_connection(scope(),
-            crate::origin::key(details.uri), priority, generation(), cancelled)?;
-        // A speculative metadata request may inherit priority 2 for origin
-        // pacing, but it must not cancel a download to get a shared slot.
-        let can_yield_download = priority == 2 && !SPECULATIVE.with(std::cell::Cell::get);
-        let shared = crate::transfer_slots::acquire(can_yield_download, cancelled)?;
-        // The connect clock starts after any throttle cooldown; otherwise a
-        // long wait would consume the five-second connect budget and turn the
-        // cooldown into a timeout.
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(5).min(*details.timeout.after);
-        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
-        if timeout.is_zero() {
-            return Err(ureq::Error::Timeout(details.timeout.reason));
-        }
-        let started = std::time::Instant::now();
-        match TcpStream::connect_timeout(address, timeout) {
-            Ok(mut stream) => {
-                eprintln!("nvp: tcp-connect addr={address} host={} ms={:.0} live={}",
-                    details.uri.host().unwrap_or("?"), started.elapsed().as_secs_f64() * 1000.0,
-                    budget().live());
-                stream.set_nodelay(true)?;
-                stream.set_read_timeout(Some(timeout))?;
-                stream.set_write_timeout(Some(timeout))?;
-                if let Some(proxy) = proxy {
-                    socks5(&mut stream, details.uri, proxy)?;
-                }
-                return Ok((stream, OriginLease { _host: permit, _shared: shared }));
-            }
-            Err(error) => {
-                eprintln!("nvp: tcp-connect-failed addr={address} host={} ms={:.0} err={error}",
-                    details.uri.host().unwrap_or("?"), started.elapsed().as_secs_f64() * 1000.0);
-                if !cancelled() && matches!(error.kind(), std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
-                    policy.block(crate::origin::key(details.uri),
-                        if error.kind() == std::io::ErrorKind::ConnectionRefused {
-                            "connection refused" } else { "network timeout" });
-                    return Err(error.into());
-                }
-                failure = error;
-            }
-        }
-    }
-    Err(failure.into())
+    Ok(Target { proxy, addresses, node })
 }
 
-fn socks5(stream: &mut TcpStream, uri: &ureq::http::Uri, proxy: &ureq::Proxy) -> std::io::Result<()> {
+// Try distinct resolver answers serially under one TCP deadline and one
+// lease. A bad first address must not block a healthy dual-stack origin.
+fn dial_addresses<T>(addresses: &[SocketAddr], deadline: Instant,
+    mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<T>) -> io::Result<T> {
+    let mut failure = io::Error::from(io::ErrorKind::ConnectionRefused);
+    for (index, address) in addresses.iter().enumerate() {
+        if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        // Give the first SYN one retransmission when an alternative exists.
+        // Leave the full remaining budget to a single or final address.
+        let timeout = if index + 1 < addresses.len() {
+            Duration::from_millis(1250).min(remaining / 2).max(Duration::from_nanos(1))
+        } else { remaining };
+        match dial(address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
+fn connect_with(policy: &Arc<crate::origin::Policy>, details: &ConnectionDetails, target: Target<'_>)
+    -> Result<(TcpStream, OriginLease), ureq::Error> {
+    let Target { proxy, addresses, node } = target;
+    if addresses.is_empty() { return Err(ureq::Error::ConnectionFailed); }
+    let permit = Priority::current().admit(|level, changed| policy.acquire_connection(scope(), node, level,
+        generation(), || cancelled() || changed()))?;
+    let shared = crate::transfer_slots::acquire(Priority::for_socket(), || obsolete(policy))?;
+    if obsolete(policy) || !policy.provider_ready(node) { return Err(ureq::Error::ConnectionFailed); }
+    // Start the clock after admission, including any interrupted-slot grace.
+    let timeout = Duration::from_secs(5).min(*details.timeout.after);
+    if timeout.is_zero() { return Err(ureq::Error::Timeout(details.timeout.reason)); }
+    let deadline = Instant::now() + timeout;
+    let host = details.uri.host().unwrap_or("?");
+    let result = dial_addresses(&addresses, deadline, |address, timeout| {
+        if obsolete(policy) { return Err(io::ErrorKind::Interrupted.into()); }
+        let started = Instant::now();
+        let result = TcpStream::connect_timeout(address, timeout);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &result {
+            Ok(_) => eprintln!("nvp: tcp-connect addr={address} host={host} ms={ms:.0} live={}", budget().live()),
+            Err(error) => eprintln!("nvp: tcp-connect-failed addr={address} host={host} ms={ms:.0} err={error}"),
+        }
+        result
+    });
+    let mut stream = result.inspect_err(|error| {
+        if !obsolete(policy) {
+            match error.kind() {
+                io::ErrorKind::ConnectionRefused => policy.block(node, "connection refused"),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => policy.block(node, "network timeout"),
+                _ => {}
+            }
+        }
+    })?;
+    if obsolete(policy) { return Err(ureq::Error::ConnectionFailed); }
+    configure_tcp(&stream)?;
+    if let Some(proxy) = proxy {
+        socks5(&mut stream, details.uri, proxy, deadline).map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut { ureq::Error::Timeout(details.timeout.reason) }
+            else { error.into() }
+        })?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+    }
+    Ok((stream, OriginLease { _host: permit, _shared: shared }))
+}
+
+// SOCKS greeting, optional authentication and CONNECT share the TCP clock.
+// In particular, a fragmented proxy reply cannot restart a five-second
+// timeout for each byte. No response body uses these handshake limits.
+struct Handshake<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Handshake<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        if cancelled() { return Err(io::ErrorKind::ConnectionAborted.into()); }
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        Ok(left)
+    }
+
+    fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            self.stream.set_write_timeout(Some(self.remaining()?))?;
+            match self.stream.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_exact(&mut self, mut bytes: &mut [u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            // The socket has not yet been registered with its owner, so a
+            // cancelled startup cannot rely on shutdown to interrupt this read.
+            self.stream.set_read_timeout(Some(self.remaining()?.min(Duration::from_millis(100))))?;
+            match self.stream.read(bytes) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => bytes = &mut bytes[n..],
+                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted |
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn socks5(stream: &mut TcpStream, uri: &ureq::http::Uri, proxy: &ureq::Proxy,
+    deadline: Instant) -> std::io::Result<()> {
+    let mut stream = Handshake { stream, deadline };
     let authenticated = proxy.username().is_some();
     stream.write_all(&[5, 1, if authenticated { 2 } else { 0 }])?;
     let mut reply = [0u8; 2];
@@ -435,9 +702,11 @@ impl<In: Transport> Connector<In> for SocketConnector {
         if let Some(transport) = chained {
             return Ok(Some(Either::A(transport)));
         }
-        let priority = PRIORITY.with(|priority| priority.get());
-        let id = self.budget.acquire(priority, generation())?;
-        let (stream, permit) = match connect(details) {
+        let policy = crate::origin::policy_for(scope());
+        let target = prepare_connection(&policy, details)?;
+        let id = Priority::for_socket().admit(|level, changed|
+            self.budget.acquire_unless(level, generation(), || obsolete(&policy) || changed()))?;
+        let (stream, permit) = match connect_with(&policy, details, target) {
             Ok(stream) => stream,
             Err(error) => { self.budget.release(id); return Err(error); }
         };
@@ -448,28 +717,34 @@ impl<In: Transport> Connector<In> for SocketConnector {
         let socket = Arc::new(Socket {
             transport: Mutex::new(Some(stream)),
             shutdown: Mutex::new(Some(shutdown)),
-            busy: AtomicBool::new(true), priority: AtomicU8::new(priority),
+            busy: AtomicBool::new(true), priority: Mutex::new(Priority::for_socket()),
             generation: AtomicU64::new(generation()),
-            scope: scope(),
+            scope: AtomicU64::new(scope()),
             closed: AtomicBool::new(false), id, node: crate::origin::key(details.uri),
             permit: Mutex::new(Some(permit)), owner: Mutex::new(None), budget: self.budget.clone(),
         });
         if let Some((_, entry)) = self.budget.state.lock().expect("socket budget")
             .sockets.iter_mut().find(|(entry, _)| *entry == id) {
             *entry = Arc::downgrade(&socket);
+            self.budget.changed.notify_all();
         }
         OWNER.with(|owner| { if let Some(owner) = owner.borrow().as_ref() { owner.attach(&socket); } });
-        Ok(Some(Either::B(SocketTransport { socket, buffers: LazyBuffers::new(65536, 16384) })))
+        Ok(Some(Either::B(SocketTransport { socket, buffers: LazyBuffers::new(65536, 16384),
+            read_timeout: None, write_timeout: None, reused: false })))
     }
 }
 
 impl Socket {
-    fn note_error(&self, error: &std::io::Error) {
+    fn note_error(&self, error: &std::io::Error, reused: bool) {
         if self.closed.load(Ordering::Acquire) { return; }
+        // A server can close an idle HTTP connection between peek and the
+        // next response. Leave that race to the cache's bounded fresh-socket
+        // retry instead of blocking the entire node for 30 minutes.
+        if reused { return; }
         if !matches!(error.kind(), std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::ConnectionRefused) { return; }
-        crate::origin::policy().block(self.node, "connection reset");
+        crate::origin::policy_for(self.scope.load(Ordering::Relaxed)).block(self.node, "connection reset");
     }
 }
 
@@ -477,6 +752,9 @@ impl Socket {
 pub struct SocketTransport {
     socket: Arc<Socket>,
     buffers: LazyBuffers,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    reused: bool,
 }
 
 impl Drop for SocketTransport {
@@ -488,47 +766,61 @@ impl Transport for SocketTransport {
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
         OWNER.with(|owner| { if let Some(owner) = owner.borrow().as_ref() { owner.attach(&self.socket); } });
-        if cancelled() { return Err(ureq::Error::ConnectionFailed); }
-        self.socket.busy.store(true, Ordering::Release);
-        self.socket.priority.store(PRIORITY.with(|priority| priority.get()), Ordering::Relaxed);
-        self.socket.generation.store(generation(), Ordering::Relaxed);
+        if cancelled() || self.socket.closed.load(Ordering::Acquire) { return Err(ureq::Error::ConnectionFailed); }
+        if !self.socket.busy.load(Ordering::Acquire) {
+            // Serialize pool checkout with victim selection. A socket opened
+            // by the initial probe may now belong to a different cache scope.
+            let _state = self.socket.budget.state.lock().expect("socket budget");
+            if self.socket.closed.load(Ordering::Acquire) { return Err(ureq::Error::ConnectionFailed); }
+            *self.socket.priority.lock().expect("socket priority") = Priority::for_socket();
+            self.socket.generation.store(generation(), Ordering::Relaxed);
+            self.socket.scope.store(scope(), Ordering::Relaxed);
+            self.socket.busy.store(true, Ordering::Release);
+            self.reused = true;
+        }
         let mut guard = self.socket.transport.lock().expect("socket transport");
         let transport = guard.as_mut().ok_or(ureq::Error::ConnectionFailed)?;
-        transport.set_write_timeout(timeout.not_zero().map(|duration| *duration))?;
+        let next = timeout.not_zero().map(|duration| *duration);
+        if self.write_timeout != next {
+            transport.set_write_timeout(next)?;
+            self.write_timeout = next;
+        }
         transport.write_all(&self.buffers.output()[..amount]).map_err(|error| {
             if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
                 ureq::Error::Timeout(timeout.reason)
-            } else { self.socket.note_error(&error); error.into() }
+            } else { self.socket.note_error(&error, self.reused); error.into() }
         })
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
         OWNER.with(|owner| { if let Some(owner) = owner.borrow().as_ref() { owner.attach(&self.socket); } });
-        if cancelled() { return Err(ureq::Error::ConnectionFailed); }
+        if cancelled() || self.socket.closed.load(Ordering::Acquire) { return Err(ureq::Error::ConnectionFailed); }
         let mut guard = self.socket.transport.lock().expect("socket transport");
         let transport = guard.as_mut().ok_or(ureq::Error::ConnectionFailed)?;
-        transport.set_read_timeout(timeout.not_zero().map(|duration| *duration))?;
+        let next = timeout.not_zero().map(|duration| *duration);
+        if self.read_timeout != next {
+            transport.set_read_timeout(next)?;
+            self.read_timeout = next;
+        }
         let amount = transport.read(self.buffers.input_append_buf()).map_err(|error| {
             if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
                 ureq::Error::Timeout(timeout.reason)
-            } else { self.socket.note_error(&error); ureq::Error::from(error) }
+            } else { self.socket.note_error(&error, self.reused); ureq::Error::from(error) }
         })?;
+        if amount > 0 { self.reused = false; }
         self.buffers.input_appended(amount);
         Ok(amount > 0)
     }
 
     fn is_open(&mut self) -> bool {
         let open = self.socket.transport.lock().expect("socket transport")
-            .as_mut().is_some_and(|stream| {
-                if stream.set_nonblocking(true).is_err() { return false; }
-                let result = matches!(stream.peek(&mut [0u8; 1]),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock);
-                result && stream.set_nonblocking(false).is_ok()
-            });
+            .as_ref().is_some_and(|stream| matches!(peek_now(stream),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock));
         if open { self.socket.owner.lock().expect("socket owner").take(); }
+        let _state = self.socket.budget.state.lock().expect("socket budget");
         self.socket.busy.store(false, Ordering::Release);
         self.socket.budget.changed.notify_all();
-        open
+        open && !self.socket.closed.load(Ordering::Acquire)
     }
 }
 
@@ -556,10 +848,13 @@ impl<In: Transport> Transport for RequestTransport<In> {
         let output = &self.inner.buffers().output()[..amount];
         if output.starts_with(b"GET ") || output.starts_with(b"HEAD ") {
             crate::transfer_slots::respect_backoff(&self.host, cancelled)?;
-            if !ADMIT_REQ.with(|admitted| admitted.replace(false)) {
-                crate::origin::policy_for(scope()).acquire_with_pacing(scope(), self.node, self.file, false,
-                    PRIORITY.with(|priority| priority.get() == 0), pausable(), generation(),
-                    crate::origin::is_torbox_media_host(&self.host), cancelled)?;
+            let policy = crate::origin::policy_for(scope());
+            if !take_request_admission() {
+                Priority::current().admit(|level, changed| policy.acquire_with_pacing(scope(), self.node,
+                    self.file, false, level == 0, pausable(), generation(),
+                    crate::origin::is_torbox_media_host(&self.host), || cancelled() || changed()))?;
+            } else if obsolete(&policy) || !policy.provider_ready(self.node) {
+                return Err(ureq::Error::ConnectionFailed);
             }
             crate::metrics::issued();
         }
@@ -579,6 +874,8 @@ impl<In: Transport> Transport for RequestTransport<In> {
 mod tests {
     use super::*;
 
+    fn socket_priority() -> u8 { Priority::for_socket().level() }
+
     #[test]
     fn read_ahead_cannot_evict_warm_seek_socket_or_take_last_live_slot() {
         assert_eq!(socket_cap(0), SOCKET_CAP - 1);
@@ -588,6 +885,152 @@ mod tests {
         assert!(can_preempt(2, 7, 3, 0, 8, 1, true));
         assert!(can_preempt(2, 7, 3, 2, 7, 2, true));
         assert!(!can_preempt(2, 7, 3, 2, 8, 2, true));
+        assert!(!can_preempt(1, 7, 3, 2, 7, 2, true), "assist cannot replace playback");
+        assert!(!can_preempt(2, 7, 3, 2, 7, 0, true), "generation zero is the opening header");
+    }
+
+    #[test]
+    fn speculative_metadata_keeps_its_pacing_but_yields_the_socket() {
+        assert_eq!(socket_priority(), 2);
+        background(|| {
+            assert_eq!(socket_priority(), 0);
+            scoped_priority(2, || {
+                assert_eq!(priority(), 2);
+                assert_eq!(socket_priority(), 1);
+                assert!(can_preempt(2, 12, 0, socket_priority(), 9, 0, true));
+            });
+        });
+        assert_eq!(socket_priority(), 2);
+    }
+
+    #[test]
+    fn warming_head_cannot_claim_the_last_slot_until_play_promotes_its_wait() {
+        let warm = Priority::warm();
+        let head = warm.run(Priority::current);
+        let mut levels = Vec::new();
+        head.run(|| scoped_priority(2, || {
+            let held = Priority::for_socket();
+            assert_eq!(socket_priority(), 0);
+            assert!(!held.foreground());
+            held.admit(|level, changed| {
+                levels.push(level);
+                assert!(!changed());
+                if level < 2 {
+                    warm.promote();
+                    assert!(changed());
+                    return Err(());
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(socket_priority(), 2);
+            assert!(held.foreground(), "an admitted head inherits the click too");
+        }));
+        assert_eq!(levels, [0, 2]);
+        assert_eq!(socket_priority(), 2);
+        // Prefetch on the same cache remains speculative after Play.
+        background(|| assert_eq!(socket_priority(), 0));
+    }
+
+    #[test]
+    fn a_pooled_first_hop_cannot_donate_its_admission_to_a_redirect() {
+        preadmitted(|| {
+            assert!(ADMIT_CONN.with(std::cell::Cell::get));
+            assert!(take_request_admission());
+            assert!(!ADMIT_CONN.with(std::cell::Cell::get));
+            assert!(!take_request_admission());
+        });
+    }
+
+    #[test]
+    fn dual_stack_fallback_uses_one_deadline_and_stops_on_success() {
+        let addresses = [
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 443)),
+            SocketAddr::from(([127, 0, 0, 1], 443)),
+            SocketAddr::from(([127, 0, 0, 2], 443)),
+        ];
+        let mut attempts = Vec::new();
+        let result = dial_addresses(&addresses, Instant::now() + Duration::from_secs(5), |addr, timeout| {
+            attempts.push(*addr);
+            assert!(timeout <= Duration::from_millis(1250));
+            if addr.is_ipv6() { return Err(io::ErrorKind::ConnectionRefused.into()); }
+            Ok(*addr)
+        }).unwrap();
+        assert_eq!(result, addresses[1]);
+        assert_eq!(attempts, &addresses[..2]);
+        let expired = dial_addresses(&addresses, Instant::now(), |_, _| -> io::Result<()> {
+            panic!("deadline expired before dialing");
+        });
+        assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn resolver_duplicates_do_not_delay_the_alternate_address_family() {
+        let primary: SocketAddr = "[::1]:443".parse().unwrap();
+        let backup: SocketAddr = "[::2]:443".parse().unwrap();
+        let alternate: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let addresses = [primary, primary, backup, alternate, backup];
+        assert_eq!(ordered_addresses(&addresses), [primary, alternate, backup]);
+        assert_eq!(ordered_addresses(&[alternate, alternate]), [alternate]);
+    }
+
+    #[test]
+    fn cancelled_fallback_never_dials_the_next_address() {
+        let owner = Arc::new(Cancellation::default());
+        let mut attempts = 0;
+        let addresses = [SocketAddr::from(([127, 0, 0, 1], 443)), SocketAddr::from(([127, 0, 0, 2], 443))];
+        let result = owned(owner.clone(), || dial_addresses(&addresses, Instant::now() + Duration::from_secs(5),
+            |_, _| -> io::Result<()> {
+                attempts += 1;
+                owner.cancel();
+                Err(io::ErrorKind::TimedOut.into())
+            }));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn pool_peek_preserves_blocking_mode_and_pending_bytes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        configure_tcp(&stream).unwrap();
+        assert!(stream.nodelay().unwrap());
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(peek_now(&stream).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        peer.write_all(b"m").unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut byte = [0];
+        assert_eq!(stream.peek(&mut byte).unwrap(), 1);
+        assert_eq!(peek_now(&stream).unwrap(), 1);
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"m");
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+        assert_eq!(peek_now(&stream).unwrap(), 0);
+        assert_eq!(unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+    }
+
+    #[test]
+    fn handshake_deadline_and_cancel_apply_before_the_next_proxy_exchange() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut handshake = Handshake { stream: &mut stream, deadline: Instant::now() + Duration::from_secs(2) };
+        handshake.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 3];
+        peer.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        peer.write_all(&[5, 0]).unwrap();
+        let mut reply = [0; 2];
+        handshake.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [5, 0]);
+        handshake.deadline = Instant::now();
+        assert_eq!(handshake.write_all(&[1]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let owner = Arc::new(Cancellation::default());
+        owner.cancel();
+        handshake.deadline = Instant::now() + Duration::from_secs(2);
+        let error = owned(owner, || handshake.read_exact(&mut reply)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[test]
@@ -599,6 +1042,55 @@ mod tests {
         let foreground = budget.acquire(2, 1).unwrap();
         assert_eq!(budget.live(), SOCKET_CAP);
         for id in [first, second, foreground] { budget.release(id); }
+    }
+
+    #[test]
+    fn pending_hover_dials_cannot_consume_the_last_startup_reservation() {
+        let budget = Budget::default();
+        let a = preview(true, || budget.acquire(0, 0)).unwrap();
+        let b = preview(true, || budget.acquire(0, 0)).unwrap();
+        {
+            let state = budget.state.lock().unwrap();
+            assert_eq!(state.cap(0, true), 2);
+            assert_eq!(state.cap(1, false), 2);
+            assert_eq!(state.cap(2, false), 3);
+        }
+        let play = budget.acquire(2, 0).unwrap();
+        assert_eq!(budget.live(), SOCKET_CAP);
+        for id in [a, b, play] { budget.release(id); }
+    }
+
+    #[test]
+    fn queued_seek_wins_a_release_before_an_older_background_waiter() {
+        let budget = Arc::new(Budget::default());
+        let held: Vec<_> = (0..SOCKET_CAP).map(|_| budget.acquire(2, 0).unwrap()).collect();
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut workers = Vec::new();
+        for level in [0, 2] {
+            let (waiting, send) = (budget.clone(), send.clone());
+            workers.push(std::thread::spawn(move || {
+                let id = waiting.acquire(level, 1).unwrap();
+                send.send((level, id)).unwrap();
+            }));
+            let until = Instant::now() + Duration::from_secs(2);
+            while budget.state.lock().unwrap().waiting.len() != workers.len() {
+                assert!(Instant::now() < until, "waiter never queued");
+                std::thread::yield_now();
+            }
+        }
+        budget.release(held[1]);
+        budget.release(held[2]);
+        let (level, seek) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(level, 2);
+        assert!(receive.try_recv().is_err(), "background must leave the last socket free");
+        budget.release(seek);
+        let (level, background) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(level, 0);
+        budget.release(background);
+        budget.release(held[0]);
+        for worker in workers { worker.join().unwrap(); }
+        assert_eq!(budget.live(), 0);
+        assert!(budget.state.lock().unwrap().waiting.is_empty());
     }
 
     #[test]
@@ -739,6 +1231,29 @@ mod tests {
         assert!(wrapper.is_tls());
     }
 
+    #[test]
+    fn a_new_cooldown_blocks_a_preadmitted_pooled_request() {
+        let scope = 9_100_000;
+        let policy = crate::origin::real_test_policy();
+        crate::origin::install_test_policy(scope, policy.clone());
+        let mut transport = RequestTransport {
+            inner: TlsInner { buffers: LazyBuffers::new(1024, 1024) },
+            host: "fixture.invalid".into(), node: 73, file: 41,
+        };
+        transport.buffers().output()[..4].copy_from_slice(b"GET ");
+        let timeout = NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::from_secs(1),
+            reason: ureq::Timeout::Connect,
+        };
+        let result = scoped_scope(scope, || preadmitted(|| {
+            policy.throttle(73, Some(60));
+            transport.transmit_output(4, timeout)
+        }));
+        assert!(result.is_err());
+        assert_eq!(policy.held_connections(), 0);
+        crate::origin::remove_test_policy(scope);
+    }
+
     fn fail(_: &ConnectionDetails) -> Result<Box<dyn Transport>, ureq::Error> {
         Err(ureq::Error::ConnectionFailed)
     }
@@ -747,10 +1262,10 @@ mod tests {
     fn one_connection_is_charged_per_socket_not_per_address() {
         let policy = crate::origin::test_policy_with_cap(4);
         let uri: ureq::http::Uri = "http://origin.test/media".parse().unwrap();
-        let config = ureq::Agent::config_builder().build();
+        let config = ureq::Agent::config_builder().proxy(None).build();
         let resolver = ureq::unversioned::resolver::DefaultResolver::default();
         let addrs = ureq::unversioned::resolver::ResolvedSocketAddrs::from_fn(|_| {
-            std::net::SocketAddr::from(([127, 0, 0, 1], 9))
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0))
         });
         let details = ConnectionDetails {
             uri: &uri,
@@ -767,9 +1282,35 @@ mod tests {
                 ureq::unversioned::transport::time::Instant::now),
             run_connector: std::sync::Arc::new(fail),
         };
-        assert!(connect_with(&policy, &details).is_err());
+        let mut target = prepare_connection(&policy, &details).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.addresses = vec![SocketAddr::from(([127, 0, 0, 1], 0)), listener.local_addr().unwrap()];
+        let (stream, lease) = connect_with(&policy, &details, target).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+        assert!(policy.provider_ready(crate::origin::key(&uri)));
+        assert_eq!(policy.held_connections(), 1);
+        assert_eq!(policy.test_priorities(), vec![2]);
+        drop((stream, lease));
         assert_eq!(policy.charged_connections(crate::origin::key(&uri)), 1,
             "one request must not spend a connection per resolved address");
+        assert_eq!(policy.held_connections(), 0);
+    }
+
+    #[test]
+    fn a_stale_idle_socket_does_not_blacklist_the_node_before_a_fresh_attempt() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let budget = Arc::new(Budget::default());
+        let scope = 9_000_000 + u64::from(listener.local_addr().unwrap().port());
+        let policy = crate::origin::real_test_policy();
+        crate::origin::install_test_policy(scope, policy.clone());
+        let socket = test_socket(&budget, &listener, 2, scope, 1);
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        socket.note_error(&reset, true);
+        assert!(policy.provider_ready(socket.node));
+        socket.note_error(&reset, false);
+        assert!(!policy.provider_ready(socket.node));
+        socket.close();
+        crate::origin::remove_test_policy(scope);
     }
 
     #[test]
@@ -821,9 +1362,9 @@ mod tests {
             permit: Mutex::new(Some(OriginLease { _host: permit, _shared: None })), owner: Mutex::new(None),
             shutdown: Mutex::new(Some(stream.try_clone().unwrap())),
             transport: Mutex::new(Some(stream)),
-            busy: AtomicBool::new(true), priority: AtomicU8::new(0),
+            busy: AtomicBool::new(true), priority: Mutex::new(Priority::Fixed(0)),
             generation: AtomicU64::new(0),
-            scope: 0, closed: AtomicBool::new(false), id, node: 7, budget: budget.clone(),
+            scope: AtomicU64::new(0), closed: AtomicBool::new(false), id, node: 7, budget: budget.clone(),
         });
         budget.state.lock().unwrap().sockets.last_mut().unwrap().1 = Arc::downgrade(&socket);
         assert_eq!(policy.held_connections(), 1);
@@ -850,25 +1391,44 @@ mod tests {
         waiter.join().unwrap();
     }
 
+    fn test_socket(budget: &Arc<Budget>, listener: &std::net::TcpListener, priority: u8,
+        scope: u64, generation: u64) -> Arc<Socket> {
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let id = budget.acquire(2, 0).unwrap();
+        let socket = Arc::new(Socket {
+            permit: Mutex::new(None), owner: Mutex::new(None),
+            shutdown: Mutex::new(Some(stream.try_clone().unwrap())),
+            transport: Mutex::new(Some(stream)), busy: AtomicBool::new(true),
+            priority: Mutex::new(Priority::Fixed(priority)), generation: AtomicU64::new(generation),
+            scope: AtomicU64::new(scope), closed: AtomicBool::new(false), id, node: 7, budget: budget.clone(),
+        });
+        budget.state.lock().unwrap().sockets.last_mut().unwrap().1 = Arc::downgrade(&socket);
+        socket
+    }
+
+    #[test]
+    fn first_frame_reclaims_idle_background_before_interrupting_a_live_body() {
+        let budget = Arc::new(Budget::default());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let idle = test_socket(&budget, &listener, 0, 7, 0);
+        idle.busy.store(false, Ordering::Release);
+        let playing = test_socket(&budget, &listener, 2, 8, 1);
+        let hover = test_socket(&budget, &listener, 0, 7, 0);
+        let urgent = budget.acquire(2, 0).unwrap();
+        assert!(idle.closed.load(Ordering::Acquire));
+        assert!(!hover.closed.load(Ordering::Acquire));
+        assert!(!playing.closed.load(Ordering::Acquire));
+        budget.release(urgent);
+        playing.close();
+        hover.close();
+        assert_eq!(budget.live(), 0);
+    }
+
     #[test]
     fn urgent_closes_newest_background_socket_before_reusing_its_slot() {
         let budget = Arc::new(Budget::default());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut sockets = Vec::new();
-        for _ in 0..SOCKET_CAP {
-            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let id = budget.acquire(2, 0).unwrap();
-            let socket = Arc::new(Socket {
-                permit: Mutex::new(None), owner: Mutex::new(None),
-                shutdown: Mutex::new(Some(stream.try_clone().unwrap())),
-                transport: Mutex::new(Some(stream)),
-                busy: AtomicBool::new(true), priority: AtomicU8::new(0),
-                generation: AtomicU64::new(0),
-                scope: 0, closed: AtomicBool::new(false), id, node: 0, budget: budget.clone(),
-            });
-            budget.state.lock().unwrap().sockets.last_mut().unwrap().1 = Arc::downgrade(&socket);
-            sockets.push(socket);
-        }
+        let sockets: Vec<_> = (0..SOCKET_CAP).map(|_| test_socket(&budget, &listener, 0, 0, 0)).collect();
         let urgent = budget.acquire(2, 0).unwrap();
         assert!(sockets.last().unwrap().transport.lock().unwrap().is_none());
         assert!(sockets.last().unwrap().closed.load(Ordering::Acquire));
@@ -884,21 +1444,8 @@ mod tests {
     fn newer_generation_preempts_only_its_own_scope() {
         let budget = Arc::new(Budget::default());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut sockets = Vec::new();
-        for index in 0..SOCKET_CAP {
-            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let id = budget.acquire(2, 0).unwrap();
-            let socket = Arc::new(Socket {
-                permit: Mutex::new(None), owner: Mutex::new(None),
-                shutdown: Mutex::new(Some(stream.try_clone().unwrap())),
-                transport: Mutex::new(Some(stream)),
-                busy: AtomicBool::new(true), priority: AtomicU8::new(2),
-                generation: AtomicU64::new(1), scope: if index == 0 { 7 } else { 8 },
-                closed: AtomicBool::new(false), id, node: 0, budget: budget.clone(),
-            });
-            budget.state.lock().unwrap().sockets.last_mut().unwrap().1 = Arc::downgrade(&socket);
-            sockets.push(socket);
-        }
+        let sockets: Vec<_> = (0..SOCKET_CAP).map(|index|
+            test_socket(&budget, &listener, 2, if index == 0 { 7 } else { 8 }, 1)).collect();
         let replacement = scoped_scope(7, || budget.acquire(2, 2)).unwrap();
         assert!(sockets[0].closed.load(Ordering::Acquire));
         assert!(sockets[1..].iter().all(|socket| !socket.closed.load(Ordering::Acquire)));

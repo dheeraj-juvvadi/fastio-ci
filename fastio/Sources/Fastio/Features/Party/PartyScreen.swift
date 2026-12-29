@@ -19,7 +19,11 @@ struct PartyScreen: View {
     private var player: PlayerBridge { PlayerBridge.shared }
     @StateObject private var updates = PartyScreenUpdates.live()
     @Environment(\.selectAppTab) private var selectAppTab
+    @Environment(\.nuvioReturnTab) private var returnTab
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @Environment(\.screenIsActive) private var active
     @State private var code = ""
+    @State private var showAccount = false
     @State private var position = ""
     @State private var selectedMedia: PartyMedia?
     @State private var showsSavedControls = false
@@ -43,27 +47,16 @@ struct PartyScreen: View {
     var body: some View {
         Group {
             if mountsBrowseContent || store.room != nil {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 36) {
-                        if let room = store.room, signedIn {
-                            if store.isCompanion { companionView(room) } else { roomView(room) }
-                        } else {
-                            header
-                            if signedIn { entryView } else { signInView }
-                        }
-                        status
-                    }
-                    .padding(.leading, HeroMetrics.leading)
-                    .padding(.trailing, trailing)
-                    .padding(.top, 44)
-                    .padding(.bottom, 64)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                if Theme.isNuvio { desktopPage }
+                else { regularPage }
             }
         }
         .background(Theme.canvas)
         .artContext(false)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .sheet(isPresented: $showAccount) {
+            AccountScreen().frame(idealWidth: 620, idealHeight: 580)
+        }
         .sheet(item: $selectedMedia) { media in
             if let type = MediaType(rawValue: media.meta_type) {
             StreamListView(item: MediaItem(id: media.meta_id, type: type,
@@ -79,8 +72,80 @@ struct PartyScreen: View {
             AppNavigator.shared.partyInvitation = nil
         }
         .onChange(of: store.room?.id) { _, _ in selectedMedia = nil; position = "" }
-        .onChange(of: auth.state) { _, _ in code = ""; position = ""; selectedMedia = nil }
-        .onChange(of: settings.activeProfileID) { _, _ in code = ""; position = ""; selectedMedia = nil }
+        .onChange(of: auth.state) { _, _ in clearDrafts() }
+        .onChange(of: settings.activeProfileID) { _, _ in clearDrafts() }
+    }
+
+    private func clearDrafts() {
+        code = ""
+        position = ""
+        selectedMedia = nil
+        showAccount = false
+        copied = false
+    }
+
+    private var regularPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 36) {
+                if let room = store.room, signedIn {
+                    if store.isCompanion { companionView(room) } else { roomView(room) }
+                } else {
+                    header
+                    if signedIn { entryView } else { signInView }
+                }
+                status
+            }
+            .padding(.leading, HeroMetrics.leading)
+            .padding(.trailing, trailing)
+            .padding(.top, 44)
+            .padding(.bottom, 64)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var desktopPage: some View {
+        GeometryReader { proxy in
+            let dp = desktopScale ?? NuvioDesktop.scale(width: proxy.size.width, height: proxy.size.height)
+            VStack(spacing: 0) {
+                NuvioFormHeader(title: "Watch party", dp: dp, back: goBack)
+                ScrollView {
+                    if let room = store.room, signedIn {
+                        VStack(alignment: .leading, spacing: 24 * dp) {
+                            if store.isCompanion { companionView(room) } else { roomView(room) }
+                            status
+                        }
+                        .padding(.horizontal, 32 * dp).padding(.vertical, 24 * dp)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        VStack(spacing: 20 * dp) {
+                            if let profile = settings.activeProfile {
+                                HStack(spacing: 8 * dp) {
+                                    NuvioProfileAvatar(profile: profile, size: 52 * dp)
+                                    ForEach(0..<2, id: \.self) { _ in
+                                        Circle().strokeBorder(Theme.ink3, style: StrokeStyle(dash: [4, 4]))
+                                            .frame(width: 52 * dp, height: 52 * dp)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                            }
+                            if signedIn { entryView } else { signInView }
+                            status
+                        }
+                        .frame(maxWidth: 520 * dp)
+                        .padding(.horizontal, 16 * dp).padding(.vertical, 24 * dp)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+        }
+        .nuvioImmersivePage()
+        .onExitCommand(perform: goBack)
+    }
+
+    private func goBack() {
+        guard active, !showAccount, selectedMedia == nil else { return }
+        selectAppTab?(returnTab == .party ? .settings : returnTab)
     }
 
     private var header: some View {
@@ -111,8 +176,7 @@ struct PartyScreen: View {
                 Text("Rooms use your Nuvio account, so friends can find the code you send them.")
                     .jbs(14).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true)
                 PillButton(title: "Open account settings", icon: "person.crop.circle", height: 40) {
-                    AppNavigator.shared.requestedSettings = .privacy
-                    selectAppTab?(.settings)
+                    showAccount = true
                 }
             }
         }
@@ -122,7 +186,7 @@ struct PartyScreen: View {
     // MARK: Entry
 
     @ViewBuilder private var entryView: some View {
-        AnyLayout(width < 860 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
+        AnyLayout(Theme.isNuvio || width < 860 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
                   : AnyLayout(HStackLayout(alignment: .top, spacing: 20))) {
             joinPanel
             createPanel

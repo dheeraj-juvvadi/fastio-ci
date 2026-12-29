@@ -56,16 +56,17 @@ extension EnvironmentValues {
 struct SettingsSection<Content: View>: View {
     let title: String
     var caption: String? = nil
+    var flushHeading = false
     @ViewBuilder var content: () -> Content
     @Environment(\.settingsLedger) private var ledger
     var body: some View {
-        VStack(alignment: .leading, spacing: ledger == nil ? 10 : 5) {
+        VStack(alignment: .leading, spacing: Theme.isNuvio ? 12 : ledger == nil ? 10 : 5) {
             if !title.isEmpty {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .firstTextBaseline, spacing: 10) { heading }
                     VStack(alignment: .leading, spacing: 4) { heading }
                 }
-                .padding(.leading, ledger == nil ? 4 : 0)
+                .padding(.leading, Theme.isNuvio ? (flushHeading ? 0 : 24) : ledger == nil ? 4 : 0)
             }
             content()
         }
@@ -74,11 +75,13 @@ struct SettingsSection<Content: View>: View {
     }
 
     @ViewBuilder private var heading: some View {
-        Text(title.asTitle)
-            .font(.system(size: ledger == nil ? 16 : 15, weight: .semibold)).foregroundStyle(Theme.ink)
+        Text(Theme.isNuvio ? NuvioText.string(title) : title.asTitle)
+            .font(Theme.isNuvio ? NuvioDesktop.font(12, .bold) : .system(size: ledger == nil ? 16 : 15, weight: .semibold))
+            .tracking(Theme.isNuvio ? 0.864 : 0)
+            .foregroundStyle(Theme.isNuvio ? Theme.ink3 : Theme.ink)
             .accessibilityAddTraits(.isHeader)
         if let caption {
-            Text(caption).jbs(13).foregroundStyle(Theme.ink2)
+            Text(NuvioText.string(caption)).jbs(13).foregroundStyle(Theme.ink2)
         }
     }
 }
@@ -95,7 +98,9 @@ struct SettingsGroup<Content: View>: View {
                     row.frame(maxWidth: .infinity, alignment: .leading)
                         .overlay(alignment: .top) {
                             if index > 0 || ledger != nil {
-                                Rectangle().fill(SettingsLedgerStyle.line).frame(height: 1).padding(.leading, ledger == nil ? 20 : 0)
+                                Rectangle().fill(Theme.isNuvio ? Theme.line : SettingsLedgerStyle.line)
+                                    .frame(height: Theme.isNuvio ? 0.5 : 1)
+                                    .padding(.leading, Theme.isNuvio ? 78 : ledger == nil ? 20 : 0)
                                     .allowsHitTesting(false)
                             }
                         }
@@ -106,7 +111,7 @@ struct SettingsGroup<Content: View>: View {
         .modifier(SettingsGroupShape(rounded: ledger == nil))
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(SettingsButtonMaterial())
-        .tint(ledger == nil ? Theme.ink : .white)
+        .tint(Theme.isNuvio ? Theme.accent : ledger == nil ? Theme.ink : .white)
         .toggleStyle(SettingsToggleStyle())
     }
 }
@@ -114,7 +119,10 @@ struct SettingsGroup<Content: View>: View {
 private struct SettingsGroupShape: ViewModifier {
     var rounded: Bool
     func body(content: Content) -> some View {
-        if rounded { content.clipShape(.rect(cornerRadius: 16)) }
+        if rounded && Theme.isNuvio {
+            content.clipShape(.rect(cornerRadius: 24))
+                .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(Theme.line, lineWidth: 0.5).allowsHitTesting(false) }
+        } else if rounded { content.clipShape(.rect(cornerRadius: 16)) }
         else { content }
     }
 }
@@ -122,7 +130,7 @@ private struct SettingsGroupShape: ViewModifier {
 struct SettingsButtonMaterial: ViewModifier {
     @Environment(\.settingsLedger) private var ledger
     func body(content: Content) -> some View {
-        if ledger == nil { content.buttonStyle(.glass) }
+        if ledger == nil && !Theme.isNuvio { content.buttonStyle(.glass) }
         else { content.buttonStyle(.bordered) }
     }
 }
@@ -133,7 +141,7 @@ struct SettingsDivider: View {
 
 struct SettingsChevron: View {
     var body: some View {
-        Image(systemName: "chevron.right")
+        Image(systemName: Theme.isNuvio ? "chevron.forward" : "chevron.right")
             .font(FFont.caption.weight(.semibold))
             .foregroundStyle(Theme.ink3)
     }
@@ -174,20 +182,26 @@ private struct SettingsRowLabel: View {
     }
 
     private var originalLabel: some View {
-        HStack(spacing: 12) {
-            if let systemImage {
+        HStack(spacing: Theme.isNuvio ? 16 : 12) {
+            if let systemImage, Theme.isNuvio {
+                ServiceNavigationGlyph(name: systemImage, size: 24).accessibilityHidden(true)
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 42, height: 42)
+                    .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            } else if let systemImage {
                 Image(systemName: systemImage).font(FFont.body)
                     .foregroundStyle(Theme.ink2)
                     .frame(width: 32, height: 32).fGlass(Circle(), style: .flat)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(title).jbs(14, .semibold)
+                    Text(NuvioText.string(title)).jbs(Theme.isNuvio ? 15 : 14, Theme.isNuvio ? .regular : .semibold)
                         .foregroundStyle(enabled ? Theme.ink : Theme.ink2)
                     if let badge { SettingsBadge(text: badge) }
                 }
                 if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle).jbs(13).foregroundStyle(Theme.ink2)
+                    Text(NuvioText.string(subtitle)).jbs(Theme.isNuvio ? 14 : 13)
+                        .foregroundStyle(Theme.isNuvio ? Theme.ink3.opacity(0.92) : Theme.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
                 }
@@ -198,6 +212,7 @@ private struct SettingsRowLabel: View {
 }
 
 private struct SettingsRowLayout<Label: View, Control: View>: View {
+    var isSwitch = false
     @ViewBuilder var label: () -> Label
     @ViewBuilder var control: () -> Control
     @Environment(\.settingsControlInsets) private var hasOuterInsets
@@ -206,7 +221,7 @@ private struct SettingsRowLayout<Label: View, Control: View>: View {
 
     var body: some View {
         Group {
-            if ledger != nil && width >= 450 {
+            if (ledger != nil || Theme.isNuvio) && width >= 450 {
                 HStack(spacing: 12) {
                     label().frame(maxWidth: .infinity, alignment: .leading)
                     control().layoutPriority(1)
@@ -224,8 +239,9 @@ private struct SettingsRowLayout<Label: View, Control: View>: View {
                 }
             }
         }
+        .frame(minHeight: Theme.isNuvio && isSwitch ? 48 : nil)
         .padding(.horizontal, ledger != nil || hasOuterInsets ? 0 : 20)
-        .padding(.vertical, ledger != nil ? 5 : hasOuterInsets ? 0 : 10)
+        .padding(.vertical, ledger != nil ? 5 : hasOuterInsets ? 0 : Theme.isNuvio ? 16 : 10)
         .frame(minHeight: ledger != nil ? 44 : hasOuterInsets ? 36 : 52)
     }
 }
@@ -295,7 +311,7 @@ struct SettingsNavigationRow<Trailing: View>: View {
             } control: {
                 HStack(spacing: 8) {
                     trailing()
-                    if showsChevron { SettingsChevron() }
+                    if showsChevron && !Theme.isNuvio { SettingsChevron() }
                 }
             }
             .contentShape(RoundedRectangle(cornerRadius: 12))
@@ -341,11 +357,15 @@ struct SettingsToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 16) {
             if showsLabel { configuration.label }
-            Toggle(isOn: configuration.$isOn) { configuration.label }
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .tint(ledger == nil ? Theme.lamp : .white)
-                .controlSize(ledger == nil ? .regular : .small)
+            if Theme.isNuvio {
+                NuvioToggle(enabled: configuration.$isOn)
+            } else {
+                Toggle(isOn: configuration.$isOn) { configuration.label }
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(ledger == nil ? Theme.lamp : .white)
+                    .controlSize(ledger == nil ? .regular : .small)
+            }
         }
     }
 }
@@ -359,13 +379,28 @@ struct SettingsSwitchRow: View {
     @Environment(\.settingsLedger) private var ledger
     @Environment(\.settingsEditChapter) private var chapter
     var body: some View {
-        SettingsRowLayout {
-            SettingsRowLabel(title: title, subtitle: subtitle, enabled: enabled, badge: badge)
-        } control: {
-            Toggle(title, isOn: ledgerBinding(isOn, title, chapter, ledger)).labelsHidden().toggleStyle(SettingsToggleStyle(showsLabel: false))
-                .disabled(!enabled).fixedSize().accessibilityLabel(title)
+        if Theme.isNuvio {
+            Button { isOn.wrappedValue.toggle() } label: {
+                SettingsRowLayout(isSwitch: true) {
+                    SettingsRowLabel(title: title, subtitle: subtitle, enabled: enabled, badge: badge)
+                } control: {
+                    NuvioSwitchFace(isOn: isOn.wrappedValue)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!enabled)
+            .accessibilityRepresentation { Toggle(title, isOn: isOn).toggleStyle(.switch) }
+            .modifier(SettingsRowHighlight(title: title))
+        } else {
+            SettingsRowLayout {
+                SettingsRowLabel(title: title, subtitle: subtitle, enabled: enabled, badge: badge)
+            } control: {
+                Toggle(title, isOn: ledgerBinding(isOn, title, chapter, ledger)).labelsHidden().toggleStyle(SettingsToggleStyle(showsLabel: false))
+                    .disabled(!enabled).fixedSize().accessibilityLabel(title)
+            }
+            .modifier(SettingsRowHighlight(title: title))
         }
-        .modifier(SettingsRowHighlight(title: title))
     }
 }
 
@@ -380,7 +415,27 @@ struct SettingsSliderRow: View {
     let valueText: (Double) -> String
     @Environment(\.settingsLedger) private var ledger
     @Environment(\.settingsEditChapter) private var chapter
-    var body: some View {
+    @Environment(\.settingsControlInsets) private var outerInsets
+    @ViewBuilder var body: some View {
+        if Theme.isNuvio && ledger == nil {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    SettingsRowLabel(title: title, subtitle: subtitle, enabled: enabled, badge: badge)
+                    Text(valueText(value.wrappedValue))
+                        .font(NuvioDesktop.font(15, .semibold)).monospacedDigit()
+                        .foregroundStyle(Theme.accent).fixedSize(horizontal: true, vertical: false)
+                }
+                SettingsSlider(value: value, range: range, step: step)
+                    .accessibilityLabel(NuvioText.string(title))
+                    .accessibilityValue(valueText(value.wrappedValue))
+            }
+            .padding(.horizontal, outerInsets ? 0 : 20).padding(.vertical, outerInsets ? 0 : 16)
+            .disabled(!enabled).opacity(enabled ? 1 : 0.55)
+            .modifier(SettingsRowHighlight(title: title))
+        } else { original }
+    }
+
+    private var original: some View {
         SettingsRowLayout {
             SettingsRowLabel(title: title, subtitle: subtitle, enabled: enabled, badge: badge)
         } control: {
@@ -415,23 +470,27 @@ private struct SettingsSlider: View {
     }
     var body: some View {
         GeometryReader { geometry in
-            let trackWidth = max(1, geometry.size.width - 16)
+            let knob: CGFloat = Theme.isNuvio ? 20 : 16
+            let thickness: CGFloat = Theme.isNuvio ? 4 : 6
+            let trackWidth = max(1, geometry.size.width - knob)
             ZStack(alignment: .leading) {
-                Capsule().fill(Theme.fill2).frame(height: 6)
-                Capsule().fill(Theme.ink2).frame(width: trackWidth * fraction + 8, height: 6)
-                Circle().fill(Theme.ink).frame(width: 16, height: 16)
+                Capsule().fill(Theme.isNuvio ? Theme.ink.opacity(0.18) : Theme.fill2).frame(height: thickness)
+                Capsule().fill(Theme.isNuvio ? Theme.accent : Theme.ink2)
+                    .frame(width: trackWidth * fraction + knob / 2, height: thickness)
+                Circle().fill(Theme.isNuvio ? Theme.accent : Theme.ink)
+                    .frame(width: knob, height: knob)
+                    .fFocusRing(Circle(), isFocused: focused)
                     .offset(x: trackWidth * fraction)
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { gesture in
-                let position = min(1, max(0, (gesture.location.x - 8) / trackWidth))
+                let position = min(1, max(0, (gesture.location.x - knob / 2) / trackWidth))
                 update(range.lowerBound + position * (range.upperBound - range.lowerBound))
             })
         }
         .frame(height: 32)
         .focusable().focused($focused).focusEffectDisabled()
-        .fFocusRing(Capsule(), isFocused: focused)
         .onHover { hovering = $0 }.opacity(hovering ? 0.85 : 1)
         .onMoveCommand { direction in
             if direction == .right || direction == .up { update(value.wrappedValue + step) }
@@ -557,7 +616,7 @@ struct SettingsControlGroup<Content: View>: View {
     var body: some View {
         SettingsGroup {
             ForEach(subviews: content()) { row in
-                row.padding(.horizontal, ledger == nil ? 20 : 0).padding(.vertical, ledger == nil ? 9 : 0)
+                row.padding(.horizontal, ledger == nil ? 20 : 0).padding(.vertical, Theme.isNuvio ? 16 : ledger == nil ? 9 : 0)
                     .frame(minHeight: ledger == nil ? 50 : 44)
             }
         }
@@ -625,7 +684,7 @@ struct SettingsPreferenceField: View {
         // A short label sits beside its field; a long one goes above it.
         let layout = title.count <= 28 ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
         layout {
-            Text(title).jbs(14, .semibold).foregroundStyle(Theme.ink)
+            Text(NuvioText.string(title)).jbs(14, .semibold).foregroundStyle(Theme.ink)
                 .frame(maxWidth: title.count <= 28 ? .infinity : nil, alignment: .leading)
             Group {
                 if secure { SecureField("", text: text) }
@@ -658,8 +717,8 @@ struct SettingsChipRow<Value: Hashable>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).jbs(14, .semibold).foregroundStyle(Theme.ink)
-                if let subtitle { Text(subtitle).jbs(13).foregroundStyle(Theme.ink2) }
+                Text(NuvioText.string(title)).jbs(14, .semibold).foregroundStyle(Theme.ink)
+                if let subtitle { Text(NuvioText.string(subtitle)).jbs(13).foregroundStyle(Theme.ink2) }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) { chips }
@@ -671,7 +730,22 @@ struct SettingsChipRow<Value: Hashable>: View {
 
     private var chips: some View {
         ForEach(options, id: \.0) { value, label in
-            FilterPill(title: label, isOn: isOn(value)) { toggle(value) }
+            if Theme.isNuvio {
+                let selected = isOn(value)
+                Button { toggle(value) } label: {
+                    Text(NuvioText.string(label)).font(NuvioDesktop.font(14, .semibold))
+                        .foregroundStyle(selected ? Theme.ink : Theme.ink3)
+                        .padding(.horizontal, 12).frame(minHeight: 32)
+                        .background(Theme.accent.opacity(selected ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(selected ? Theme.accent : Color(hex: "49454F"), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+            } else {
+                FilterPill(title: label, isOn: isOn(value)) { toggle(value) }
+            }
         }
     }
 }
@@ -700,7 +774,12 @@ struct SettingsValueRow: View {
     var badge: String? = nil
     var action: (() -> Void)? = nil
     @ViewBuilder var body: some View {
-        if let action {
+        if let action, Theme.isNuvio {
+            SettingsNavigationRow(title: title, subtitle: value, showsChevron: false,
+                                  enabled: enabled, badge: badge, action: action)
+                .accessibilityValue(value)
+                .help(subtitle ?? value)
+        } else if let action {
             SettingsNavigationRow(title: title, subtitle: subtitle, showsChevron: false,
                                   enabled: enabled, badge: badge,
                                   trailing: { valueText }, action: action)
@@ -724,7 +803,7 @@ struct SettingsInfoRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: symbol).foregroundStyle(Theme.ink3)
-            Text(text).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true)
+            Text(NuvioText.string(text)).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .font(FFont.caption).padding(20)

@@ -1,13 +1,13 @@
 import Foundation
 import Combine
 
-struct CollectionSourcePage {
+struct CollectionSourcePage: Sendable {
     var items: [MediaItem]
     var next: Int?
 }
 
 @MainActor final class CollectionSourceLoader: ObservableObject {
-    typealias Fetch = (CollectionSourceDefinition, Int) async throws -> CollectionSourcePage
+    typealias Fetch = @MainActor (CollectionSourceDefinition, Int) async throws -> CollectionSourcePage
     @Published private(set) var items: [MediaItem] = []
     @Published private(set) var loading = false
     @Published private(set) var error: String?
@@ -19,7 +19,7 @@ struct CollectionSourcePage {
     init(fetch: @escaping Fetch = CollectionSourceResolver.fetch) { self.fetch = fetch }
     func reset() { generation = UUID(); items = []; next = 0; duplicatePages = 0; hasMore = true; loading = false; error = nil }
     func load(_ source: CollectionSourceDefinition) async {
-        guard !loading, hasMore else { return }
+        guard !Task.isCancelled, !loading, hasMore else { return }
         let run = generation
         loading = true; error = nil
         defer { if generation == run { loading = false } }
@@ -174,10 +174,11 @@ struct CollectionTMDBItem: Decodable {
     }
     func reset() { generation = UUID(); loaders.forEach { $0.reset() }; items = []; loading = false; error = nil; hasMore = true }
     func load() async {
-        guard !loading, hasMore else { return }
+        guard !Task.isCancelled, !loading, hasMore else { return }
         let run = generation; loading = true
         defer { if generation == run { loading = false } }
         for (index, loader) in loaders.enumerated() where loader.hasMore {
+            guard generation == run, !Task.isCancelled else { return }
             await loader.load(sources[index])
             guard generation == run, !Task.isCancelled else { return }
             items = Self.merge(loaders.map(\.items))

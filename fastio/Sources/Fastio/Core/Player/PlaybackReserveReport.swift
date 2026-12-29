@@ -2,7 +2,7 @@ import Foundation
 
 /// The demuxer's contiguous seconds available to the active decoder. A missing
 /// reading and a measured empty buffer have different meanings to the helper.
-struct PlaybackReserveReport {
+struct PlaybackReserveReport: Sendable {
     private(set) var seconds: Double?
     private(set) var seeking = false
     // Separate from the heartbeat. An increasing reserve over at least half
@@ -13,6 +13,41 @@ struct PlaybackReserveReport {
         now < growingUntil
     }
     private var lastSent = -Double.infinity
+    private var lastAlert: (time: Double, threshold: Double)?
+
+    // Match nvp's inclusive decoder thresholds and strict preview cutoffs.
+    // A single large drop reports only the most urgent new level.
+    private static func alertThreshold(_ seconds: Double) -> Double {
+        if seconds <= 0.5 { return 0.5 }  // decoder starvation
+        if seconds < 0.75 { return 0.75 } // minimum player reserve for previews
+        if seconds <= 3 { return 3 }      // assist the decoder
+        if seconds < 4 { return 4 }       // suspend optional network previews
+        if seconds < 6 { return 6 }       // falling reserve
+        return .infinity
+    }
+
+    /// True only on a downward crossing while playing. Require both a real
+    /// refill and half a second before repeating an alert at the same level.
+    /// A more urgent crossing never waits for the debounce or the heartbeat.
+    mutating func observe(_ value: Double?, playing: Bool,
+                          now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let previous = seconds
+        observe(value, now: now)
+        guard playing, let seconds, let previous else {
+            lastAlert = nil
+            return false
+        }
+        if let prior = lastAlert, max(seconds, previous) >= prior.threshold + 0.5, now - prior.time >= 0.5 {
+            lastAlert = nil
+        }
+        guard seconds < previous else { return false }
+        let threshold = Self.alertThreshold(seconds)
+        guard threshold < Self.alertThreshold(previous), threshold < (lastAlert?.threshold ?? .infinity) else {
+            return false
+        }
+        lastAlert = (now, threshold)
+        return true
+    }
 
     mutating func observe(_ value: Double?, now: Double = ProcessInfo.processInfo.systemUptime) {
         seconds = value.flatMap { !seeking && $0.isFinite && $0 >= 0 ? $0 : nil }
@@ -32,7 +67,12 @@ struct PlaybackReserveReport {
     }
 
     mutating func seek(_ active: Bool) {
-        if seeking != active { seconds = nil; baseline = nil; growingUntil = -.infinity }
+        if seeking != active {
+            seconds = nil
+            baseline = nil
+            growingUntil = -.infinity
+            lastAlert = nil
+        }
         seeking = active
     }
 

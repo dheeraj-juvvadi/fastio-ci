@@ -203,7 +203,7 @@ struct HomeSpotlightCard: View {
         .animation(reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.24), value: hovering)
         .contentShape(shape)
         .onTapGesture { select(item, action: open) }
-        .onHover { inside in
+        .onHomeHover { inside in
             if hovering != inside { hovering = inside }
             if active { interaction.hover(inside, item: item) }
         }

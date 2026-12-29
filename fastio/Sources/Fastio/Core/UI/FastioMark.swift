@@ -1,65 +1,47 @@
 import SwiftUI
 
+/// The in-app silhouette of Ember. Leave the painted tile and sparks to macOS.
 struct FastioMark: View {
-    var size: CGFloat = 30
+    let size: CGFloat
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        Canvas { context, canvasSize in
-            let extent = 17.32 * 1.06
-            let minimumY = -4.6 - (extent - 14.6) / 2
-            let scale = min(canvasSize.width, canvasSize.height) / CGFloat(extent)
-            let leftFace = polygon(
-                [(0, 10, 0), (10, 10, 0), (10, 10, 4.6), (0, 10, 4.6)],
-                scale: scale, minimumY: minimumY, extent: extent
-            )
-            let rightFace = polygon(
-                [(10, 0, 0), (10, 10, 0), (10, 10, 4.6), (10, 0, 4.6)],
-                scale: scale, minimumY: minimumY, extent: extent
-            )
-            let opening = polygon(
-                [(2.6, 2.6, 4.6), (7.4, 2.6, 4.6), (7.4, 7.4, 4.6), (2.6, 7.4, 4.6)],
-                scale: scale, minimumY: minimumY, extent: extent
-            )
-            var topFace = polygon(
-                [(0, 0, 4.6), (10, 0, 4.6), (10, 10, 4.6), (0, 10, 4.6)],
-                scale: scale, minimumY: minimumY, extent: extent
-            )
-            topFace.addPath(opening)
-            context.fill(leftFace, with: .color(Theme.ink2))
-            context.fill(rightFace, with: .color(Theme.ink3))
-            context.fill(topFace, with: .color(Theme.ink), style: FillStyle(eoFill: true))
-            var lampContext = context
-            lampContext.clip(to: opening)
-            lampContext.fill(opening, with: .color(Theme.lamp))
-            lampContext.fill(
-                polygon([(2.6, 2.6, 4.6), (2.6, 7.4, 4.6), (2.6, 7.4, 0), (2.6, 2.6, 0)],
-                        scale: scale, minimumY: minimumY, extent: extent),
-                with: .color(Color(hex: "B8341E"))
-            )
-            lampContext.fill(
-                polygon([(2.6, 2.6, 4.6), (7.4, 2.6, 4.6), (7.4, 2.6, 0), (2.6, 2.6, 0)],
-                        scale: scale, minimumY: minimumY, extent: extent),
-                with: .color(Color(hex: "E8452B"))
-            )
-        }
-        .frame(width: size, height: size)
-        .accessibilityLabel("fastio")
-        .accessibilityAddTraits(.isImage)
+        EmberGlyph()
+            .fill(Theme.ink.opacity(contrast == .increased ? 1 : 0.8))
+            .frame(width: size, height: size)
+            .allowsHitTesting(false)
+            .accessibilityLabel("fastio")
+            .accessibilityAddTraits(.isImage)
     }
+}
 
-    private func polygon(
-        _ vertices: [(Double, Double, Double)], scale: CGFloat,
-        minimumY: Double, extent: Double
-    ) -> Path {
-        Path { path in
-            for (index, vertex) in vertices.enumerated() {
-                let point = CGPoint(
-                    x: CGFloat((vertex.0 - vertex.1) * 0.8660254 + extent / 2) * scale,
-                    y: CGFloat((vertex.0 + vertex.1) * 0.5 - vertex.2 - minimumY) * scale
-                )
-                if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-            }
-            path.closeSubpath()
-        }
+/// A single outline with a wider fork for small sizes. Draw in a 100-unit square.
+struct EmberGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        let scale = min(rect.width, rect.height) / 100
+        guard scale > 0 else { return Path() }
+
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: 91))
+        path.addLine(to: CGPoint(x: 22, y: 43))
+        path.addCurve(to: CGPoint(x: 77, y: 9),
+                      control1: CGPoint(x: 32, y: 21), control2: CGPoint(x: 55, y: 9))
+        path.addQuadCurve(to: CGPoint(x: 99, y: 15), control: CGPoint(x: 91, y: 9))
+        path.addQuadCurve(to: CGPoint(x: 99, y: 17), control: CGPoint(x: 100.5, y: 16))
+        path.addCurve(to: CGPoint(x: 69, y: 29),
+                      control1: CGPoint(x: 91, y: 26), control2: CGPoint(x: 81, y: 27))
+        path.addCurve(to: CGPoint(x: 47, y: 45),
+                      control1: CGPoint(x: 57, y: 31), control2: CGPoint(x: 50, y: 36))
+        path.addQuadCurve(to: CGPoint(x: 49, y: 46), control: CGPoint(x: 46.5, y: 46.5))
+        path.addLine(to: CGPoint(x: 87.5, y: 38))
+        path.addCurve(to: CGPoint(x: 44, y: 65),
+                      control1: CGPoint(x: 78, y: 57), control2: CGPoint(x: 61, y: 61))
+        path.addQuadCurve(to: CGPoint(x: 35, y: 69), control: CGPoint(x: 39, y: 66))
+        path.addLine(to: CGPoint(x: 14, y: 87.5))
+        path.addLine(to: CGPoint(x: 21, y: 72))
+        path.closeSubpath()
+
+        let origin = CGAffineTransform(translationX: rect.midX - 50 * scale, y: rect.midY - 50 * scale)
+        return path.applying(origin.scaledBy(x: scale, y: scale))
     }
 }

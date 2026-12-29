@@ -1,15 +1,21 @@
 //! Live media connection slots shared with Fastio's download queue. Kernel
 //! locks disappear when either process exits, including after a crash.
+use crate::transport::Priority;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 // Match the interruption grace in MediaConnectionSlot.swift.
 const RETIREMENT_GRACE: Duration = Duration::from_millis(90);
+const SLOTS: [&str; 4] = ["slot-0", "slot-1", "slot-2", "slot-3"];
+const FOREGROUND_POLL: Duration = Duration::from_millis(1);
+const BACKGROUND_POLL: Duration = Duration::from_millis(40);
+const SLOT_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub fn directory() -> Option<PathBuf> { std::env::var_os("NVP_TRANSFER_SLOT_DIR").map(PathBuf::from) }
 
@@ -19,32 +25,57 @@ fn open_lock(root: &Path, name: &str) -> io::Result<File> {
 }
 
 fn try_lock(file: &File, mode: libc::c_int) -> io::Result<bool> {
-    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 { return Ok(true); }
-    let err = io::Error::last_os_error();
-    if err.kind() == io::ErrorKind::WouldBlock { Ok(false) } else { Err(err) }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 { return Ok(true); }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(err),
+        }
+    }
 }
 
-pub fn acquire(foreground: bool, cancelled: impl Fn() -> bool) -> io::Result<Option<File>> {
+pub(crate) fn acquire(priority: Priority, cancelled: impl Fn() -> bool) -> io::Result<Option<File>> {
+    if cancelled() { return Err(cancelled_error()); }
     let Some(root) = directory() else { return Ok(None) };
-    acquire_in(&root, foreground, cancelled).map(Some)
+    acquire_for(&root, priority, cancelled).map(Some)
+}
+
+fn acquire_for(root: &Path, priority: Priority, cancelled: impl Fn() -> bool) -> io::Result<File> {
+    priority.admit(|level, changed| acquire_in(root, level >= 2, || cancelled() || changed()))
 }
 
 /// Keep the shared lock briefly after a local abort. A peer can continue to
 /// count a request while it discovers the close and unwinds its handler.
 pub fn retire_interrupted(lease: File) {
-    type Retirement = (Instant, File);
+    retire_in(lease, directory().map(|root| Queue::for_directory(&root)));
+}
+
+fn retire_in(lease: File, queue: Option<Arc<Queue>>) {
+    type Retirement = (Instant, File, Option<Arc<Queue>>);
+    fn finish((until, lease, queue): Retirement) {
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        drop(lease);
+        if let Some(queue) = queue {
+            let mut line = queue.line.lock().expect("transfer queue");
+            line.retiring -= 1;
+            queue.changed.notify_all();
+        }
+    }
+
     static RETIREMENTS: OnceLock<Option<mpsc::Sender<Retirement>>> = OnceLock::new();
-    let retirement = (Instant::now() + RETIREMENT_GRACE, lease);
+    if let Some(queue) = &queue {
+        queue.line.lock().expect("transfer queue").retiring += 1;
+    }
+    let retirement = (Instant::now() + RETIREMENT_GRACE, lease, queue);
     let worker = RETIREMENTS.get_or_init(|| {
         let (send, receive) = mpsc::channel::<Retirement>();
         std::thread::Builder::new().name("media-slot-retirement".into()).spawn(move || {
-            while let Ok((until, lease)) = receive.recv() {
-                std::thread::sleep(until.saturating_duration_since(Instant::now()));
-                drop(lease);
-            }
+            while let Ok(retirement) = receive.recv() { finish(retirement); }
         }).ok().map(|_| send)
     });
-    let (until, _lease) = if let Some(worker) = worker {
+    let retirement = if let Some(worker) = worker {
         match worker.send(retirement) {
             Ok(()) => return,
             Err(error) => error.0,
@@ -52,24 +83,33 @@ pub fn retire_interrupted(lease: File) {
     } else {
         retirement
     };
-    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    finish(retirement);
 }
 
 /// Advisory only: leave at least one slot for a new foreground demand. The
 /// socket itself still obtains its own kernel lease at connect time.
 pub fn room_for_assist() -> bool {
-    directory().is_none_or(|root| spare_slots(&root) >= 2)
+    directory().is_none_or(|root| room_in(&root))
 }
 
-fn spare_slots(root: &Path) -> usize {
-    (0..4).filter(|index| {
-        open_lock(root, &format!("slot-{index}")).is_ok_and(|file|
+fn room_in(root: &Path) -> bool {
+    let Ok(waiter) = open_lock(root, "playback-waiting") else { return false; };
+    matches!(try_lock(&waiter, libc::LOCK_SH), Ok(true)) && available_slots(root).nth(1).is_some()
+}
+
+fn available_slots(root: &Path) -> impl Iterator<Item = &'static str> + '_ {
+    SLOTS.into_iter().filter(|name| {
+        open_lock(root, name).is_ok_and(|file|
             matches!(try_lock(&file, libc::LOCK_EX), Ok(true)))
-    }).count()
+    })
 }
 
-fn request_download_yield(root: &Path) -> io::Result<bool> {
-    for index in (0..4).rev() {
+#[cfg(test)]
+fn spare_slots(root: &Path) -> usize { available_slots(root).count() }
+
+fn request_download_yield(root: &Path, signalled: u8) -> io::Result<Option<usize>> {
+    for index in (0..SLOTS.len()).rev() {
+        if signalled & (1 << index) != 0 { continue; }
         let signal = match OpenOptions::new().read(true).write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root.join(format!("preempt-{index}"))) {
             Ok(signal) => signal,
@@ -80,39 +120,142 @@ fn request_download_yield(root: &Path) -> io::Result<bool> {
         if !try_lock(&signal, libc::LOCK_EX)? {
             signal.write_all_at(&[1], 0)?;
             eprintln!("nvp: requesting download yield slot={index}");
-            return Ok(true);
+            return Ok(Some(index));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+// Only the first local waiter probes the kernel. Keep Swift's exclusive
+// playback-waiting marker across handoffs so a download cannot slip between
+// two foreground ranges. FIFO within each class also prevents barging.
+#[derive(Default)]
+struct Line {
+    next: u64,
+    pending: VecDeque<(u64, bool)>,
+    playback: Option<File>,
+    retiring: usize,
+}
+
+#[derive(Default)]
+struct Queue {
+    line: Mutex<Line>,
+    changed: Condvar,
+}
+
+impl Queue {
+    fn for_directory(root: &Path) -> Arc<Self> {
+        static QUEUES: OnceLock<Mutex<HashMap<PathBuf, Weak<Queue>>>> = OnceLock::new();
+        let mut queues = QUEUES.get_or_init(Mutex::default).lock().expect("transfer queues");
+        if let Some(queue) = queues.get(root).and_then(Weak::upgrade) { return queue; }
+        queues.retain(|_, queue| queue.strong_count() != 0);
+        let queue = Arc::new(Self::default());
+        queues.insert(root.to_owned(), Arc::downgrade(&queue));
+        queue
+    }
+
+    fn join(&self, foreground: bool) -> Ticket<'_> {
+        let mut line = self.line.lock().expect("transfer queue");
+        line.next += 1;
+        let id = line.next;
+        let index = if foreground {
+            line.pending.iter().position(|&(_, fg)| !fg).unwrap_or(line.pending.len())
+        } else { line.pending.len() };
+        line.pending.insert(index, (id, foreground));
+        Ticket { queue: self, id }
+    }
+}
+
+struct Ticket<'a> {
+    queue: &'a Queue,
+    id: u64,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut line = self.queue.line.lock().expect("transfer queue");
+        line.pending.retain(|&(id, _)| id != self.id);
+        if !matches!(line.pending.front(), Some((_, true))) { line.playback = None; }
+        self.queue.changed.notify_all();
+    }
+}
+
+// Keep descriptors for occupied slots across polls. An unlocked descriptor
+// never reserves a slot. Only the returned File owns a lease after this call.
+#[derive(Default)]
+struct Scan {
+    files: [Option<File>; SLOTS.len()],
+    signalled: u8,
+    retry_yield: Option<Instant>,
+}
+
+impl Scan {
+    fn try_acquire(&mut self, root: &Path, foreground: bool, line: &mut Line) -> io::Result<Option<File>> {
+        let _background_guard;
+        if line.playback.is_none() {
+            let marker = open_lock(root, "playback-waiting")?;
+            if !try_lock(&marker, if foreground { libc::LOCK_EX } else { libc::LOCK_SH })? {
+                return Ok(None);
+            }
+            if foreground { line.playback = Some(marker); } else { _background_guard = marker; }
+        }
+        let mut candidate = None;
+        for (entry, name) in self.files.iter_mut().zip(SLOTS) {
+            if entry.is_none() { *entry = Some(open_lock(root, name)?); }
+            if try_lock(entry.as_ref().unwrap(), libc::LOCK_EX)? {
+                let slot = entry.take().unwrap();
+                if foreground { return Ok(Some(slot)); }
+                // Recheck headroom at admission, even if an earlier advisory
+                // check raced with a download. Leave the last lease free.
+                if candidate.is_some() { return Ok(candidate); }
+                candidate = Some(slot);
+            }
+        }
+        // A locally interrupted socket will release its lease after the
+        // same grace as a download. Don't interrupt both for a single seek.
+        if foreground && line.retiring == 0 && self.retry_yield.is_none_or(|at| Instant::now() >= at) {
+            // Normally only one download yields. If its watcher has stalled
+            // well past the retirement grace, another can make progress.
+            if let Some(index) = request_download_yield(root, self.signalled)? {
+                self.signalled |= 1 << index;
+                self.retry_yield = Some(Instant::now() + Duration::from_millis(250));
+            } else {
+                self.retry_yield = Some(Instant::now() + Duration::from_millis(10));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "media connection cancelled")
 }
 
 fn acquire_in(root: &Path, foreground: bool, cancelled: impl Fn() -> bool) -> io::Result<File> {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let waiter = open_lock(root, "playback-waiting")?;
-    let mut owns_waiter = false;
-    let mut requested_yield = false;
+    let deadline = Instant::now() + SLOT_TIMEOUT;
+    let queue = Queue::for_directory(root);
+    let ticket = queue.join(foreground);
+    let mut scan = Scan::default();
     loop {
-        if cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, "media connection cancelled")); }
-        if owns_waiter || try_lock(&waiter, libc::LOCK_SH)? {
-            for index in 0..4 {
-                let file = open_lock(root, &format!("slot-{index}"))?;
-                if try_lock(&file, libc::LOCK_EX)? { return Ok(file); }
-            }
-            if !owns_waiter {
-                // Release the shared lock before competing for the sole
-                // foreground waiter, which can request one download yield.
-                if unsafe { libc::flock(waiter.as_raw_fd(), libc::LOCK_UN) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                owns_waiter = foreground && try_lock(&waiter, libc::LOCK_EX)?;
-                if owns_waiter { continue; }
-            }
-            if owns_waiter && !requested_yield {
-                requested_yield = request_download_yield(root)?;
+        if cancelled() { return Err(cancelled_error()); }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "shared media slots busy"));
+        }
+        let mut line = queue.line.lock().expect("transfer queue");
+        let first = line.pending.front() == Some(&(ticket.id, foreground));
+        if first {
+            if let Some(lease) = scan.try_acquire(root, foreground, &mut line)? {
+                drop(line);
+                return if cancelled() { Err(cancelled_error()) } else { Ok(lease) };
             }
         }
-        if Instant::now() >= deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "shared media slots busy")); }
-        std::thread::sleep(Duration::from_millis(if requested_yield { 5 } else if foreground { 10 } else { 40 }));
+        // A local handoff wakes immediately. Kernel locks held by other
+        // processes have no condvar, so only the head polls at high priority.
+        let poll = if !first || !foreground { BACKGROUND_POLL }
+            else if remaining > SLOT_TIMEOUT - Duration::from_millis(250) { FOREGROUND_POLL }
+            else { Duration::from_millis(4) };
+        let (_line, _) = queue.changed.wait_timeout(line, remaining.min(poll)).expect("transfer queue");
     }
 }
 
@@ -123,8 +266,8 @@ pub fn host_key(host: &str) -> String {
     format!("retry-{hash:x}")
 }
 
-fn epoch() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+fn epoch_time() -> Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
 }
 
 fn read_deadline(file: &File) -> u64 {
@@ -138,7 +281,7 @@ pub fn record_backoff(host: &str, seconds: u64) {
     let Some(root) = directory() else { return };
     let Ok(file) = open_lock(&root, &host_key(host)) else { return };
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return; }
-    let deadline = epoch().saturating_add(seconds);
+    let deadline = epoch_time().as_secs().saturating_add(seconds);
     if deadline > read_deadline(&file) {
         let text = deadline.to_string();
         if file.write_all_at(text.as_bytes(), 0).is_ok() { let _ = file.set_len(text.len() as u64); }
@@ -154,29 +297,207 @@ pub fn cooling_down(host: &str) -> bool {
         Ok(file) => file,
         Err(err) => return err.kind() != io::ErrorKind::NotFound,
     };
-    !matches!(try_lock(&file, libc::LOCK_SH), Ok(true)) || read_deadline(&file) > epoch()
+    !matches!(try_lock(&file, libc::LOCK_SH), Ok(true)) || read_deadline(&file) > epoch_time().as_secs()
 }
 
 pub fn respect_backoff(host: &str, cancelled: impl Fn() -> bool) -> io::Result<()> {
     let Some(root) = directory() else { return Ok(()) };
-    let path = root.join(host_key(host));
+    wait_backoff(&root.join(host_key(host)), cancelled)
+}
+
+fn wait_backoff(path: &Path, cancelled: impl Fn() -> bool) -> io::Result<()> {
     loop {
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
+        if cancelled() { return Err(cancelled_error()); }
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 { return Err(io::Error::last_os_error()); }
-        if read_deadline(&file) <= epoch() { return Ok(()); }
+        // A suspended download writer must not make cancellation block in
+        // flock. Never send until the completed deadline can be read.
+        if !try_lock(&file, libc::LOCK_SH)? {
+            drop(file);
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let remaining = Duration::from_secs(read_deadline(&file)).saturating_sub(epoch_time());
+        if remaining.is_zero() { return Ok(()); }
         drop(file);
-        if cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, "media request cancelled")); }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("nvp-slots-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn suspended_cooldown_writer_cannot_strand_a_cancelled_open() {
+        let path = fixture("backoff");
+        let key = host_key("media.test");
+        let writer = open_lock(&path, &key).unwrap();
+        assert!(try_lock(&writer, libc::LOCK_EX).unwrap());
+        let checked = std::cell::Cell::new(false);
+        let result = wait_backoff(&path.join(&key), || checked.replace(true));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        drop(writer);
+        wait_backoff(&path.join(&key), || false).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn slot_open_error_returns_the_exclusive_waiter_to_the_queue() {
+        let path = fixture("open-error");
+        std::fs::create_dir(path.join(SLOTS[0])).unwrap();
+        let queue = Queue::for_directory(&path);
+        assert!(acquire_in(&path, true, || false).is_err());
+        assert!(queue.line.lock().unwrap().pending.is_empty());
+        let marker = open_lock(&path, "playback-waiting").unwrap();
+        assert!(try_lock(&marker, libc::LOCK_EX).unwrap());
+        drop(marker);
+        std::fs::remove_dir(path.join(SLOTS[0])).unwrap();
+        drop(acquire_in(&path, true, || false).unwrap());
+        assert_eq!(spare_slots(&path), 4);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn unresponsive_download_can_yield_to_another_watcher_without_double_signalling() {
+        let path = fixture("second-watcher");
+        let held: Vec<_> = (0..4).map(|_| acquire_in(&path, true, || false).unwrap()).collect();
+        let watches: Vec<_> = (2..4).map(|index| {
+            let watch = open_lock(&path, &format!("preempt-{index}")).unwrap();
+            assert!(try_lock(&watch, libc::LOCK_SH).unwrap());
+            watch
+        }).collect();
+        let mut line = Line::default();
+        let mut scan = Scan::default();
+        assert!(scan.try_acquire(&path, true, &mut line).unwrap().is_none());
+        assert_eq!(scan.signalled, 1 << 3);
+        assert_eq!(watches[0].metadata().unwrap().len(), 0);
+        scan.retry_yield = Some(Instant::now());
+        assert!(scan.try_acquire(&path, true, &mut line).unwrap().is_none());
+        assert_eq!(scan.signalled, (1 << 3) | (1 << 2));
+        assert_eq!(watches[0].metadata().unwrap().len(), 1);
+        assert_eq!(spare_slots(&path), 0);
+        drop((held, line, scan, watches));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn startup_then_seek_take_the_next_leases_ahead_of_queued_hover() {
+        let path = fixture("order");
+        let mut held: Vec<_> = (0..4).map(|_| acquire_in(&path, true, || false).unwrap()).collect();
+        let watcher = open_lock(&path, "preempt-3").unwrap();
+        assert!(try_lock(&watcher, libc::LOCK_SH).unwrap());
+        let marker = open_lock(&path, "playback-waiting").unwrap();
+        let queue = Queue::for_directory(&path);
+        let hover = queue.join(false);
+        let startup = queue.join(true);
+        let seek = queue.join(true);
+        let mut scan = Scan::default();
+        let take = |scan: &mut Scan, ticket: &Ticket<'_>, foreground| {
+            let mut line = queue.line.lock().unwrap();
+            assert_eq!(line.pending.front(), Some(&(ticket.id, foreground)));
+            scan.try_acquire(&path, foreground, &mut line).unwrap()
+        };
+        assert!(take(&mut scan, &startup, true).is_none());
+        assert_eq!(watcher.metadata().unwrap().len(), 1, "signal on the first scan");
+        assert!(!try_lock(&marker, libc::LOCK_SH).unwrap());
+        drop(watcher);
+        held.pop();
+        let first = take(&mut scan, &startup, true).unwrap();
+        drop(startup);
+        assert!(!try_lock(&marker, libc::LOCK_SH).unwrap(), "no download gap between waiters");
+        held.pop();
+        let second = take(&mut Scan::default(), &seek, true).unwrap();
+        assert_eq!(spare_slots(&path), 0);
+        drop(seek);
+        assert!(try_lock(&marker, libc::LOCK_SH).unwrap());
+        drop(marker);
+        drop(first);
+        assert!(take(&mut Scan::default(), &hover, false).is_none(), "last slot stays free");
+        drop(second);
+        let background = take(&mut Scan::default(), &hover, false).unwrap();
+        assert_eq!(spare_slots(&path), 1);
+        drop((hover, background, held, scan));
+        assert_eq!(spare_slots(&path), 4);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn play_promotes_a_waiting_warm_into_the_reserved_slot() {
+        let path = fixture("warm-promotion");
+        let held: Vec<_> = (0..3).map(|_| acquire_in(&path, true, || false).unwrap()).collect();
+        let queue = Queue::for_directory(&path);
+        let warm = Priority::warm();
+        let scanned = std::cell::Cell::new(false);
+        let lease = acquire_for(&path, warm.clone(), || {
+            // The second check follows a complete scan with one slot free.
+            if scanned.replace(true) && !warm.foreground() {
+                assert_eq!(spare_slots(&path), 1);
+                assert!(matches!(queue.line.lock().unwrap().pending.front(), Some((_, false))));
+                warm.promote();
+            }
+            false
+        }).unwrap();
+        assert!(warm.foreground());
+        assert_eq!(spare_slots(&path), 0);
+        assert!(queue.line.lock().unwrap().pending.is_empty());
+        drop((held, lease));
+        assert_eq!(spare_slots(&path), 4);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn cancellation_before_and_after_grant_releases_marker_and_slot() {
+        let path = fixture("cancel");
+        for occupied in [4, 0] {
+            let held: Vec<_> = (0..occupied).map(|_| acquire_in(&path, true, || false).unwrap()).collect();
+            let attempted = std::cell::Cell::new(false);
+            let error = acquire_in(&path, true, || attempted.replace(true)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            let marker = open_lock(&path, "playback-waiting").unwrap();
+            assert!(try_lock(&marker, libc::LOCK_EX).unwrap());
+            assert!(!room_in(&path));
+            assert_eq!(spare_slots(&path), 4 - occupied);
+            drop(held);
+        }
+        assert!(room_in(&path));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_foreground_handoffs_never_issue_a_fifth_lease() {
+        let path = fixture("contention");
+        let held: Vec<_> = (0..3).map(|_| acquire_in(&path, true, || false).unwrap()).collect();
+        let (send, receive) = mpsc::channel();
+        let mut workers = Vec::new();
+        for _ in 0..6 {
+            let (send, path) = (send.clone(), path.clone());
+            workers.push(std::thread::spawn(move || {
+                send.send(acquire_in(&path, true, || false).unwrap()).unwrap();
+            }));
+        }
+        drop(send);
+        for _ in 0..workers.len() {
+            let lease = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(spare_slots(&path), 0);
+            assert!(receive.try_recv().is_err(), "only one contender can own the fourth slot");
+            drop(lease);
+        }
+        for worker in workers { worker.join().unwrap(); }
+        drop(held);
+        assert_eq!(spare_slots(&path), 4);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn assist_checks_kernel_leases_without_reserving_a_download_slot() {
         let path = std::env::temp_dir().join(format!("nvp-assist-slots-{}", std::process::id()));
@@ -195,11 +516,15 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nvp-retiring-slot-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         let mut held: Vec<_> = (0..4).map(|_| acquire_in(&path, true, || false).unwrap()).collect();
+        let watcher = open_lock(&path, "preempt-0").unwrap();
+        assert!(try_lock(&watcher, libc::LOCK_SH).unwrap());
         let started = Instant::now();
-        retire_interrupted(held.pop().unwrap());
+        retire_in(held.pop().unwrap(), Some(Queue::for_directory(&path)));
         let replacement = acquire_in(&path, true, || started.elapsed() >= Duration::from_secs(2));
         assert!(replacement.is_ok(), "the retiring slot should become available");
         assert!(started.elapsed() >= RETIREMENT_GRACE);
+        assert_eq!(watcher.metadata().unwrap().len(), 0, "local retirement already makes room");
+        drop(watcher);
         drop(replacement);
         drop(held);
         std::fs::remove_dir_all(path).unwrap();

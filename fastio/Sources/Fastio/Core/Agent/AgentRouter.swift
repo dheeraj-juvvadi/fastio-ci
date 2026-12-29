@@ -1,3 +1,5 @@
+import FastioControlKit
+import Combine
 import Foundation
 
 // MARK: - Commands
@@ -8,36 +10,27 @@ import Foundation
 
 @MainActor
 final class AgentRouter {
-    static let commands: [AgentCommandInfo] = [
-        .init(name: "hello", access: .read, args: "", summary: "App, protocol version and access"),
-        .init(name: "commands", access: .read, args: "", summary: "Every command, its arguments and the access it needs"),
-        .init(name: "state", access: .read, args: "", summary: "Current route, open title, profile and player"),
-        .init(name: "routes", access: .read, args: "", summary: "Names accepted by navigate and settings.open"),
-        .init(name: "continue.list", access: .read, args: "limit?", summary: "Unfinished titles"),
-        .init(name: "library.list", access: .read, args: "limit?", summary: "Saved titles"),
-        .init(name: "search", access: .read, args: "query, limit?, show?", summary: "Search the profile's catalogs; show puts it on screen (control)"),
-        .init(name: "stats", access: .read, args: "period? (2026-12 or 2026)", summary: "Counted viewing time"),
-        .init(name: "navigate", access: .control, args: "route", summary: "Open a page"),
-        .init(name: "settings.open", access: .control, args: "page", summary: "Open a settings page"),
-        .init(name: "open", access: .control, args: "id", summary: "Open a title by stable id"),
-        .init(name: "back", access: .control, args: "", summary: "Close the open title"),
-        .init(name: "library.set", access: .control, args: "id, saved", summary: "Add to or remove from the library"),
-        .init(name: "play", access: .control, args: "id, season?, episode?", summary: "Resume with the remembered source or play a finished download"),
-        .init(name: "player.state", access: .read, args: "", summary: "Position, length, paused, ready"),
-        .init(name: "player.pip", access: .control, args: "active", summary: "Enter or leave Picture in Picture for the current embedded player"),
-        .init(name: "player.pause", access: .control, args: "", summary: "Pause"),
-        .init(name: "player.resume", access: .control, args: "", summary: "Resume"),
-        .init(name: "player.seek", access: .control, args: "seconds or by", summary: "Seek to a time, or by an offset"),
-        .init(name: "player.volume", access: .control, args: "percent", summary: "Volume, 0 to 100"),
-        .init(name: "player.retryRelease", access: .control, args: "", summary: "Retry the release shown in the active recovery picker"),
-        .init(name: "player.stop", access: .control, args: "", summary: "Stop and save progress"),
-    ]
+    static let commands = ControlCatalog.entries
+    // Keep lookup state local to this grant. Media returned by catalogues
+    // may include full series manifests, so only retain navigation fields.
+    private var recentIDs: [String] = []
+    private let authorized: @MainActor () -> Bool
+    private let sources: AgentSources
+    init(authorized: @escaping @MainActor () -> Bool = { true }) {
+        self.authorized = authorized
+        sources = AgentSources(authorized: authorized)
+    }
 
     private var known: [String: MediaItem] = [:]
     private var navigator: AppNavigator { .shared }
 
-    func run(_ request: AgentRequest, access: AgentAccess) async throws -> [String: Any] {
-        guard let info = Self.commands.first(where: { $0.name == request.command }) else {
+    func run(_ request: AgentRequest, grant: AgentGrant) async throws -> [String: Any] {
+        try await run(request, access: grant.access, costly: grant.costly, expiresIn: grant.remaining())
+    }
+
+    func run(_ request: AgentRequest, access: AgentAccess, costly: Bool = false,
+             expiresIn: Int? = nil) async throws -> [String: Any] {
+        guard let info = ControlCatalog.byName[request.command] else {
             throw AgentError(code: .unknownCommand, message: "No command named \(request.command). Try \"commands\".")
         }
         guard access.allows(info.access) else {
@@ -45,13 +38,47 @@ final class AgentRouter {
         }
         // A locked or unchosen profile shows nothing and does nothing.
         if !["hello", "commands"].contains(info.name) { try requireProfile() }
+        if let problem = info.problem(request.args) {
+            throw AgentError(code: .invalidArgument, message: problem, hint: "fastioctl help \(info.name)")
+        }
+        if info.costly && !costly {
+            throw AgentError(code: .needsConsent,
+                message: "\(info.name) needs the person to allow costly actions for this grant in Fastio > Settings > Advanced > Control from other apps.")
+        }
+        if info.name.hasPrefix("player."), let session = try request.optionalString("session"),
+           PlayerBridge.shared.playbackControlSample?.sessionID != UUID(uuidString: session) {
+            throw AgentError(code: .notReady, message: "The session changed. Read player.state again.")
+        }
         switch info.name {
-        case "hello": return hello(access)
+        case "hello": return hello(access, costly: costly, expiresIn: expiresIn)
         case "commands":
+            if request.args["brief"] as? Bool == true {
+                return ["commands": Self.commands.filter { Self.allowed($0, access, costly) }.map(\.brief),
+                        "unavailable": Self.commands.filter { !Self.allowed($0, access, costly) }.map(\.name)]
+            }
             return ["commands": Self.commands.map {
-                ["name": $0.name, "access": $0.access.rawValue, "args": $0.args, "summary": $0.summary, "allowed": access.allows($0.access)]
+                $0.manifest.merging(["allowed": Self.allowed($0, access, costly)]) { _, new in new }
             }]
+        case "context": return context(access, costly: costly, expiresIn: expiresIn)
+        case "episodes.list": return try await sources.episodes(try item(request), request)
+        case "sources.list": return try await sources.list(try item(request), request)
+        case "sources.play": return try await sources.play(request)
+        case "downloads.add": return try sources.addDownload(request)
+        case "theme.reset": return try AgentPreferences.perform(request)
         case "state": return state()
+        case "wait": return try await waitForState(request)
+        case "title.get": return describe(try item(request))
+        case "settings.list", "settings.set", "theme.get", "theme.set":
+            return try AgentPreferences.perform(request)
+        case "downloads.list", "downloads.pause", "downloads.resume", "downloads.play",
+             "downloads.retry", "downloads.pauseAll", "downloads.resumeAll":
+            return try AgentMedia.downloads(request)
+        case "player.tracks", "player.track", "player.next", "player.fullscreen":
+            return try AgentMedia.perform(request)
+        case "player.speed":
+            let rate = try request.number("rate")
+            guard (0.25...4.2).contains(rate) else { throw AgentError(code: .invalidArgument, message: "Speed is 0.25 to 4.2.") }
+            return try control(PlaybackControlCommand(rate: rate)).merging(["rate": rate]) { _, new in new }
         case "routes":
             return ["routes": AppTab.allCases.map(\.rawValue), "settings": SettingsRoute.agentPages.map(\.name)]
         case "continue.list": return try continueList(request)
@@ -95,15 +122,41 @@ final class AgentRouter {
     }
 
     private func requireProfile() throws {
-        guard Settings.shared.activeProfile != nil, navigator.tab != nil else {
+        guard !Task.isCancelled, authorized(), Settings.shared.activeProfile != nil, navigator.tab != nil else {
             throw AgentError(code: .notReady, message: "Choose a profile in Fastio first.")
         }
     }
 
     // MARK: Reading
 
-    private func hello(_ access: AgentAccess) -> [String: Any] {
-        ["app": "fastio", "version": AppVersion.display, "build": AppVersion.build, "protocol": AgentProtocol.version, "access": access.rawValue]
+    private func hello(_ access: AgentAccess, costly: Bool, expiresIn: Int?) -> [String: Any] {
+        ["app": "fastio", "version": AppVersion.display, "build": AppVersion.build, "protocol": AgentProtocol.version,
+         "access": access.rawValue, "costly": costly, "expiresIn": expiresIn.map { $0 as Any } ?? NSNull()]
+    }
+
+    private static func allowed(_ entry: ControlCatalog.Entry, _ access: AgentAccess, _ costly: Bool) -> Bool {
+        access.allows(entry.access) && (!entry.costly || costly)
+    }
+
+    /// Everything a model needs before its first action, in one small reply.
+    private func context(_ access: AgentAccess, costly: Bool, expiresIn: Int?) -> [String: Any] {
+        var out = state()
+        out["grant"] = ["access": access.rawValue, "costly": costly,
+                        "expiresIn": expiresIn.map { $0 as Any } ?? NSNull()] as [String: Any]
+        let queue = DownloadManager.shared
+        if queue.profileID == Settings.shared.activeProfileID {
+            var counts: [String: Int] = [:]
+            for item in queue.items { counts[item.state.rawValue, default: 0] += 1 }
+            var downloads: [String: Any] = ["counts": counts]
+            if let active = queue.activeID, let item = queue.items.first(where: { $0.id == active }) {
+                downloads["active"] = ["id": item.id.uuidString, "title": AgentRedactor.clean(item.title),
+                                       "percent": Int((item.progress * 100).rounded())] as [String: Any]
+            }
+            out["downloads"] = downloads
+        }
+        out["allowed"] = Self.commands.filter { Self.allowed($0, access, costly) }.map(\.name)
+        out["recipes"] = ControlCatalog.recipes
+        return out
     }
 
     private func state() -> [String: Any] {
@@ -121,16 +174,17 @@ final class AgentRouter {
         if case .failed(let message) = bridge.state { out["message"] = AgentRedactor.clean(message) }
         if let picker = bridge.resumePicker {
             let intent = picker.context
-            out["sourcePicker"] = ["id": intent.item.agentID, "videoID": intent.video?.id ?? intent.item.id,
+            out["sourcePicker"] = ["id": AgentMedia.identifier(intent.item.agentID), "videoID": AgentMedia.identifier(intent.video?.id ?? intent.item.id),
                 "position": intent.position, "startOver": intent.startOver,
                 "reason": "provider_placeholder", "manualRetry": intent.canRetry] as [String: Any]
         }
         if let now = bridge.nowPlaying {
-            var playing: [String: Any] = ["id": "\(now.mediaType.rawValue)/\(now.itemID)", "title": now.title]
+            var playing: [String: Any] = ["id": AgentMedia.identifier("\(now.mediaType.rawValue)/\(now.itemID)"), "title": AgentRedactor.clean(now.title)]
             if let season = now.season, let episode = now.episode { playing["season"] = season; playing["episode"] = episode }
             out["playing"] = playing
         }
         if let sample = bridge.playbackControlSample {
+            out["session"] = sample.sessionID.uuidString
             out["position"] = Self.tenths(sample.position)
             out["duration"] = Self.tenths(sample.duration)
             out["paused"] = sample.paused
@@ -158,11 +212,22 @@ final class AgentRouter {
     }
 
     private func describe(_ item: MediaItem) -> [String: Any] {
-        known[item.agentID] = item
-        var out: [String: Any] = ["id": item.agentID, "type": item.type.rawValue, "title": item.name]
+        let id = AgentMedia.identifier(item.agentID)
+        if id == item.agentID {
+            if known[id] == nil {
+                if recentIDs.count >= 256 { known.removeValue(forKey: recentIDs.removeFirst()) }
+                recentIDs.append(id)
+            }
+            var summary = item
+            summary.videos = nil
+            summary.trailers = nil
+            summary.trailerStreams = nil
+            known[id] = summary
+        }
+        var out: [String: Any] = ["id": id, "type": item.type.rawValue, "title": AgentRedactor.clean(item.name)]
         if let year = item.year { out["year"] = year }
         if let rating = item.rating { out["rating"] = rating }
-        if let genres = item.genres, !genres.isEmpty { out["genres"] = genres }
+        if let genres = item.genres, !genres.isEmpty { out["genres"] = genres.prefix(12).map(AgentRedactor.clean) }
         return out
     }
 
@@ -173,7 +238,7 @@ final class AgentRouter {
     }
 
     private func continueList(_ request: AgentRequest) throws -> [String: Any] {
-        let rows = UnfinishedTitle.list(WatchHistory.shared.continueWatching).prefix(try limit(request))
+        let rows = UnfinishedTitle.list(WatchHistory.shared.continueWatching).dropFirst(try request.optionalInt("offset") ?? 0).prefix(try limit(request))
         return ["items": rows.map { row -> [String: Any] in
             var out = describe(Settings.shared.home.seriesMetadata[row.entry.itemID] ?? row.entry.mediaItem)
             out["percent"] = row.entry.percent
@@ -185,7 +250,7 @@ final class AgentRouter {
     }
 
     private func libraryList(_ request: AgentRequest) throws -> [String: Any] {
-        ["items": LibraryStore.shared.items.prefix(try limit(request)).map { describe($0.mediaItem) }]
+        ["items": LibraryStore.shared.items.dropFirst(try request.optionalInt("offset") ?? 0).prefix(try limit(request)).map { describe($0.mediaItem) }]
     }
 
     private func runSearch(_ request: AgentRequest, access: AgentAccess) async throws -> [String: Any] {
@@ -205,13 +270,15 @@ final class AgentRouter {
         let search = DiscoverSearchStore()
         defer { search.clear() }
         search.search(query: query, addons: Settings.shared.addons)
-        let deadline = Date().addingTimeInterval(20)
-        while search.isLoading, Date() < deadline { try await Task.sleep(for: .milliseconds(60)) }
+        _ = try await AgentWait.until(search.$isLoading, timeout: 20) { !search.isLoading }
+        try requireProfile()
         guard Settings.shared.activeProfileID == profile else {
             throw AgentError(code: .notReady, message: "The profile changed during the search.")
         }
-        return ["query": query, "complete": !search.isLoading,
-                "items": search.displayItems.prefix(count).map(describe)]
+        let kind = try request.optionalString("type")
+        let rows = search.displayItems.filter { kind == nil || $0.type.rawValue == kind }.prefix(count)
+        return ["query": AgentRedactor.clean(query), "complete": !search.isLoading,
+                "items": rows.map(describe)]
     }
 
     private func stats(_ request: AgentRequest) throws -> [String: Any] {
@@ -261,11 +328,12 @@ final class AgentRouter {
               !parts[1].isEmpty, !parts[1].contains("://") else {
             throw AgentError(code: .invalidArgument, message: "\"id\" looks like movie/tt1234567.")
         }
-        let entries = WatchHistory.shared.entries.filter { $0.itemID == parts[1] }
-        if let meta = Settings.shared.home.seriesMetadata[parts[1]] { return meta }
+        let entries = WatchHistory.shared.entries.filter { $0.itemID == parts[1] && $0.mediaType == parts[0] }
+        if let meta = Settings.shared.home.seriesMetadata[parts[1]], meta.type == type { return meta }
         if let saved = LibraryStore.shared.items.first(where: { $0.id == parts[1] && $0.type == parts[0] }) { return saved.mediaItem }
         if let entry = entries.first { return entry.mediaItem }
-        throw AgentError(code: .notFound, message: "Unknown id. Find it with search, library.list or continue.list first.")
+        throw AgentError(code: .notFound, message: "Unknown id. Find it with search, library.list or continue.list first.",
+                         hint: "search \"<title>\"")
     }
 
     private func open(_ request: AgentRequest) throws -> [String: Any] {
@@ -293,7 +361,7 @@ final class AgentRouter {
         let item = try item(request)
         let season = try request.optionalInt("season"), episode = try request.optionalInt("episode")
         let rows = WatchHistory.shared.continueWatching + WatchHistory.shared.entries
-        let entry = rows.first { $0.itemID == item.id && (season == nil || $0.season == season) && (episode == nil || $0.episode == episode) }
+        let entry = rows.first { $0.itemID == item.id && $0.mediaType == item.type.rawValue && (season == nil || $0.season == season) && (episode == nil || $0.episode == episode) }
         // A finished download needs no source at all.
         if let download = DownloadManager.shared.playableDownload(itemID: item.id, mediaType: item.type.rawValue,
                                                                   season: season ?? entry?.season, episode: episode ?? entry?.episode) {
@@ -303,23 +371,18 @@ final class AgentRouter {
         guard let entry else {
             navigator.requestedTab = .home
             navigator.requestedTitle = .init(item: item)
-            throw AgentError(code: .needsSource, message: "Nothing to resume. Its page is open; a person chooses the first source.")
+            throw AgentError(code: .needsSource, message: "Nothing to resume. Its page is open; choose a source.",
+                             hint: "sources.list \(item.agentID)\(season.map { " season=\($0)" } ?? "")\(episode.map { " episode=\($0)" } ?? "")")
         }
-        let outcome: Bool = await withCheckedContinuation { continuation in
-            var waiting: CheckedContinuation<Bool, Never>? = continuation
-            ResumePlaybackCoordinator.shared.play(entry, startOver: false, item: item) {
-                waiting?.resume(returning: false)
-                waiting = nil
-            }
-            Task { @MainActor in
-                let deadline = Date().addingTimeInterval(25)
-                while waiting != nil, Date() < deadline, ResumePlaybackCoordinator.shared.startingKey == entry.id {
-                    try? await Task.sleep(for: .milliseconds(60))
-                }
-                waiting?.resume(returning: PlayerBridge.shared.nowPlaying?.key == entry.id)
-                waiting = nil
-            }
+        let coordinator = ResumePlaybackCoordinator.shared
+        var missing = false
+        coordinator.play(entry, startOver: false, item: item) { missing = true }
+        let finished = try await AgentWait.until(coordinator.$startingKey, timeout: 25) {
+            coordinator.startingKey != entry.id
         }
+        try requireProfile()
+        guard finished else { throw AgentError(code: .notReady, message: "Still resolving. Check player.state before retrying.") }
+        let outcome = !missing && PlayerBridge.shared.nowPlaying?.key == entry.id
         guard outcome else {
             if PlayerBridge.shared.resumePicker != nil {
                 throw AgentError(code: .needsSource, message: "Choose another source or retry the release in the open Sources picker.")
@@ -327,7 +390,7 @@ final class AgentRouter {
             navigator.requestedTab = .home
             navigator.requestedTitle = .init(item: item)
             throw AgentError(code: .needsSource, message: ResumePlaybackCoordinator.shared.errorMessage
-                             ?? "No remembered source. Its page is open; a person chooses one.")
+                             ?? "No remembered source. Its page is open; choose a source.", hint: "sources.list \(item.agentID)")
         }
         return ["starting": describe(item), "from": "remembered source"]
     }
@@ -340,7 +403,45 @@ final class AgentRouter {
         guard PlayerBridge.shared.applyPlaybackControl(command, sessionID: sample.sessionID) else {
             throw AgentError(code: .failed, message: "The player did not accept the command.")
         }
-        return ["applied": true, "title": PlayerBridge.shared.nowPlaying?.title ?? ""]
+        return ["applied": true, "title": AgentRedactor.clean(PlayerBridge.shared.nowPlaying?.title ?? "")]
+    }
+
+    private func waitForState(_ request: AgentRequest) async throws -> [String: Any] {
+        let seconds = try request.args["timeout"] == nil ? 10.0 : request.number("timeout")
+        let targets = ["route", "playing", "download"].filter { request.args[$0] != nil }
+        guard (0.1...30).contains(seconds), targets.count == 1 else {
+            throw AgentError(code: .invalidArgument, message: "Choose route, playing or download and a timeout of 0.1 to 30 seconds.")
+        }
+        let met: Bool
+        if let raw = try request.optionalString("download") {
+            let queue = DownloadManager.shared
+            guard let id = UUID(uuidString: raw), queue.items.contains(where: { $0.id == id }),
+                  let status = DownloadState(rawValue: try request.string("status")) else {
+                throw AgentError(code: .notFound, message: "Choose a download from downloads.list.", hint: "downloads.list")
+            }
+            met = try await AgentWait.until(queue.$items, timeout: seconds) {
+                queue.items.first { $0.id == id }?.state == status
+            }
+            try requireProfile()
+            var out: [String: Any] = ["matched": met]
+            if let item = queue.items.first(where: { $0.id == id }) {
+                out["download"] = ["id": id.uuidString, "status": item.state.rawValue, "received": item.bytesReceived,
+                                   "percent": Int((item.progress * 100).rounded())] as [String: Any]
+            } else { out["download"] = NSNull() }
+            return out
+        } else if let name = try request.optionalString("route") {
+            guard let route = AppTab(rawValue: name) else { throw AgentError(code: .notFound, message: "Unknown route.") }
+            met = try await AgentWait.until(navigator.$tab, timeout: seconds) { self.navigator.tab == route }
+        } else {
+            let running = try request.bool("playing")
+            let bridge = PlayerBridge.shared
+            met = try await AgentWait.until(bridge.telemetryPublisher, timeout: seconds) {
+                let sample = bridge.playbackControlSample
+                return (sample?.ready == true && sample?.paused == false && sample?.buffering == false) == running
+            }
+        }
+        try requireProfile()
+        return ["matched": met, "state": state()]
     }
 
     private func seek(_ request: AgentRequest) throws -> [String: Any] {

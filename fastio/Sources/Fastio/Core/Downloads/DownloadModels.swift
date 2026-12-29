@@ -54,7 +54,7 @@ struct DownloadItem: Codable, Identifiable, Equatable, Sendable {
 
     var progress: Double {
         guard let total = bytesTotal, total > 0 else { return 0 }
-        return min(1, Double(bytesReceived) / Double(total))
+        return min(1, max(0, Double(bytesReceived) / Double(total)))
     }
 
     enum CodingKeys: String, CodingKey {
@@ -170,8 +170,8 @@ enum DownloadFormat {
     }
 
     static func eta(remaining: Int64, rate: Double) -> String? {
-        guard rate > 0, remaining > 0 else { return nil }
-        let seconds = Int(Double(remaining) / rate)
+        guard rate.isFinite, rate > 0, remaining > 0,
+              let seconds = Int(exactly: (Double(remaining) / rate).rounded(.down)) else { return nil }
         guard seconds > 0, seconds < 60 * 60 * 24 else { return nil }
         if seconds >= 3600 { return "\(seconds / 3600)h \(seconds / 60 % 60)m left" }
         if seconds >= 60 { return "\(seconds / 60)m \(seconds % 60)s left" }

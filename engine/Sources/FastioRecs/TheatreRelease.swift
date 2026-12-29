@@ -13,19 +13,22 @@ struct TheatreVisit {
         guard title.id.kind == .movie,
               let opening = title.theatricalIndia ?? Self.preciseRelease(title), opening <= now,
               let diary = events.last(where: {
-                  $0.source == .letterboxd && ($0.signal == .finish || $0.signal == .rewatch)
+                  $0.title == title.id && $0.date <= now && $0.source == .letterboxd &&
+                      ($0.signal == .finish || $0.signal == .rewatch)
               }), (-3...18).contains(days(diary.date, since: opening)),
               !events.contains(where: { event in
+                  guard event.title == title.id, event.profile == diary.profile, event.date <= now else { return false }
                   if event.signal == .alreadySeen { return true }
-                  guard [.app, .history, .supabase, .stats].contains(event.source) else { return false }
-                  return [.start, .progress, .finish, .rewatch, .watchTime, .seek, .sessionEnd].contains(event.signal)
+                  guard [.app, .history, .supabase, .stats, .trakt, .simkl].contains(event.source) else { return false }
+                  return [.start, .progress, .finish, .rewatch, .watchTime, .seek, .abandon, .sessionEnd].contains(event.signal)
               }) else { return nil }
         // Bound the lifetime of the proof and of the release separately.
         // Rechecking the same available copy must not make it "new" forever.
         var first: Date?
         var latest: Date?
         var deniedAt: Date?
-        for event in events where event.signal == .availability &&
+        for event in events where event.title == title.id && event.profile == diary.profile &&
+            event.date <= now && event.signal == .availability &&
             (event.source == .app || event.source == .torbox) {
             guard event.cached == true, event.premium == true, event.date != deniedAt else {
                 first = nil
@@ -36,8 +39,10 @@ struct TheatreVisit {
             first = first ?? event.date
             latest = event.date
         }
+        // An observation from before the announced digital release can't
+        // become proof merely because the wall clock passed that date.
         if let first, let latest, first > diary.date, first >= opening,
-           title.digitalRelease.map({ $0 <= now }) ?? true {
+           title.digitalRelease.map({ $0 <= latest }) ?? true {
             let expiry = min(first.addingTimeInterval(Self.arrivalWindow),
                              latest.addingTimeInterval(Self.observationLifetime))
             premiumUntil = now < expiry ? expiry : nil

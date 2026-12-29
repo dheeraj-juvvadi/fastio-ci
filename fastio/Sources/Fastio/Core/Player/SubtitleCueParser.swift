@@ -8,7 +8,23 @@ enum SubtitleCueParser {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
         var starts: [Double] = []
+        let header = lines.first?.trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}")) ?? ""
+        let isWebVTT = header == "WEBVTT" || header.hasPrefix("WEBVTT ") || header.hasPrefix("WEBVTT\t")
+        var atBlockStart = true
+        var inComment = false
         for (index, line) in lines.enumerated() {
+            if isWebVTT {
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    atBlockStart = true
+                    inComment = false
+                    continue
+                }
+                if atBlockStart {
+                    inComment = line == "NOTE" || line.hasPrefix("NOTE ") || line.hasPrefix("NOTE\t")
+                    atBlockStart = false
+                }
+                if inComment { continue }
+            }
             let parts = line.components(separatedBy: "-->")
             guard parts.count == 2, let start = timestamp(parts[0]),
                   let end = timestamp(parts[1].split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""),

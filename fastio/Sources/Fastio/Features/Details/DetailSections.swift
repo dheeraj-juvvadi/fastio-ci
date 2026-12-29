@@ -5,14 +5,23 @@ struct MetaSectionHeader: View {
     var count: Int? = nil
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    @Environment(\.nuvioDesktopScale) private var scale
+    @Environment(\.nuvioDetailTabbed) private var tabbed
 
     var body: some View {
+        if !tabbed || action != nil {
+            titleRow
+        }
+    }
+
+    private var titleRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(title)
-                .font(.system(size: 20, weight: .semibold)).tracking(-0.4)
+            Text(NuvioText.string(title))
+                .font(scale.map { NuvioDesktop.font(18 * $0, .semibold) } ?? .system(size: 20, weight: .semibold))
+                .tracking(scale == nil ? -0.4 : 0)
                 .foregroundStyle(DetailPalette.ink)
                 .accessibilityAddTraits(.isHeader)
-            if let count, count > 0 {
+            if scale == nil, let count, count > 0 {
                 Text("\(count)").font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(DetailPalette.muted)
             }
@@ -35,13 +44,34 @@ struct DetailCardGrid<Card: View, Item: Identifiable>: View {
     var initialLimit: Int? = nil
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    var desktopKind: NuvioDetailRailMetrics.Kind = .posters
     @ViewBuilder let card: (Item) -> Card
     @State private var expanded = false
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @Environment(\.nuvioDetailWidth) private var available
+    @Environment(\.catalogCardStyle) private var posters
 
     var body: some View {
+        if let scale = desktopScale, available > 0 {
+            let style = NuvioDetailRailMetrics(kind: desktopKind, available: available, scale: scale, poster: posters)
+            VStack(alignment: .leading, spacing: 12 * scale) {
+                MetaSectionHeader(title: title, actionTitle: actionTitle, action: action)
+                NuvioDetailRail(scale: scale, spacing: style.spacing, height: style.height) {
+                    ForEach(items.indices, id: \.self) { index in
+                        card(items[index]).frame(width: style.width, alignment: .top)
+                    }
+                }
+                .environment(\.nuvioDetailRail, style)
+            }
+        } else {
+            grid
+        }
+    }
+
+    private var grid: some View {
         let limit = expanded ? items.count : initialLimit ?? items.count
         let canExpand = initialLimit.map { $0 < items.count } ?? false
-        VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: 16) {
             if canExpand {
                 MetaSectionHeader(title: title, count: items.count, actionTitle: expanded ? "Show less" : "Show all") {
                     expanded.toggle()
@@ -69,8 +99,64 @@ struct DetailMediaCard: View {
     let action: () -> Void
     @State private var hovering = false
     @FocusState private var focused: Bool
+    @Environment(\.nuvioDetailRail) private var desktopStyle
 
     var body: some View {
+        if let style = desktopStyle {
+            if let media, style.kind == .posters {
+                HomePosterCard(item: media, width: style.width, onOpenDetails: { _ in action() })
+            } else {
+                desktop(style)
+            }
+        } else {
+            legacy
+        }
+    }
+
+    private func desktop(_ style: NuvioDetailRailMetrics) -> some View {
+        let cast = style.kind == .cast
+        let shape = RoundedRectangle(cornerRadius: style.radius, style: .circular)
+        return Button(action: action) {
+            VStack(alignment: cast ? .center : .leading, spacing: 8 * style.scale) {
+                CachedImage(url: url, targetSize: style.thumbnail, focus: UnitPoint(x: 0.5, y: cast ? 0.2 : 0.5)) {
+                    Theme.raised
+                } failure: {
+                    if cast {
+                        Theme.raised.overlay {
+                            Text(NuvioDetailRailMetrics.initials(title))
+                                .font(NuvioDesktop.font(16 * style.scale, .bold))
+                                .foregroundStyle(Theme.ink3)
+                        }
+                    } else { fallback }
+                }
+                .frame(width: style.thumbnail.width, height: style.thumbnail.height)
+                .overlay {
+                    if isTrailer {
+                        Image(systemName: "play.fill").font(.system(size: 16 * style.scale))
+                            .foregroundStyle(.white).frame(width: 44 * style.scale, height: 44 * style.scale)
+                            .background(.black.opacity(0.52), in: Circle())
+                    }
+                }
+                .clipShape(shape)
+                .artLift(shape, hovering: hovering, focused: focused, surface: cast ? .cast : .trailers)
+                Text(title).font(NuvioDesktop.font(style.title)).foregroundStyle(Theme.ink)
+                    .lineLimit(cast ? 1 : 2)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(NuvioDesktop.font(style.detail))
+                        .foregroundStyle(Theme.ink3).lineLimit(1)
+                }
+            }
+            .frame(width: style.width, alignment: cast ? .top : .topLeading)
+            .multilineTextAlignment(cast ? .center : .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focused($focused).focusEffectDisabled()
+        .onKeyPress(.return) { action(); return .handled }
+        .onHomeHover { if hovering != $0 { hovering = $0 } }
+        .help(title)
+    }
+
+    private var legacy: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 8) {
                 Color.clear.aspectRatio(ratio, contentMode: .fit)

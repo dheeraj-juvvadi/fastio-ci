@@ -60,19 +60,45 @@ public enum PlaybackLearning {
     }
 
     public static func boredomMap(_ events: [Event]) -> [SegmentKind: Double] {
+        struct Playback: Hashable {
+            let profile: String
+            let title: TitleID
+            let session: String?
+            let season: Int?
+            let episode: Int?
+
+            init(_ event: Event) {
+                profile = event.profile
+                title = event.title
+                session = event.playbackSession ?? event.session
+                season = event.season
+                episode = event.episode
+            }
+        }
         var counts = [SegmentKind: (score: Double, confidence: Double)]()
-        // Ignore scrubbing clusters, intros/credits and events with uncertain audio labels.
-        let seeks = events.filter { $0.signal == .seek }.sorted { $0.date < $1.date }
+        // Exclude the entire scrub, including its first seek. Other players
+        // and profiles may report interleaved seeks or have no session ID.
+        let seeks = events.filter { $0.signal == .seek }.sorted {
+            ($0.date, $0.profile, $0.title, $0.key) < ($1.date, $1.profile, $1.title, $1.key)
+        }
+        var previous = [Playback: Int]()
+        var scrubbing = Set<Int>()
         for (index, seek) in seeks.enumerated() {
-            guard let telemetry = seek.telemetry, let from = telemetry.fromSeconds, let to = telemetry.toSeconds,
-                  let segment = telemetry.segment, let confidence = telemetry.segmentConfidence, confidence >= 0.6,
-                  min(from, to) >= 60, seek.durationSeconds.map({ max(from, to) < $0 - 120 }) ?? true,
+            if let prior = previous.updateValue(index, forKey: Playback(seek)),
+               seek.date.timeIntervalSince(seeks[prior].date) < 4 {
+                scrubbing.insert(prior)
+                scrubbing.insert(index)
+            }
+        }
+        for (index, seek) in seeks.enumerated() {
+            guard !scrubbing.contains(index), let telemetry = seek.telemetry,
+                  let from = telemetry.fromSeconds, let to = telemetry.toSeconds, from.isFinite, to.isFinite,
+                  let segment = telemetry.segment, let confidence = telemetry.segmentConfidence,
+                  confidence.isFinite, (0.6...1).contains(confidence), min(from, to) >= 60,
+                  seek.durationSeconds.map({ (0...604_800).contains($0) && max(from, to) < $0 - 120 }) ?? true,
                   (8...150).contains(abs(to - from)) else { continue }
-            if index > 0, seeks[index - 1].session == seek.session,
-               seeks[index - 1].playbackSession == seek.playbackSession,
-               seek.date.timeIntervalSince(seeks[index - 1].date) < 4 { continue }
-            counts[segment, default: (0, 0)].score += (from > to ? 1 : -1) * bounded(confidence)
-            counts[segment, default: (0, 0)].confidence += bounded(confidence)
+            counts[segment, default: (0, 0)].score += (from > to ? 1 : -1) * confidence
+            counts[segment, default: (0, 0)].confidence += confidence
         }
         return counts.mapValues { $0.score / ($0.confidence + 3) }
     }
@@ -100,6 +126,7 @@ public enum PlaybackLearning {
             synthesized.lane = last.lane
             synthesized.season = last.season
             synthesized.episode = last.episode
+            synthesized.timezoneOffsetMinutes = last.timezoneOffsetMinutes
             synthesizedEvents.append(synthesized)
         }
         return events.filter { !removed.contains($0.key) } + synthesizedEvents
@@ -107,7 +134,7 @@ public enum PlaybackLearning {
 
     static func localMinute(_ event: Event) -> Int {
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = event.timezoneOffsetMinutes.flatMap { TimeZone(secondsFromGMT: $0 * 60) } ?? .current
+        calendar.timeZone = Event.recordedZone(event.timezoneOffsetMinutes) ?? .current
         let parts = calendar.dateComponents([.hour, .minute], from: event.date)
         return (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
     }

@@ -28,7 +28,10 @@ final class SubtitleSyncController: ObservableObject {
     @Published var track: SubtitleSyncTrack?
     @Published var message = "Select an external subtitle in the player, or open an SRT file."
     var ipc: MpvIPC?
-    var mediaURL: URL?
+    private(set) var mediaURL: URL?
+    private(set) var requestHeaders: [String: String] = [:]
+    private var embeddedOwner: UUID?
+    let readSpot: SubtitleMkvIndex.SpotReader?
     var session: UInt64?
     var generation = UUID()
     var revision = 0
@@ -37,11 +40,27 @@ final class SubtitleSyncController: ObservableObject {
     var syncTask: Task<Void, Never>?
     var indexTask: Task<[[Double]], Error>?
 
-    func attach(mediaURL: URL, session: UInt64, socketPath: String = NvpDaemonClient.mpvSocketPath) {
-        guard self.session != session else { return }
+    init(readSpot: SubtitleMkvIndex.SpotReader? = nil) {
+        self.readSpot = readSpot
+    }
+
+    func setMedia(_ url: URL, requestHeaders: [String: String]) {
+        guard mediaURL != url || self.requestHeaders != requestHeaders else { return }
+        cancelSync()
+        indexTask?.cancel()
+        indexTask = nil
+        mediaURL = url
+        self.requestHeaders = requestHeaders
+    }
+
+    func attach(mediaURL: URL, session: UInt64, socketPath: String = NvpDaemonClient.mpvSocketPath,
+                requestHeaders: [String: String] = [:], owner: UUID? = nil) {
+        guard self.session != session || self.mediaURL != mediaURL || self.requestHeaders != requestHeaders
+                || embeddedOwner != owner else { return }
         detach()
         self.session = session
-        self.mediaURL = mediaURL
+        embeddedOwner = owner
+        setMedia(mediaURL, requestHeaders: requestHeaders)
         delay = Settings.shared.playback.subtitleStyle.delaySeconds
         let generation = self.generation
         let connection = MpvIPC(path: socketPath)
@@ -73,7 +92,8 @@ final class SubtitleSyncController: ObservableObject {
         connection.start(deadline: Date().addingTimeInterval(5))
     }
 
-    func detach() {
+    func detach(owner: UUID? = nil) {
+        if let owner, owner != embeddedOwner { return }
         generation = UUID()
         cancelSync()
         indexTask?.cancel()
@@ -81,6 +101,8 @@ final class SubtitleSyncController: ObservableObject {
         ipc?.close()
         ipc = nil
         mediaURL = nil
+        requestHeaders = [:]
+        embeddedOwner = nil
         session = nil
         connected = false
         track = nil

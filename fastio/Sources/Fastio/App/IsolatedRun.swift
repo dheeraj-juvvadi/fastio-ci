@@ -89,7 +89,7 @@ enum IsolatedRun {
 
     /// The player looks for a window that can become main, and opens a visible
     /// one of its own if there is none. This one qualifies but never comes forward.
-    private final class OffscreenWindow: NSWindow {
+    private final class OffscreenWindow: NSWindow, OffscreenPlaybackDestination {
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { true }
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }

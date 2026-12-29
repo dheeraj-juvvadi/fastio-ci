@@ -4,6 +4,7 @@ import SwiftUI
 /// control back to the ordinary gate, including its profile and PIN checks.
 struct OnboardingScreen: View {
     let onFinish: () -> Void
+    var returnToSignIn: (() -> Void)? = nil
 
     @ObservedObject private var auth = AuthStore.shared
     @ObservedObject private var settings = Settings.shared
@@ -28,7 +29,8 @@ struct OnboardingScreen: View {
         Group {
             switch step {
             case .account:
-                OnboardingAccountPage(session: auth.state, busy: auth.isBusy, perform: perform)
+                OnboardingAccountPage(session: auth.state, busy: auth.isBusy, perform: perform,
+                                      returnToSignIn: returnToSignIn)
             case .profile:
                 OnboardingProfilePage(profile: settings.activeProfile, count: settings.profiles.count,
                                       permitted: access.availableProfile != nil, restoring: access.restoring,
@@ -191,7 +193,7 @@ private struct OnboardingLiveTracking: View {
     }
 }
 
-private struct OnboardingDeviceLink: View {
+struct OnboardingDeviceLink: View {
     let close: () -> Void
     @ObservedObject private var auth = AuthStore.shared
 
@@ -202,7 +204,7 @@ private struct OnboardingDeviceLink: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            Text("Link this Mac").font(.system(size: 28, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Text(NuvioText.string("Link this Mac")).jbs(28, .semibold).accessibilityAddTraits(.isHeader)
             switch auth.deviceLink {
             case .idle, .starting:
                 FLoader(label: "Getting a code")

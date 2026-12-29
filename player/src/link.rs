@@ -1,5 +1,6 @@
 use crate::daemon::Message;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,21 +9,23 @@ const NOTICE_GAP: Duration = Duration::from_secs(45);
 static NOTICES: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
 
 struct State {
-    version: u64,
     minted: Instant,
-    notified: Option<Instant>,
+    notified: Option<(Instant, &'static str)>,
     sink: Option<(String, mpsc::SyncSender<Message>)>,
     stopped: bool,
 }
 
 pub struct Link {
+    // Checked on every body chunk, including while the route mutex is held.
+    // Writers still hold state across the increment and the condvar wake.
+    version: AtomicU64,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Default for Link {
     fn default() -> Self {
-        Self { state: Mutex::new(State { version: 0, minted: Instant::now(),
+        Self { version: AtomicU64::new(0), state: Mutex::new(State { minted: Instant::now(),
             notified: None, sink: None, stopped: false }), changed: Condvar::new() }
     }
 }
@@ -35,7 +38,7 @@ impl Link {
         self.state.lock().expect("link state").sink = Some((key, sender));
     }
 
-    pub fn version(&self) -> u64 { self.state.lock().expect("link state").version }
+    pub fn version(&self) -> u64 { self.version.load(Ordering::Acquire) }
     pub fn stop(&self) {
         self.state.lock().expect("link state").stopped = true;
         self.changed.notify_all();
@@ -43,9 +46,9 @@ impl Link {
 
     pub fn swapped(&self) {
         let mut state = self.state.lock().expect("link state");
-        state.version += 1;
         state.minted = Instant::now();
         state.notified = None;
+        self.version.fetch_add(1, Ordering::Release);
         self.changed.notify_all();
     }
 
@@ -65,8 +68,8 @@ impl Link {
     /// Wake reads parked on an origin failure so they fetch again, without
     /// claiming a fresh link: the expiry clock (`minted`) keeps running.
     pub fn retry(&self) {
-        let mut state = self.state.lock().expect("link state");
-        state.version += 1;
+        let _state = self.state.lock().expect("link state");
+        self.version.fetch_add(1, Ordering::Release);
         self.changed.notify_all();
     }
 
@@ -81,8 +84,11 @@ impl Link {
     /// gently while the old link still works.
     fn notice(&self, age_only: bool) {
         let mut state = self.state.lock().expect("link state");
-        if age_only && !age_due(state.minted.elapsed()) { return; }
-        if state.notified.is_some_and(|last| last.elapsed() < NOTICE_GAP) { return; }
+        if state.stopped || (age_only && !age_due(state.minted.elapsed())) { return; }
+        // A proactive renewal may still be in flight when the CDN actually
+        // rejects the URL. Escalate once, without waiting out the 45 s gap.
+        if state.notified.is_some_and(|(last, reason)|
+            last.elapsed() < NOTICE_GAP && (age_only || reason == "status")) { return; }
         let Some((key, sender)) = state.sink.as_ref() else { return };
         let mut notices = NOTICES.lock().expect("link notice budget");
         while notices.front().is_some_and(|last| last.elapsed() >= Duration::from_secs(60)) {
@@ -91,27 +97,28 @@ impl Link {
         if notices.len() >= 20 { return; }
         let reason = if age_only { "age" } else { "status" };
         if sender.try_send(Message::Link(key.clone(), reason)).is_ok() {
-            notices.push_back(Instant::now());
-            state.notified = Some(Instant::now());
+            let now = Instant::now();
+            notices.push_back(now);
+            state.notified = Some((now, reason));
         }
     }
 
     #[cfg(test)]
     pub fn wait_for_swap(&self, version: u64, timeout: Duration) -> bool {
         let state = self.state.lock().expect("link state");
-        let (state, _) = self.changed.wait_timeout_while(state, timeout,
-            |state| state.version == version && !state.stopped).expect("link swap");
-        state.version != version
+        let (_state, _) = self.changed.wait_timeout_while(state, timeout,
+            |state| self.version() == version && !state.stopped).expect("link swap");
+        self.version() != version
     }
 
     pub fn wait_for_swap_until(&self, version: u64, cancelled: impl Fn() -> bool) -> bool {
-        let mut state = self.state.lock().expect("link state");
         loop {
-            if state.stopped || cancelled() { return false; }
-            if state.version != version { return true; }
-            let (next, _) = self.changed.wait_timeout(state, Duration::from_millis(100))
+            if cancelled() { return false; }
+            let state = self.state.lock().expect("link state");
+            if state.stopped { return false; }
+            if self.version() != version { return true; }
+            let (_state, _) = self.changed.wait_timeout(state, Duration::from_millis(100))
                 .expect("link swap");
-            state = next;
         }
     }
 
@@ -174,7 +181,7 @@ mod tests {
         {
             let mut state = link.state.lock().unwrap();
             state.minted = Instant::now() - Duration::from_secs(8200);
-            state.notified = Some(Instant::now());
+            state.notified = Some((Instant::now(), "age"));
         }
         let version = link.version();
         assert!(age_due(link.age()));
@@ -198,5 +205,35 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         link.notice_status(410);
         assert!(matches!(receiver.try_recv(), Ok(Message::Link(_, "status"))));
+    }
+
+    #[test]
+    fn redirect_and_media_success_need_no_refresh_or_notice_lock() {
+        let link = Link::default();
+        let (sender, receiver) = mpsc::sync_channel(4);
+        link.subscribe("route".into(), sender);
+        for status in [301, 302, 303, 307, 308, 206, 200] { link.notice_status(status); }
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(link.version(), 0);
+        link.retry();
+        assert!(link.wait_for_swap_until(0, || false));
+        assert_eq!(link.version(), 1);
+        link.renewed();
+        assert_eq!(link.version(), 1);
+    }
+
+    #[test]
+    fn rejection_during_proactive_renewal_escalates_once_immediately() {
+        let link = Link::default();
+        let (sender, receiver) = mpsc::sync_channel(4);
+        link.subscribe("route".into(), sender);
+        link.state.lock().unwrap().minted = Instant::now() - REFRESH_AGE;
+        link.check_age();
+        link.notice_status(403);
+        link.notice_status(410);
+        link.check_age();
+        assert!(matches!(receiver.try_recv(), Ok(Message::Link(_, "age"))));
+        assert!(matches!(receiver.try_recv(), Ok(Message::Link(_, "status"))));
+        assert!(receiver.try_recv().is_err());
     }
 }

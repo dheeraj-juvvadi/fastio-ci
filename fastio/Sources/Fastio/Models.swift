@@ -49,12 +49,25 @@ public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
     public var genres: [String]?
     public var releaseInfo: String?
     public var runtime: String?
+    public var status: String?
+    public var ageRating: String?
+    public var language: String?
     public var trailers: [AddonTrailerReference]?
     public var trailerStreams: [AddonTrailerReference]?
     public var videos: [Video]?
 
     public var imdbID: String? { IDParser.imdb(from: id) }
     public var tmdbID: Int? { IDParser.tmdb(from: id) }
+
+    // Keep references to the original initializer (including as a function
+    // value) valid. Calls that omit arguments use the defaults below.
+    public init(id: String, type: MediaType, name: String, year: Int?, poster: String?, background: String?,
+                logo: String?, description: String?, rating: Double?, genres: [String]?, releaseInfo: String?,
+                runtime: String?, videos: [Video]?) {
+        self.init(id: id, type: type, name: name, year: year, poster: poster, background: background,
+                  logo: logo, description: description, rating: rating, genres: genres, releaseInfo: releaseInfo,
+                  runtime: runtime, videos: videos, status: nil)
+    }
 
     public init(
         id: String,
@@ -69,7 +82,10 @@ public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
         genres: [String]? = nil,
         releaseInfo: String? = nil,
         runtime: String? = nil,
-        videos: [Video]? = nil
+        videos: [Video]? = nil,
+        status: String? = nil,
+        ageRating: String? = nil,
+        language: String? = nil
     ) {
         self.id = id
         self.type = type
@@ -84,12 +100,21 @@ public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
         self.releaseInfo = releaseInfo
         self.runtime = runtime
         self.videos = videos
+        self.status = status
+        self.ageRating = ageRating
+        self.language = language
     }
 
     enum CodingKeys: String, CodingKey {
         case id, type, name, poster, background, logo, description, genres
         case year, releaseInfo, runtime, videos, trailers, trailerStreams
+        case status, ageRating, language
         case rating = "imdbRating"
+    }
+
+    // Keep aliases out of CodingKeys so backups only write canonical fields.
+    private enum AddonKeys: String, CodingKey {
+        case certification, originalLanguage, original_language
     }
 
     public init(from decoder: Decoder) throws {
@@ -104,6 +129,18 @@ public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
         genres = try? c.decodeIfPresent([String].self, forKey: .genres)
         releaseInfo = try? c.decodeIfPresent(String.self, forKey: .releaseInfo)
         runtime = try? c.decodeIfPresent(String.self, forKey: .runtime)
+        let aliases = try decoder.container(keyedBy: AddonKeys.self)
+        func text<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) -> String? {
+            guard let raw = try? container.decode(String.self, forKey: key) else { return nil }
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }
+        func ratingText<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) -> String? {
+            text(container, key) ?? (try? container.decode(Int.self, forKey: key)).map(String.init)
+        }
+        status = text(c, .status)
+        ageRating = ratingText(c, .ageRating) ?? ratingText(aliases, .certification)
+        language = text(c, .language) ?? text(aliases, .originalLanguage) ?? text(aliases, .original_language)
         videos = (try? c.decodeIfPresent([Video].self, forKey: .videos)) ?? nil
         trailers = try? c.decodeIfPresent([AddonTrailerReference].self, forKey: .trailers)
         trailerStreams = try? c.decodeIfPresent([AddonTrailerReference].self, forKey: .trailerStreams)
@@ -136,6 +173,10 @@ public struct Video: Codable, Identifiable, Hashable, Sendable {
     public var released: String?
     public var thumbnail: String?
     public var overview: String?
+    /// Per-episode metadata supplied by an add-on. Runtime is in minutes.
+    public var rating: Double?
+    public var runtime: Int?
+    public var available: Bool?
 
     public init(
         id: String,
@@ -144,7 +185,10 @@ public struct Video: Codable, Identifiable, Hashable, Sendable {
         episode: Int? = nil,
         released: String? = nil,
         thumbnail: String? = nil,
-        overview: String? = nil
+        overview: String? = nil,
+        rating: Double? = nil,
+        runtime: Int? = nil,
+        available: Bool? = nil
     ) {
         self.id = id
         self.title = title
@@ -154,6 +198,9 @@ public struct Video: Codable, Identifiable, Hashable, Sendable {
         self.released = released
         self.thumbnail = thumbnail
         self.overview = overview
+        self.rating = rating.flatMap { $0.isFinite && $0 > 0 && $0 <= 10 ? $0 : nil }
+        self.runtime = runtime.flatMap { $0 > 0 && $0 <= Int.max / 60 ? $0 : nil }
+        self.available = available
     }
 
     public var label: String {
@@ -172,7 +219,7 @@ public struct Video: Codable, Identifiable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, season, episode, released, thumbnail, overview
+        case id, title, season, episode, released, thumbnail, overview, rating, runtime, available
     }
 
     public init(from decoder: Decoder) throws {
@@ -182,6 +229,20 @@ public struct Video: Codable, Identifiable, Hashable, Sendable {
         released = try? c.decodeIfPresent(String.self, forKey: .released)
         thumbnail = try? c.decodeIfPresent(String.self, forKey: .thumbnail)
         overview = try? c.decodeIfPresent(String.self, forKey: .overview)
+        if c.contains(.available) {
+            available = (try? c.decode(Bool.self, forKey: .available))
+                ?? (try? c.decode(String.self, forKey: .available)).flatMap { Bool($0.lowercased()) }
+        }
+        if c.contains(.rating) {
+            let value = (try? c.decode(Double.self, forKey: .rating))
+                ?? (try? c.decode(String.self, forKey: .rating)).flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            rating = value.flatMap { $0.isFinite && $0 > 0 && $0 <= 10 ? $0 : nil }
+        }
+        if c.contains(.runtime) {
+            let value = (try? c.decode(Int.self, forKey: .runtime))
+                ?? DetailFormatting.runtimeMinutes(try? c.decode(String.self, forKey: .runtime))
+            runtime = value.flatMap { $0 > 0 && $0 <= Int.max / 60 ? $0 : nil }
+        }
         let parsed = Video.parseID(id)
         if let s = try? c.decodeIfPresent(Int.self, forKey: .season) { season = s } else { season = parsed.season }
         if let e = try? c.decodeIfPresent(Int.self, forKey: .episode) { episode = e } else { episode = parsed.episode }
@@ -213,6 +274,26 @@ public struct BehaviorHints: Codable, Hashable, Sendable {
     }
 
     public init() {}
+
+    /// Descriptive hints are optional extras, so a wrongly typed one is only
+    /// ignored. Proxy headers decide whether the link opens and stay strict.
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        func number(_ key: CodingKeys) -> Int64? {
+            if let value = try? fields.decodeIfPresent(Int64.self, forKey: key) { return value }
+            if let value = try? fields.decodeIfPresent(Double.self, forKey: key) { return Int64(exactly: value.rounded()) }
+            return (try? fields.decodeIfPresent(String.self, forKey: key)).flatMap { Int64($0) }
+        }
+        cached = try? fields.decodeIfPresent(Bool.self, forKey: .cached)
+        notWebReady = try? fields.decodeIfPresent(Bool.self, forKey: .notWebReady)
+        bingeGroup = try? fields.decodeIfPresent(String.self, forKey: .bingeGroup)
+        filename = try? fields.decodeIfPresent(String.self, forKey: .filename)
+        videoHash = try? fields.decodeIfPresent(String.self, forKey: .videoHash)
+        videoSize = number(.videoSize)
+        fileIdx = number(.fileIdx).flatMap { Int(exactly: $0) }
+        countryWhitelist = try? fields.decodeIfPresent([String].self, forKey: .countryWhitelist)
+        proxyHeaders = try fields.decodeIfPresent(ProxyHeaders.self, forKey: .proxyHeaders)
+    }
 }
 
 enum StreamAvailability: Equatable {
@@ -359,9 +440,10 @@ public enum StreamTitleParser {
         let unit = text[unitRange].lowercased()
         // Decimal units to match what scrapers/titles mean by "GB" and
         // ByteCountFormatter's .file style used for display.
-        if unit.hasPrefix("g") { return Int64(value * 1_000_000_000) }
-        if unit.hasPrefix("m") { return Int64(value * 1_000_000) }
-        return nil
+        let multiplier = unit.hasPrefix("g") ? 1_000_000_000.0 : 1_000_000.0
+        // Badge previews can parse arbitrary addon filenames. An oversized
+        // number is an unusable hint, never a reason to trap the process.
+        return Int64(exactly: (value * multiplier).rounded(.towardZero))
     }
 
     private static let sizeRegex = try? NSRegularExpression(
@@ -579,6 +661,22 @@ public struct MetaResponse: Codable, Sendable {
 public struct StreamResponse: Codable, Sendable {
     public var streams: [Stream]?
     public init(streams: [Stream]? = nil) { self.streams = streams }
+
+    /// One malformed row must not cost an addon its whole answer. When no row
+    /// at all is readable the answer is still an error, not an empty list.
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        guard let rows = try fields.decodeIfPresent([LossyElement<Stream>].self, forKey: .streams) else { return }
+        let readable = rows.compactMap { try? $0.result.get() }
+        if readable.isEmpty, let first = rows.first { _ = try first.result.get() }
+        streams = readable
+    }
+}
+
+/// Keeps an array decodable when one of its elements is not.
+struct LossyElement<Value: Decodable>: Decodable {
+    let result: Result<Value, Error>
+    init(from decoder: Decoder) throws { result = Result { try Value(from: decoder) } }
 }
 
 /// Title hints parsed once per distinct hint text. The source picker sorts,

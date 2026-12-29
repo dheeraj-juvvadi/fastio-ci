@@ -50,24 +50,31 @@ private struct FGlassModifier<Surface: Shape>: ViewModifier {
     let interactive: Bool
     @Environment(\.darkGlass) private var darkGlass
     @Environment(\.flatControls) private var flatControls
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.motionPolicy) private var motion
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if style == .bright {
             content.background(Theme.ink, in: shape)
-        } else if style == .flat || reduceTransparency || flatControls {
+        } else if style == .flat || motion.opaqueSurfaces || flatControls {
             content.background(flatColor, in: shape)
+                .overlay {
+                    if motion.increaseContrast {
+                        shape.stroke(Theme.ink, lineWidth: 1.5)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
         } else {
             // Regular glass adapts to what is behind it; the clear variant left
             // white labels unreadable over bright artwork.
-            content.glassEffect(darkGlass ? .regular.tint(Theme.canvas.opacity(0.7)).interactive(interactive)
-                                : .regular.interactive(interactive), in: shape)
+            let responds = interactive && motion.allowsMotion
+            content.glassEffect(darkGlass ? .regular.tint(Theme.canvas.opacity(0.7)).interactive(responds)
+                                : .regular.interactive(responds), in: shape)
         }
     }
 
     private var flatColor: Color {
-        reduceTransparency ? Theme.raised : .white.opacity(style == .flat ? 0.05 : 0.10)
+        motion.opaqueSurfaces ? Theme.raised : .white.opacity(style == .flat ? 0.05 : 0.10)
     }
 }
 

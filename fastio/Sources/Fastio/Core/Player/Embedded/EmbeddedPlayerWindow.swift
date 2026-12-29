@@ -11,6 +11,7 @@ final class EmbeddedPlayerWindowController: NSObject {
     /// Only set when no app window was found and we had to open one.
     private var ownedWindow: NSWindow?
     private var overlay: EmbeddedPlayerOverlay?
+    private var presentedSession: UUID?
     private var mpv: EmbeddedMPV?
     private var keyMonitor: Any?
     private var observers: [NSObjectProtocol] = []
@@ -29,7 +30,7 @@ final class EmbeddedPlayerWindowController: NSObject {
     var isVisible: Bool { overlay != nil }
 
     func present(mpv: EmbeddedMPV, title: String, captions: PlayerCaptionChoices? = nil,
-                 sessionID: UUID, profileID: UUID?) {
+                 sessionID: UUID, profileID: UUID?, identity: PlaybackIdentity? = nil) {
         if let overlay, self.mpv === mpv, let hostWindow {
             overlay.sleepTimer.cancel()
             overlay.title = title
@@ -41,6 +42,10 @@ final class EmbeddedPlayerWindowController: NSObject {
         let appWindow = Self.appWindow()
         let window = appWindow ?? makeFallbackWindow()
         let overlay = EmbeddedPlayerOverlay(mpv: mpv, title: title)
+        presentedSession = sessionID
+        if let identity, Settings.shared.appearance.interfaceTheme == .nuvio {
+            overlay.configureDesktop(identity: identity, session: sessionID)
+        }
         overlay.configureCaptions(captions)
         overlay.onBack = { [weak self] in self?.closeFromUser() }
         if appWindow != nil {
@@ -76,12 +81,24 @@ final class EmbeddedPlayerWindowController: NSObject {
     /// Called by the session; does not call `onClose`.
     func close() { teardown(notify: false) }
 
+    func openMenu(_ route: PlaybackPanelRoute) -> Bool {
+        guard let overlay, !overlay.controlsLocked, route.sessionID == presentedSession,
+              !isPictureInPicture, route.current else { return false }
+        overlay.openMenu(route)
+        return true
+    }
+
     @discardableResult
     func setPictureInPicture(_ enabled: Bool) -> Bool {
         guard let overlay, let hostWindow, let mpv else { return false }
         if enabled == isPictureInPicture { return true }
-        if enabled { theater?.finish() }
-        if enabled, SystemPictureInPicture.isSupported, !IsolatedRun.isActive,
+        if enabled {
+            overlay.dismissCatalog()
+            theater?.finish()
+        }
+        // AVKit doesn't host custom controls. Only use the floating window
+        // when this particular file has a timed skip action to preserve.
+        if enabled, !overlay.hasTimedSkipControls, SystemPictureInPicture.isSupported, !IsolatedRun.isActive,
            SystemPictureInPicture.validGeometry(overlay.playerView.frame) {
             _ = overlay.dismissMenu()
             startSystemPictureInPicture(overlay: overlay, mpv: mpv)
@@ -103,6 +120,7 @@ final class EmbeddedPlayerWindowController: NSObject {
             let window = PlayerPictureInPicture(video: overlay.playerView, source: hostWindow,
                 title: overlay.title, aspect: overlay.aspect, paused: overlay.paused ?? false)
             pip = window
+            overlay.attachSkipControl(in: window.contentView)
             window.restore = { [weak self] in _ = self?.setPictureInPicture(false) }
             overlay.onAspect = { [weak window] in window?.updateRatio($0) }
             overlay.onPause = { [weak window] in window?.setPaused($0) }
@@ -116,6 +134,7 @@ final class EmbeddedPlayerWindowController: NSObject {
             window.showPanel()
         } else {
             dismissPictureInPicture()
+            overlay.attachSkipControl()
             overlay.restoreVideoView()
             if ownedWindow == nil {
                 EmbeddedPlayerPresenter.shared.overlay = overlay
@@ -242,6 +261,9 @@ final class EmbeddedPlayerWindowController: NSObject {
 
     private func teardown(notify: Bool) {
         guard overlay != nil else { return }
+        presentedSession = nil
+        overlay?.dismissCatalog()
+        overlay?.retireDesktop()
         dismissPictureInPicture()
         overlay?.sleepTimer.cancel()
         let handler = onClose
@@ -278,6 +300,8 @@ final class EmbeddedPlayerWindowController: NSObject {
         }
         watch(NSWindow.didEnterFullScreenNotification, on: window) { $0.pushFullscreen(true) }
         watch(NSWindow.didExitFullScreenNotification, on: window) { $0.pushFullscreen(false) }
+        watch(NSWindow.didMiniaturizeNotification, on: window) { $0.overlay?.dismissCatalog() }
+        watch(NSWindow.didResignKeyNotification, on: window) { $0.overlay?.cancelHold() }
         watch(NSWindow.willCloseNotification, on: window) {
             $0.theater?.relinquish()
             $0.closeFromUser()
@@ -318,6 +342,10 @@ final class EmbeddedPlayerWindowController: NSObject {
             return false
         }
         guard event.window === hostWindow else { return false }
+        if overlay?.controlsLocked == true, flags.isEmpty {
+            if event.keyCode == 53 { overlay?.unlockControls() }
+            return true
+        }
         if systemPiP != nil, flags == [.command, .option] && letter == "p" || flags.isEmpty && event.keyCode == 53 {
             return setPictureInPicture(false)
         }

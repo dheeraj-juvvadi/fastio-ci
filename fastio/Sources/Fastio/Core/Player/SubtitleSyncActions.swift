@@ -42,13 +42,15 @@ extension SubtitleSyncController {
         let revision = self.revision
         let generation = self.generation
         if indexTask == nil {
-            indexTask = Task.detached(priority: .utility) { try await SubtitleMkvIndex(url: mediaURL).read() }
+            let index = SubtitleMkvIndex(url: mediaURL, requestHeaders: requestHeaders, readSpot: readSpot)
+            indexTask = Task.detached(priority: .utility) { try await index.read() }
         }
         let indexTask = self.indexTask!
         syncTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let data = try await SubtitleSyncFetch.read(track.url, limit: 4 * 1024 * 1024)
+                try Task.checkCancellation()
                 let references = try await indexTask.value
                 try Task.checkCancellation()
                 let work = Task.detached(priority: .utility) {
@@ -71,6 +73,7 @@ extension SubtitleSyncController {
                 self.message = (error as? SubtitleSyncError)?.errorDescription
                     ?? SubtitleSyncError.unavailable.errorDescription!
                 // Allow an explicit retry after transient network or index failures.
+                self.indexTask?.cancel()
                 self.indexTask = nil
             }
         }

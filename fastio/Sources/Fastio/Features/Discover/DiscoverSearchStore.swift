@@ -4,6 +4,11 @@ import Combine
 @MainActor
 final class DiscoverSearchStore: ObservableObject {
     @Published private(set) var sections: [DiscoverSearchSection] = []
+    /// Publish in provider order in the desktop layout. Maintain this
+    /// projection once per response instead of sorting in each SwiftUI body.
+    private(set) var desktopSections: [DiscoverSearchSection] = []
+    private var requestOrder: [String: Int] = [:]
+    private var hideUnreleased = false
     @Published private(set) var isLoading = false
     @Published private(set) var emptyReason: SearchEmptyReason?
     @Published private(set) var errorMessage: String?
@@ -33,6 +38,7 @@ final class DiscoverSearchStore: ObservableObject {
     private var generation = UUID()
     private var searchTask: Task<Void, Never>?
     private var pageTasks: [String: Task<Void, Never>] = [:]
+    private var unfinished = Set<String>()
     private var preferenceKey: String {
         "fastio.search.combined.\(Settings.shared.activeProfileID?.uuidString ?? "guest")"
     }
@@ -119,11 +125,11 @@ final class DiscoverSearchStore: ObservableObject {
 
     func clear() {
         generation = UUID()
-        searchTask?.cancel()
-        searchTask = nil
-        pageTasks.values.forEach { $0.cancel() }
-        pageTasks = [:]
+        pauseRequests()
+        unfinished.removeAll()
         requests = []; query = ""; duplicatePages = [:]
+        requestOrder.removeAll(keepingCapacity: true)
+        desktopSections.removeAll(keepingCapacity: true)
         if !sections.isEmpty { sections = [] }
         if !failures.isEmpty { failures = [] }
         if !nextOffsets.isEmpty { nextOffsets = [:] }
@@ -136,10 +142,11 @@ final class DiscoverSearchStore: ObservableObject {
     }
 
     /// Called on every keystroke. Answers from what is known, at once.
-    func preview(query text: String, addons: [InstalledAddon]) {
+    func preview(query text: String, addons: [InstalledAddon], hideUnreleased: Bool = false) {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         clear()
         guard !value.isEmpty else { return }
+        self.hideUnreleased = hideUnreleased
         query = value
         best = known(value, addons: addons)
         isPending = true
@@ -149,7 +156,14 @@ final class DiscoverSearchStore: ObservableObject {
         let sources = Set(addons.filter { $0.enabled && $0.manifest != nil }.compactMap {
             AddonClient(urlString: $0.manifestURL).map { TitleIndex.source($0.manifestURL.absoluteString) }
         })
-        return index.matches(value, sources: sources, own: own(), limit: Self.bestLimit)
+        return allowed(index.matches(value, sources: sources, own: own(), limit: Self.bestLimit))
+    }
+
+    private func allowed(_ items: [MediaItem]) -> [MediaItem] {
+        guard hideUnreleased else { return items }
+        let policy = HomePreferences(hideUnreleased: true)
+        let now = Date()
+        return items.filter { policy.permits($0, now: now) }
     }
 
     private func extendBest(_ items: [MediaItem]) {
@@ -173,10 +187,11 @@ final class DiscoverSearchStore: ObservableObject {
         best = Array(next.prefix(Self.bestLimit))
     }
 
-    func search(query: String, addons: [InstalledAddon]) {
+    func search(query: String, addons: [InstalledAddon], hideUnreleased: Bool = false) {
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let kept = isPending && value == self.query ? best : nil
+        let kept = isPending && value == self.query && hideUnreleased == self.hideUnreleased ? best : nil
         clear()
+        self.hideUnreleased = hideUnreleased
         self.query = value
         guard !self.query.isEmpty else { return }
         best = kept ?? known(value, addons: addons)
@@ -187,6 +202,7 @@ final class DiscoverSearchStore: ObservableObject {
                 SearchCatalogRequest(addon: addon, catalog: $0)
             }
         }.filter { seenRequests.insert($0.id).inserted }
+        requestOrder = Dictionary(uniqueKeysWithValues: requests.enumerated().map { ($0.element.id, $0.offset) })
         if let selectedAddon, !requests.contains(where: { $0.addon.id == selectedAddon }) { self.selectedAddon = nil }
         if let selectedType, !requests.contains(where: { $0.catalog.type == selectedType }) { self.selectedType = nil }
         guard !requests.isEmpty else {
@@ -194,8 +210,32 @@ final class DiscoverSearchStore: ObservableObject {
             return
         }
         isLoading = true
-        let run = generation, pending = requests, fetch = fetchPage
+        unfinished = Set(requests.map(\.id))
+        startFirstPages(requests)
+    }
+
+    /// Losing focus suspends unfinished work, not the displayed answer.
+    /// Keep the session and all completed providers, including empty results.
+    func pauseRequests() {
+        searchTask?.cancel()
+        searchTask = nil
+        pageTasks.values.forEach { $0.cancel() }
+        pageTasks.removeAll()
+    }
+
+    func resumeRequests() {
+        if isLoading, searchTask == nil {
+            startFirstPages(requests.filter { unfinished.contains($0.id) })
+        }
+        for id in loadingGroups where pageTasks[id] == nil {
+            if let request = requests.first(where: { $0.id == id }) { startPage(request) }
+        }
+    }
+
+    private func startFirstPages(_ pending: [SearchCatalogRequest]) {
+        let run = generation, value = query, fetch = fetchPage
         searchTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             await withTaskGroup(of: (String, SearchPageResult).self) { group in
                 var iterator = pending.makeIterator()
                 for _ in 0..<8 {
@@ -205,6 +245,7 @@ final class DiscoverSearchStore: ObservableObject {
                 }
                 for await (id, result) in group {
                     guard !Task.isCancelled, let self, self.generation == run else { group.cancelAll(); break }
+                    self.unfinished.remove(id)
                     self.apply(result, id: id, offset: 0)
                     if let request = iterator.next() {
                         group.addTask { (request.id, await fetch(request, value, 0)) }
@@ -212,6 +253,7 @@ final class DiscoverSearchStore: ObservableObject {
                 }
             }
             guard let self, !Task.isCancelled, self.generation == run else { return }
+            self.searchTask = nil
             self.isLoading = false
             self.updateEmptyState()
         }
@@ -223,10 +265,16 @@ extension DiscoverSearchStore {
         guard !isLoading, !loadingGroups.contains(id),
               let request = requests.first(where: { $0.id == id }),
               (retry && failures.contains { $0.id == id }) || nextOffsets[id] != nil else { return }
-        let offset = nextOffsets[id] ?? 0, run = generation, value = query, fetch = fetchPage
         loadingGroups.insert(id)
         failures.removeAll { $0.id == id }
+        startPage(request)
+    }
+
+    private func startPage(_ request: SearchCatalogRequest) {
+        let id = request.id
+        let offset = nextOffsets[id] ?? 0, run = generation, value = query, fetch = fetchPage
         pageTasks[id] = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             let result = await fetch(request, value, offset)
             guard let self, !Task.isCancelled, self.generation == run else { return }
             self.apply(result, id: id, offset: offset)
@@ -245,15 +293,19 @@ extension DiscoverSearchStore {
         }
         let previous = offset == 0 ? [] : (sections.first { $0.id == id }?.items ?? [])
         var seen = Set(previous.map { "\($0.type.rawValue):\($0.id)" })
-        let fresh = result.items.filter { seen.insert("\($0.type.rawValue):\($0.id)").inserted }
+        let fresh = allowed(result.items).filter { seen.insert("\($0.type.rawValue):\($0.id)").inserted }
         let merged = previous + fresh
         let place = sections.firstIndex { $0.id == id }
-        sections.removeAll { $0.id == id }
+        desktopSections.removeAll { $0.id == id }
         // A finished group keeps its place; a new one goes below what is shown.
         if !merged.isEmpty {
-            if let place { sections.insert(request.section(items: merged), at: min(place, sections.count)) }
-            else { sections.append(request.section(items: merged)) }
-        }
+            let section = request.section(items: merged)
+            let ordinal = requestOrder[id] ?? .max
+            let slot = desktopSections.firstIndex { (requestOrder[$0.id] ?? .max) > ordinal }
+            desktopSections.insert(section, at: slot ?? desktopSections.endIndex)
+            if let place { sections[place] = section }
+            else { sections.append(section) }
+        } else if let place { sections.remove(at: place) }
         if offset == 0 { extendBest(merged) }
         duplicatePages[id] = fresh.isEmpty ? (duplicatePages[id] ?? 0) + 1 : 0
         nextOffsets[id] = request.catalog.canPaginate && !result.items.isEmpty && duplicatePages[id, default: 0] < 3

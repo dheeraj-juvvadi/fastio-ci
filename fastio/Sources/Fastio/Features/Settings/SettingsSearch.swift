@@ -49,6 +49,15 @@ enum SettingsSearchIndex {
     static let entries: [SettingsSearchEntry] = [
         .init(id: "live-tv", title: "Live TV", subtitle: "IPTV, M3U playlists, Xtream providers and XMLTV guides.",
               context: "Sources", systemImage: "antenna.radiowaves.left.and.right", route: .sources),
+        .init(id: "controller-input", title: "Controller Input",
+              subtitle: "Use a gamepad to navigate and control playback.",
+              context: "Advanced", systemImage: "gamecontroller", route: .advanced),
+        .init(id: "controller-sounds", title: "Controller & Keyboard Sounds",
+              subtitle: "Play audio feedback during keyboard and controller navigation.",
+              context: "Advanced", systemImage: "speaker.wave.2", route: .advanced),
+        .init(id: "interface-theme", title: "Interface",
+              subtitle: "Switch between the Nuvio and Fastio interfaces.",
+              context: "Appearance", systemImage: "rectangle.3.group", route: .appearance),
         .init(id: "agent-control", title: "Control from other apps",
               subtitle: "Let scripts, assistants and the command line control this profile.",
               context: "Advanced", systemImage: "terminal", route: .advanced),
@@ -125,7 +134,7 @@ enum SettingsSearchIndex {
               subtitle: "Poster shape, badges and titles.",
               context: "Layout", systemImage: "photo.artframe", route: .posters),
         .init(id: "streams", title: "Streams",
-              subtitle: "Stream badges, filtering and display rules.",
+              subtitle: "Stream badges, addon logos and display rules.",
               context: "Layout", systemImage: "list.bullet.rectangle", route: .streams),
         .init(id: "detail-page", title: "Title page",
               subtitle: "Detail page hero, metadata and episode layout.",
@@ -133,17 +142,14 @@ enum SettingsSearchIndex {
         .init(id: "stream-addon-logo", title: "Addon logo",
               subtitle: "Show the addon logo on each stream.",
               context: "Streams", systemImage: "list.bullet.rectangle", route: .streams),
-        .init(id: "stream-background", title: "Stream background",
-              subtitle: "Background treatment for stream rows.",
-              context: "Streams", systemImage: "list.bullet.rectangle", route: .streams),
         .init(id: "stream-size-badges", title: "Size badges",
-              subtitle: "Show file size, quality and source badges.",
+              subtitle: "Show the file size for each stream.",
               context: "Streams", systemImage: "list.bullet.rectangle", route: .streams),
         .init(id: "stream-badge-position", title: "Badge position",
               subtitle: "Where badges sit on the stream row.",
               context: "Streams", systemImage: "list.bullet.rectangle", route: .streams),
-        .init(id: "stream-badge-urls", title: "Badge URL rules",
-              subtitle: "Match badges against stream URLs.",
+        .init(id: "stream-badge-urls", title: "Fusion badge URLs",
+              subtitle: "Badge URL rules for streams.",
               context: "Streams", systemImage: "list.bullet.rectangle", route: .streams),
         .init(id: "media-servers", title: "Media Servers",
               subtitle: "Plex, Jellyfin, Emby and Silo libraries.",
@@ -212,8 +218,14 @@ enum SettingsSearchIndex {
               subtitle: "Installed build, Fastio release channels and update availability.",
               context: "Advanced", systemImage: "arrow.down.circle", route: .advanced),
         .init(id: "export-diagnostics", title: "Export diagnostics",
-              subtitle: "Version, cache sizes and the redacted player log.",
+              subtitle: "Version, cache sizes and previous launch summary.",
               context: "Advanced", systemImage: "stethoscope", route: .advanced),
+        .init(id: "include-player-log", title: "Include player log in export",
+              subtitle: "Add the recent player log to a local diagnostics file.",
+              context: "Advanced", systemImage: "doc.text", route: .advanced),
+        .init(id: "prune-responses", title: "Remove expired responses",
+              subtitle: "Remove outdated cache files while keeping usable metadata.",
+              context: "Advanced", systemImage: "internaldrive", route: .advanced),
         .init(id: "clear-cw-cache", title: "Refresh continue watching",
               subtitle: "Reload this profile's saved continue-watching rows.",
               context: "Advanced", systemImage: "internaldrive.fill", route: .advanced),
@@ -383,7 +395,66 @@ enum SettingsSearchIndex {
         return result
     }()
 
+    static let desktopEntries: [SettingsSearchEntry] = {
+        var rows: [SettingsSearchEntry] = []
+        func group(_ route: SettingsRoute, _ id: String, _ context: String, _ symbol: String, _ titles: [String]) {
+            for title in titles {
+                rows.append(.init(id: id + title, title: title, subtitle: context, context: context,
+                                  systemImage: symbol, route: route))
+            }
+        }
+        group(.home, "nuvio-home-", "Home Layout", "house", [
+            "Show Hero Section", "Background Mode", "Show Catalog Type", "Hide Unreleased Content", "Hero Catalogs",
+            "Follow addons order", "Keep Home focused on return"
+        ])
+        group(.continueWatching, "nuvio-continue-", "Continue Watching", "play.circle", [
+            "Show Continue Watching", "Poster Card Style", "Prefer Episode Thumbnails in Continue Watching",
+            "Next Up From Furthest Episode", "Show Unaired Next Up Episodes", "Show Premieres in Continue Watching",
+            "Prefer Episode Thumbnails in Calendar", "Blur Unwatched in Calendar",
+            "Blur Unwatched in Continue Watching", "Sort Order", "On Select", "Resume prompt on launch"
+        ])
+        group(.meta, "nuvio-meta-", "Detail Page", "rectangle.on.rectangle", [
+            "Detail Page", "Background Mode", "Hero Trailer Playback", "Tab Layout", "Overall Ratings",
+            "Episode Ratings", "Shuffle", "Episode Cards", "Blur Unwatched Episodes", "Show MDBList ratings",
+            "Episodes", "Production", "Cast", "Comments", "Trailers", "Details", "Collection", "More like this", "Reset"
+        ])
+        group(.posters, "nuvio-posters-", "Poster Card Style", "photo", [
+            "Width", "Corner Radius", "Landscape Posters", "Hide labels", "Always backdrop with logo for landscape posters",
+            "Animated artwork", "Show \"In library\" badge", "Card Depth", "Enable depth effect",
+            "Fine-tune", "Top sheen", "Edge coverage", "Edge glow"
+        ])
+        group(.posters, "poster-hover-nuvio-", "Hover Preview", "film", [
+            "Enable Hover Preview", "Open Delay", "Preview Trailers", "Play with Sound", "Trailer Start Time",
+            "Home banner trailers"
+        ])
+        group(.appearance, "v3-navigation-desktop-", "Layout", "sidebar.left", [
+            "Desktop Navigation", "Sidebar Style", "Top Bar Style", "Glass glow"
+        ])
+        group(.appearance, "nuvio-appearance-", "Appearance", "paintpalette", [
+            "AMOLED Black", "App Language", "App Icon", "Custom", "Show additional palettes"
+        ])
+        group(.streams, "nuvio-stream-display-", "Streams", "list.bullet.rectangle", ["Show in player"])
+        group(.playback, "nuvio-selection-", "Stream selection", "line.3.horizontal.decrease", [
+            "Filters", "Automatic source scope", "Time per source", "Maximum startup attempts"
+        ])
+        rows.append(.init(id: "nuvio-selection-wait", title: "Wait for sources",
+                          subtitle: "Wait time before autoplay chooses a stream.", context: "Stream selection",
+                          systemImage: "timer", route: .playback))
+        group(.playback, "nuvio-video-", "Video", "film", ["Decoder priority", "Decode threads"])
+        return rows
+    }()
+
+    // Keep the legacy Home deep link intact, but offer only the Catalogs
+    // destination for this control in desktop search, regardless of query.
+    static let desktopIndex: [SettingsSearchEntry] = ServiceSettingsSearch.entries
+        + desktopEntries.filter { $0.id != "nuvio-home-Follow addons order" }
+        + entries + additionalEntries
+
     @MainActor static func results(for query: String) -> [SettingsSearchEntry] {
+        results(for: query, desktop: false)
+    }
+
+    @MainActor static func results(for query: String, desktop: Bool) -> [SettingsSearchEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         var seen: Set<String> = []
@@ -391,6 +462,11 @@ enum SettingsSearchIndex {
             SettingsSearchEntry(id: "addon-\(addon.id)", title: addon.name,
                                 subtitle: "Enable, configure or reorder this addon.", context: "Addons",
                                 systemImage: "puzzlepiece.extension", route: .addons)
+        }
+        if CrashReporting.shared.previousRun != nil {
+            dynamicEntries.append(.init(id: "previous-launch", title: "Previous launch",
+                                        subtitle: "Review the local crash or interrupted shutdown summary.",
+                                        context: "Diagnostics", systemImage: "stethoscope", route: .advanced))
         }
         dynamicEntries += Settings.shared.profiles.map { profile in
             SettingsSearchEntry(id: "profile-\(profile.id)", title: profile.name,
@@ -432,19 +508,25 @@ enum SettingsSearchIndex {
                                             systemImage: "puzzlepiece", route: .plugins))
             }
         }
-        let combined = entries + additionalEntries + dynamicEntries
-        return combined.filter {
-            $0.title.localizedCaseInsensitiveContains(trimmed)
-                || $0.subtitle.localizedCaseInsensitiveContains(trimmed)
-                || $0.context.localizedCaseInsensitiveContains(trimmed)
-                || $0.area.title.localizedCaseInsensitiveContains(trimmed)
-        }.filter { seen.insert("\($0.route)-\($0.title)").inserted }
-            .sorted { left, right in
-                let categories = SettingsArea.allCases
-                let leftIndex = categories.firstIndex(of: left.area) ?? 0
-                let rightIndex = categories.firstIndex(of: right.area) ?? 0
-                if leftIndex != rightIndex { return leftIndex < rightIndex }
-                return (combined.firstIndex(of: left) ?? 0) < (combined.firstIndex(of: right) ?? 0)
+        let combined = (desktop ? desktopIndex : entries + additionalEntries) + dynamicEntries
+        let categories = SettingsArea.allCases
+        var buckets = Array(repeating: [SettingsSearchEntry](), count: categories.count)
+        for entry in combined {
+            if desktop && entry.id == "v3-home-Hero style" { continue }
+            if desktop && entry.route == .meta && !entry.id.hasPrefix("nuvio-meta-") { continue }
+            let area = entry.area
+            let matched = entry.title.localizedCaseInsensitiveContains(trimmed)
+                || entry.subtitle.localizedCaseInsensitiveContains(trimmed)
+                || entry.context.localizedCaseInsensitiveContains(trimmed)
+                || area.title.localizedCaseInsensitiveContains(trimmed)
+            if !matched {
+                guard desktop && (NuvioText.string(entry.title).localizedCaseInsensitiveContains(trimmed)
+                               || NuvioText.string(entry.context).localizedCaseInsensitiveContains(trimmed)) else { continue }
             }
+            let key = "\(entry.route)-\(entry.title)"
+            guard seen.insert(desktop ? key.lowercased() : key).inserted else { continue }
+            buckets[categories.firstIndex(of: area) ?? 0].append(entry)
+        }
+        return buckets.flatMap { $0 }
     }
 }

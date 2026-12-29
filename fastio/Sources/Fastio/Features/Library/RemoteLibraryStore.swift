@@ -10,12 +10,29 @@ import CryptoKit
     private var generation = UUID()
 
     static func identity(source: LibrarySource, profileID: UUID?, state: TrackerAuthState?) -> String {
-        let encoded = (try? JSONEncoder().encode(state)) ?? Data()
+        // The same account must keep its scroll state and disk snapshot
+        // across independent renders and launches.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let encoded = (try? encoder.encode(state)) ?? Data()
         let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
         return "\(profileID?.uuidString ?? "guest"):\(source.rawValue):\(digest)"
     }
 
     func load(source: LibrarySource, profileID: UUID?, identity: String, connected: Bool) async {
+        await load(source: source, profileID: profileID, identity: identity, connected: connected, reuseCached: false)
+    }
+
+    func release() {
+        generation = UUID()
+        snapshot = nil
+        loading = false
+        error = nil
+        identity = ""
+    }
+
+    func load(source: LibrarySource, profileID: UUID?, identity: String, connected: Bool, reuseCached: Bool) async {
+        guard !Task.isCancelled else { return }
         let generation = UUID()
         self.generation = generation
         self.identity = identity
@@ -32,11 +49,16 @@ import CryptoKit
         guard source.provider != nil else { return }
         let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         let file = ProfileLibraryStorage.file("remote-library-\(digest)", profileID: profileID)
-        if let data = try? Data(contentsOf: file) {
-            snapshot = try? JSONDecoder().decode(RemoteLibrarySnapshot.self, from: data)
-        }
         loading = true
         defer { if self.generation == generation { loading = false } }
+        let saved = await Task.detached(priority: .utility) { () -> RemoteLibrarySnapshot? in
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return try? JSONDecoder().decode(RemoteLibrarySnapshot.self, from: data)
+        }.value
+        guard !Task.isCancelled, self.generation == generation,
+              Settings.shared.activeProfileID == profileID else { return }
+        snapshot = saved
+        if reuseCached, saved != nil { return }
         do {
             var result = try await RemoteLibraryClient.fetch(source)
             guard !Task.isCancelled, self.generation == generation,

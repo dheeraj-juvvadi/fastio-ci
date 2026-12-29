@@ -9,7 +9,7 @@ enum DaemonDiagnostic {
         let events: Set<String> = ["origin", "origin-issued", "origin-first-byte", "origin-done",
             "origin-transport-retry", "origin-body-retry", "origin-size", "origin-size-rejected",
             "origin-budget-wait", "origin-conn-wait", "origin_down", "client-req", "client-done",
-            "client-wait", "seek-new", "seek-reuse", "origin-idle-timeout", "origin-range-mismatch"]
+            "client-wait", "client-416", "starved-lane", "seek-new", "seek-reuse", "origin-idle-timeout", "origin-range-mismatch"]
         let name = String(parts[1])
         guard events.contains(name) else { return nil }
         let fields = parts.dropFirst(2).compactMap { part -> String? in

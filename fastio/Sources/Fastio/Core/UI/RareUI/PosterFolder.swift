@@ -4,26 +4,26 @@ import SwiftUI
 // Copyright (c) 2026 Swami Malode. Licence notice: RareUINotice.swift.
 
 /// A collection as a folder: up to three posters peek out of it, fanned a
-/// little. On hover they lift and fan wider, each a beat after the one in
-/// front, while the folder's front flap tips back to show them. Drawn on
+/// little. On hover they lift together while the flap tips back. Drawn on
 /// Rare UI's 321 × 270 grid and scaled to fit.
 struct PosterFolder: View {
     let posters: [URL]
     var hovered = false
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
+    private var raised: Bool { hovered && motion.allowsMotion }
 
     private static let base = CGSize(width: 321, height: 270)
     private static let card = CGSize(width: 164, height: 214)
 
     /// Rest and hover poses for the back, middle and front card.
-    private struct Pose { let x: CGFloat; let y: CGFloat; let turn: Double; let delay: Double }
-    private static let rest = [Pose(x: 40, y: -10, turn: 10, delay: 0),
-                               Pose(x: 3, y: -20, turn: 2, delay: 0),
-                               Pose(x: -40, y: -22, turn: -5, delay: 0)]
-    private static let lifted = [Pose(x: 40, y: -30, turn: 14, delay: 0.12),
-                                 Pose(x: 3, y: -35, turn: -1, delay: 0.06),
-                                 Pose(x: -40, y: -44, turn: -9, delay: 0)]
+    private struct Pose { let x: CGFloat; let y: CGFloat; let turn: Double }
+    private static let rest = [Pose(x: 40, y: -10, turn: 10),
+                               Pose(x: 3, y: -20, turn: 2),
+                               Pose(x: -40, y: -22, turn: -5)]
+    private static let lifted = [Pose(x: 40, y: -30, turn: 14),
+                                 Pose(x: 3, y: -35, turn: -1),
+                                 Pose(x: -40, y: -44, turn: -9)]
 
     var body: some View {
         GeometryReader { proxy in
@@ -48,7 +48,7 @@ struct PosterFolder: View {
     }
 
     private func card(_ index: Int) -> some View {
-        let pose = (hovered ? Self.lifted : Self.rest)[index]
+        let pose = (raised ? Self.lifted : Self.rest)[index]
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         return ZStack {
             shape.fill(Theme.raised)
@@ -66,23 +66,26 @@ struct PosterFolder: View {
         .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
         .rotationEffect(.degrees(pose.turn))
         .offset(x: pose.x, y: pose.y)
-        .animation(reduceMotion ? nil : .interpolatingSpring(stiffness: 120, damping: 13).delay(pose.delay),
-                   value: hovered)
+        .animation(motion.movement(Motion.lift), value: raised)
     }
 
     /// The front of the folder, hinged at its bottom edge.
     private var flap: some View {
-        FolderFlap()
-            .fill(.ultraThinMaterial)
-            .overlay(FolderFlap().fill(Theme.raised2.opacity(0.55)))
-            .overlay(FolderFlap().stroke(.white.opacity(0.1), lineWidth: 1))
+        Group {
+            if motion.opaqueSurfaces { FolderFlap().fill(Theme.raised2) }
+            else {
+                FolderFlap().fill(.ultraThinMaterial)
+                    .overlay(FolderFlap().fill(Theme.raised2.opacity(0.55)))
+            }
+        }
+            .overlay(FolderFlap().stroke(.white.opacity(motion.increaseContrast ? 0.75 : 0.1), lineWidth: 1))
             .frame(width: 321, height: 241)
             // Top edge leans away from the viewer (CSS rotateX(-15deg / -45deg)).
-            .rotation3DEffect(.degrees(hovered ? 45 : 15), axis: (x: 1, y: 0, z: 0),
+            .rotation3DEffect(.degrees(raised ? 45 : 15), axis: (x: 1, y: 0, z: 0),
                               anchor: .bottom, perspective: 0.4)
             .offset(y: 16)
             .shadow(color: .black.opacity(0.3), radius: 10, y: -2)
-            .animation(reduceMotion ? nil : .interpolatingSpring(stiffness: 120, damping: 14), value: hovered)
+            .animation(motion.movement(Motion.lift), value: raised)
     }
 }
 

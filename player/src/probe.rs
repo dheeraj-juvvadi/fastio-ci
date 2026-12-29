@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Hard ceiling on any single ffprobe invocation. `-rw_timeout`, `-probesize`
@@ -16,20 +17,29 @@ use std::time::{Duration, Instant};
 /// container or the network does.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(15);
 
-/// Limits applied to every ffprobe call. Without them ffprobe will read as much
-/// of a *remote* file as it takes to identify the streams — through a proxy that
-/// is minutes for a large remux. `20M` probesize and `10M` (µs) analyzeduration
-/// bound the read; `-rw_timeout` (µs) bounds a single stalled socket so the
-/// child exits instead of blocking on a dead connection.
-const PROBE_ARGS: [&str; 6] =
+// Playback only needs a late colour decision and duration. Keep the stream
+// analysis within the usual 2 MiB opening range. Explicit probe/plan commands
+// retain the deeper scan for sparse audio tracks and unusual containers.
+const PLAYBACK_ARGS: [&str; 6] =
+    ["-probesize", "2M", "-analyzeduration", "2M", "-rw_timeout", "5000000"];
+const INSPECT_ARGS: [&str; 6] =
     ["-probesize", "20M", "-analyzeduration", "10M", "-rw_timeout", "10000000"];
 
-/// Run ffprobe with a hard wall-clock deadline. The child is polled rather than
-/// waited on, killed at the deadline, and a clear timeout error is returned, so
-/// no caller can block on a wedged probe. stdout is drained on a helper thread:
-/// a body larger than the pipe buffer would otherwise keep the child alive past
-/// the deadline and defeat the watchdog.
+// Ask for stream and frame side data in the *same* demux pass. A second
+// ffprobe would reopen the URL even for ordinary SDR files. Limit packet
+// decoding to a short prefix, allowing audio to precede the video keyframe.
+// -select_streams v:0 would also discard the audio track descriptions.
+const ENTRIES: &str = concat!(
+    "format=format_name,duration:",
+    "stream=index,codec_type,codec_name,codec_tag_string,pix_fmt,color_transfer,",
+    "color_primaries,bits_per_raw_sample,width,height,channels,sample_rate,profile:",
+    "stream_side_data:frame=stream_index,media_type:frame_side_data"
+);
+
+/// Drain stdout concurrently so a full pipe cannot deadlock the child. EOF
+/// wakes the caller immediately, without a 50 ms poll at the end of every run.
 fn run_ffprobe(args: &[&str], deadline: Duration) -> Result<Vec<u8>> {
+    let start = Instant::now();
     let mut child = Command::new("ffprobe")
         .args(args)
         .stdin(Stdio::null())
@@ -38,41 +48,35 @@ fn run_ffprobe(args: &[&str], deadline: Duration) -> Result<Vec<u8>> {
         .spawn()
         .context("running ffprobe (is it on PATH?)")?;
     let mut out = child.stdout.take().expect("piped stdout");
-    let reader = std::thread::spawn(move || {
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
-        buf
+        let _ = send.send(out.read_to_end(&mut buf).map(|_| buf));
     });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                let buf = reader.join().unwrap_or_default();
-                if !st.success() {
-                    bail!("ffprobe exited with {st}");
+    let result = (|| {
+        let output = receive.recv_timeout(deadline.saturating_sub(start.elapsed()));
+        if let Ok(output) = output {
+            let bytes = output.context("reading ffprobe output")?;
+            // A child can close stdout before exiting. Keep the deadline
+            // active in that interval, too.
+            loop {
+                if let Some(status) = child.try_wait().context("waiting for ffprobe")? {
+                    if !status.success() { bail!("ffprobe exited with {status}"); }
+                    return Ok(bytes);
                 }
-                return Ok(buf);
-            }
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    bail!(
-                        "ffprobe timed out after {}s - source unresponsive or too large to probe",
-                        deadline.as_secs()
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(e).context("waiting for ffprobe");
+                let remaining = deadline.saturating_sub(start.elapsed());
+                if remaining.is_zero() { break; }
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
             }
         }
+        bail!("ffprobe timed out after {}s - source unresponsive or too large to probe",
+            deadline.as_secs())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -128,10 +132,10 @@ fn primaries_of(v: &str) -> Primaries {
 }
 
 fn bit_depth(pix: &str, raw: &Value) -> u8 {
-    if let Some(b) = raw.as_u64() {
-        if b >= 8 {
-            return b as u8;
-        }
+    // ffprobe commonly prints bits_per_raw_sample as a JSON string.
+    // A short probe can know this before the pixel format is available.
+    if let Some(bits) = raw.as_u64().or_else(|| raw.as_str()?.parse().ok()) {
+        if (8..=16).contains(&bits) { return bits as u8; }
     }
     if pix.contains("12") {
         12
@@ -151,12 +155,6 @@ struct SideCtx {
     light: Option<ContentLight>,
     dv: Option<DvInfo>,
     hdr10plus: bool,
-}
-
-impl SideCtx {
-    fn is_empty(&self) -> bool {
-        self.mastering.is_none() && self.light.is_none() && self.dv.is_none() && !self.hdr10plus
-    }
 }
 
 fn apply_side(v: &Value, c: &mut SideCtx) {
@@ -188,28 +186,20 @@ fn apply_side(v: &Value, c: &mut SideCtx) {
     }
 }
 
-/// Read side data from the first decoded frame (one frame only, cheap).
-fn frame_side(input: &str) -> Option<Value> {
-    let mut args: Vec<&str> = vec![
-        "-v", "quiet", "-print_format", "json", "-select_streams", "v:0",
-        "-show_frames", "-read_intervals", "%+#1", "-show_entries",
-        "frame=side_data_list",
-    ];
-    args.extend_from_slice(&PROBE_ARGS);
-    args.push(input);
-    let out = run_ffprobe(&args, PROBE_DEADLINE).ok()?;
-    let j: Value = serde_json::from_slice(&out).ok()?;
-    Some(j["frames"][0]["side_data_list"].clone())
+pub fn probe(input: &str) -> Result<MediaInfo> {
+    probe_with(input, false, run_ffprobe)
 }
 
-pub fn probe(input: &str) -> Result<MediaInfo> {
-    let mut args: Vec<&str> =
-        vec!["-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"];
-    args.extend_from_slice(&PROBE_ARGS);
-    args.push(input);
-    let out = run_ffprobe(&args, PROBE_DEADLINE)?;
+fn probe_with(input: &str, playback: bool,
+    run: impl FnOnce(&[&str], Duration) -> Result<Vec<u8>>) -> Result<MediaInfo> {
+    let mut args = vec![
+        "-v", "quiet", "-print_format", "json", "-show_entries", ENTRIES,
+        "-read_intervals", "%+#16", "-skip_frame", "nokey", "-threads", "1",
+    ];
+    args.extend_from_slice(if playback { &PLAYBACK_ARGS } else { &INSPECT_ARGS });
+    args.extend(["-i", input]);
+    let out = run(&args, PROBE_DEADLINE)?;
     let j: Value = serde_json::from_slice(&out).context("parsing ffprobe json")?;
-
     let container = j["format"]["format_name"].as_str().unwrap_or("?").to_string();
     let duration_s = j["format"]["duration"]
         .as_str()
@@ -229,14 +219,14 @@ pub fn probe(input: &str) -> Result<MediaInfo> {
     let depth = bit_depth(pix, &v["bits_per_raw_sample"]);
 
     let mut sm = SideCtx::default();
-    apply_side(&v["side_data_list"], &mut sm);
-    // Many muxers keep the HDR SEI in the bitstream rather than the container,
-    // so if the stream-level side data was empty we decode one frame and re-read.
-    if sm.is_empty() {
-        if let Some(list) = frame_side(input) {
-            apply_side(&list, &mut sm);
-        }
+    // Audio and secondary video frames can come first. Use only this
+    // stream's SEI, then prefer any explicit container values (e.g. dvcC).
+    if let Some(frame) = j["frames"].as_array().and_then(|frames| frames.iter().find(|frame| {
+        frame["media_type"] == "video" && frame["stream_index"] == v["index"]
+    })) {
+        apply_side(&frame["side_data_list"], &mut sm);
     }
+    apply_side(&v["side_data_list"], &mut sm);
     let SideCtx { mastering, light, mut dv, hdr10plus } = sm;
     let tag = v["codec_tag_string"].as_str().unwrap_or("");
     if dv.is_none() && (tag == "dvh1" || tag == "dvhe") {
@@ -290,14 +280,77 @@ pub fn probe(input: &str) -> Result<MediaInfo> {
     })
 }
 
-/// Kick a bounded probe off on its own thread and hand back a receiver. The
-/// playback path uses this so it can wait a short budget for the colour
-/// decision and otherwise start immediately on a conservative default, rather
-/// than ever blocking the first frame on ffprobe.
+/// The player starts on a conservative default while this late probe runs.
 pub fn spawn_probe(input: String) -> std::sync::mpsc::Receiver<Result<MediaInfo>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(probe(&input));
+        let _ = tx.send(probe_with(&input, true, run_ffprobe));
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn playback_reads_audio_and_frame_hdr_from_a_single_probe() {
+        let input = "http://127.0.0.1:1234/stream";
+        let info = probe_with(input, true, |args, deadline| {
+            assert_eq!(deadline, PROBE_DEADLINE);
+            assert_eq!(args.iter().filter(|&&arg| arg == input).count(), 1);
+            assert!(args.windows(2).any(|w| w == ["-probesize", "2M"]));
+            assert!(args.windows(2).any(|w| w == ["-read_intervals", "%+#16"]));
+            assert!(args.contains(&ENTRIES));
+            assert!(!args.contains(&"-select_streams"));
+            Ok(serde_json::to_vec(&json!({
+                "format": {"format_name":"matroska,webm", "duration":"123.5"},
+                "streams": [
+                    {"index":0, "codec_type":"audio", "codec_name":"eac3", "channels":6, "sample_rate":"48000"},
+                    {"index":1, "codec_type":"video", "codec_name":"hevc", "pix_fmt":"yuv420p10le",
+                     "color_transfer":"smpte2084", "color_primaries":"bt2020", "width":3840, "height":2160}
+                ],
+                "frames": [
+                    {"stream_index":0, "media_type":"audio"},
+                    {"stream_index":2, "media_type":"video", "side_data_list":[{"side_data_type":"Dolby Vision"}]},
+                    {"stream_index":1, "media_type":"video", "side_data_list":[
+                        {"side_data_type":"Mastering display metadata", "max_luminance":"10000/10"},
+                        {"side_data_type":"Content light level metadata", "max_content":900, "max_average":400},
+                        {"side_data_type":"HDR10+"}
+                    ]}
+                ]
+            }))?)
+        }).unwrap();
+        assert_eq!(info.video.hdr, HdrFormat::Hdr10Plus);
+        assert_eq!(info.video.bit_depth, 10);
+        assert_eq!(info.video.peak_nits(), 1000.0);
+        assert_eq!(info.video.light.unwrap().max_cll, 900);
+        assert_eq!(info.audio[0].channels, 6);
+        assert_eq!(info.audio[0].sample_rate, 48_000);
+        assert_eq!(info.duration_s, 123.5);
+    }
+
+    #[test]
+    fn inspection_retains_deep_analysis_and_container_dolby_vision() {
+        let info = probe_with("movie.mkv", false, |args, _| {
+            assert!(args.windows(2).any(|w| w == ["-probesize", "20M"]));
+            Ok(br#"{"streams":[{"index":0,"codec_type":"video","bits_per_raw_sample":"10","side_data_list":[
+                {"side_data_type":"DOVI configuration record","dv_profile":7,"rpu_present_flag":1}
+            ]}],"frames":[{"stream_index":0,"media_type":"video","side_data_list":[
+                {"side_data_type":"Dolby Vision RPU Data"}
+            ]}]}"#.to_vec())
+        }).unwrap();
+        assert!(matches!(info.video.hdr, HdrFormat::DolbyVision(d) if d.profile == 7 && d.rpu));
+        assert_eq!(info.video.bit_depth, 10);
+    }
+
+    #[test]
+    fn sdr_or_missing_frame_data_never_requires_another_open() {
+        let info = probe_with("movie.mp4", true, |_, _|
+            Ok(br#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264"}]}"#.to_vec())
+        ).unwrap();
+        assert_eq!(info.video.hdr, HdrFormat::Sdr);
+        assert!(probe_with("audio.mka", true, |_, _| Ok(br#"{"streams":[]}"#.to_vec())).is_err());
+    }
 }

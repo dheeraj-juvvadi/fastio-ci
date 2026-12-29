@@ -1,6 +1,7 @@
 import AppKit
 import QuartzCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Native top controls and track menus over the embedded video. The OSC owns
 /// title, timeline, lower control groups and seek input; its shared visibility
@@ -18,11 +19,20 @@ final class EmbeddedPlayerOverlay: NSView {
     private let pipButton = NSHostingView(rootView: AnyView(EmptyView()))
     private let sleepButton = NSHostingView(rootView: AnyView(EmptyView()))
     private let menuModel = PlayerMenuModel()
+    private let subtitleFonts: SubtitleFontChoices
+    private var catalog: PlayerCatalogPresentation?
+    private var catalogHost: NSHostingView<AnyView>?
+    private var desktopModel: NuvioPlaybackModel?
+    private var desktopHost: PlayerMenuHost?
+    private var skipHost: PlayerMenuHost?
+    var hasTimedSkipControls: Bool { desktopModel?.skip.available == true }
     private let menuHost = PlayerMenuHost(rootView: AnyView(EmptyView()))
     private var sideConstraints: [NSLayoutConstraint] = []
     private var chromeVisible = false
     private var chromeOpacity: CGFloat = 0
     private var pointerRegion = "outside"
+    private var pointerCanvas: CGSize?
+    private var lastPointerActivity = -Double.infinity
     private(set) var paused: Bool?
     private var inputAspect: Double?
     private var outputAspect: Double?
@@ -33,8 +43,10 @@ final class EmbeddedPlayerOverlay: NSView {
 
     init(mpv: EmbeddedMPV, title: String) {
         playerView = EmbeddedPlayerView(mpv: mpv)
+        subtitleFonts = SubtitleFontChoices(player: mpv, profile: Settings.shared.activeProfileID)
         self.title = title
         super.init(frame: .zero)
+        mpv.pointerView = playerView
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
 
@@ -106,8 +118,20 @@ final class EmbeddedPlayerOverlay: NSView {
 
     override var isOpaque: Bool { true }
 
+    private func updatePointerCanvas() {
+        let canvas = convertToBacking(bounds.size)
+        if let pointerCanvas, pointerCanvas != canvas { playerView.mpv.invalidateHover() }
+        pointerCanvas = canvas
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updatePointerCanvas()
+    }
+
     override func layout() {
         super.layout()
+        updatePointerCanvas()
         let inset: CGFloat = window?.styleMask.contains(.fullScreen) == true ? 32 : 24
         sideConstraints.first?.constant = inset
         sideConstraints.last?.constant = -inset
@@ -115,7 +139,8 @@ final class EmbeddedPlayerOverlay: NSView {
         CATransaction.setDisableActions(true)
         shade.frame = chrome.bounds
         CATransaction.commit()
-        reportHeaderInset()
+        if let desktopModel { desktopModel.updateSize(bounds.size) }
+        else { reportHeaderInset() }
     }
 
     /// The OSC draws the title; tell it where the back button ends and where
@@ -140,7 +165,11 @@ final class EmbeddedPlayerOverlay: NSView {
     private func configureMenu(mpv: EmbeddedMPV) {
         menuHost.translatesAutoresizingMaskIntoConstraints = false
         menuHost.alphaValue = 0
-        menuHost.rootView = AnyView(PlayerMenuView(model: menuModel).artContext())
+        menuHost.rootView = AnyView(PlayerMenuView(model: menuModel).artContext()
+            .contextMenu { [menuModel, subtitleFonts] in
+                SubtitleFontMenu(menu: menuModel, choices: subtitleFonts)
+            })
+        subtitleFonts.restore()
         menuHost.accepts = { [weak self] _ in self?.menuModel.isPresented ?? false }
         menuModel.setProperty = { [weak mpv] name, value in
             mpv?.scriptMessage("fastio-activity", "")
@@ -167,8 +196,129 @@ final class EmbeddedPlayerOverlay: NSView {
         }
     }
 
+    var controlsLocked: Bool { desktopModel?.locked == true }
+    func unlockControls() {
+        if controlsLocked { desktopModel?.press(.lock) }
+    }
+    func cancelHold() {
+        guard desktopModel != nil else { return }
+        playerView.mpv.scriptMessage("fastio-desktop-action", "cancel-hold")
+    }
+    func configureDesktop(identity: PlaybackIdentity, session: UUID) {
+        guard desktopHost == nil else { return }
+        let model = NuvioPlaybackModel(identity: identity, session: session,
+            prefs: Settings.shared.playback.playerInterface, timer: sleepTimer,
+            sizing: Settings.shared.playback.videoSizing, player: playerView.mpv)
+        model.onClose = { [weak self] in self?.onBack?() }
+        let host = PlayerMenuHost(rootView: AnyView(NuvioPlayerControls(model: model).modifier(NuvioLanguageHost())))
+        host.translatesAutoresizingMaskIntoConstraints = false
+        host.alphaValue = chromeOpacity
+        host.accepts = { [weak model, weak self] point in
+            guard let self, self.chromeOpacity > 0.02, self.catalog == nil else { return false }
+            return model?.hits(point) == true
+        }
+        desktopHost = host
+        desktopModel = model
+        chrome.isHidden = true
+        addSubview(host, positioned: .below, relativeTo: menuHost)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: trailingAnchor),
+            host.topAnchor.constraint(equalTo: topAnchor),
+            host.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        model.updateSize(bounds.size)
+        attachSkipControl()
+    }
+
+    /// The native strip fades independently. Keep this host above the video
+    /// even during the ten seconds that the transport controls are hidden.
+    func attachSkipControl(in panel: NSView? = nil) {
+        guard let model = desktopModel else { return }
+        skipHost?.removeFromSuperview()
+        let floating = panel != nil
+        model.skip.setFloating(floating)
+        let parent = panel ?? self
+        let host = PlayerMenuHost(rootView: AnyView(NuvioSkipButton(model: model, floating: floating)
+            .modifier(NuvioLanguageHost())))
+        host.translatesAutoresizingMaskIntoConstraints = false
+        host.accepts = { [weak model, weak self] point in
+            guard let model, let self, self.catalog == nil, !self.menuModel.isPresented,
+                  !model.locked, model.skip.clock.showing else { return false }
+            return model.skip.hitArea.contains(point)
+        }
+        skipHost = host
+        if floating { parent.addSubview(host) }
+        else { parent.addSubview(host, positioned: .below, relativeTo: menuHost) }
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+            host.topAnchor.constraint(equalTo: parent.topAnchor),
+            host.bottomAnchor.constraint(equalTo: parent.bottomAnchor)
+        ])
+    }
+    func retireDesktop() {
+        desktopModel?.teardown()
+        skipHost?.removeFromSuperview()
+        skipHost = nil
+        desktopHost?.removeFromSuperview()
+        desktopHost = nil
+        desktopModel = nil
+    }
+
+    func openMenu(_ route: PlaybackPanelRoute) {
+        if desktopModel?.chaptersShowing == true { desktopModel?.setChapters(false) }
+        let wasOpen = catalog?.route.menu == route.menu && catalog?.closing == false
+        if wasOpen { catalog?.close(); return }
+        dismissCatalog()
+        if route.menu == .subtitles || route.menu == .audio {
+            let tab: PlayerMenuTab = route.menu == .audio ? .audio : .sub
+            revealChrome()
+            if menuModel.isPresented, menuModel.tab != .speed {
+                if menuModel.tab == tab { menuModel.close() }
+                else { menuModel.switchTab(tab) }
+                return
+            }
+            playerView.mpv.scriptMessage("fastio-open-menu", tab.rawValue)
+            return
+        }
+        if menuModel.isPresented { menuModel.close() }
+        let presentation = PlayerCatalogPresentation(route)
+        let host = NSHostingView(rootView: AnyView(
+            PlayerCatalogPanel(model: presentation).modifier(NuvioLanguageHost())
+        ))
+        catalog = presentation
+        catalogHost = host
+        host.autoresizingMask = [.width, .height]
+        host.frame = bounds
+        presentation.remove = { [weak self, weak presentation] in
+            guard let self, let presentation, self.catalog === presentation else { return }
+            self.catalogHost?.removeFromSuperview()
+            self.catalogHost = nil
+            self.catalog = nil
+            self.window?.makeFirstResponder(self.playerView)
+            self.updateCursor()
+        }
+        addSubview(host, positioned: .above, relativeTo: nil)
+        window?.makeFirstResponder(host)
+        setPointerRegion("outside")
+        NSCursor.setHiddenUntilMouseMoves(false)
+    }
+
+    func dismissCatalog() { catalog?.close(immediate: true) }
+
     /// Esc folds an open menu away before it leaves the player.
     func dismissMenu() -> Bool {
+        if let catalog { catalog.back(); return true }
+        if desktopModel?.sheetOpen == true {
+            playerView.mpv.scriptMessage("fastio-desktop-action", "close-panel")
+            return true
+        }
+        if desktopModel?.chaptersShowing == true {
+            desktopModel?.setChapters(false)
+            return true
+        }
+        if desktopModel?.pauseCard == true { desktopModel?.interacted(); return true }
         guard menuModel.isPresented else { return false }
         revealChrome()
         menuModel.close()
@@ -220,6 +370,7 @@ final class EmbeddedPlayerOverlay: NSView {
     }
 
     private func updatePresentation(_ event: EmbeddedMPV.Event) {
+        desktopModel?.receive(event)
         switch event.name {
         case "user-data/fastio-menu":
             menuModel.receive(event.value as? String ?? "")
@@ -233,6 +384,8 @@ final class EmbeddedPlayerOverlay: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             chrome.alphaValue = chromeOpacity
+            desktopHost?.alphaValue = chromeOpacity
+            desktopHost?.setAccessibilityHidden(chromeOpacity <= 0.01)
             backButton.setAccessibilityHidden(chromeOpacity <= 0.01)
             fullscreenButton.setAccessibilityHidden(chromeOpacity <= 0.01)
             sleepButton.setAccessibilityHidden(chromeOpacity <= 0.01)
@@ -289,34 +442,45 @@ final class EmbeddedPlayerOverlay: NSView {
     }
 
     private func forwardPointer(_ event: NSEvent) {
+        guard catalog == nil else { return }
         let point = chrome.convert(event.locationInWindow, from: nil)
-        let overButton = backButton.frame.insetBy(dx: -12, dy: -12).contains(point)
+        let overHeader = backButton.frame.insetBy(dx: -12, dy: -12).contains(point)
             || pipButton.frame.insetBy(dx: -4, dy: -8).contains(point)
             || sleepButton.frame.insetBy(dx: -4, dy: -8).contains(point)
             || fullscreenButton.frame.insetBy(dx: -12, dy: -12).contains(point)
+        let local = convert(event.locationInWindow, from: nil)
+        let overButton = desktopModel?.hits(CGPoint(x: local.x, y: isFlipped ? local.y : bounds.height - local.y)) ?? overHeader
+        let entered = pointerRegion == "outside"
         setPointerRegion(overButton ? "button" : "inside")
-        let size = playerView.convertToBacking(playerView.bounds.size)
-        guard size.width > 0, size.height > 0 else { return }
-        let position = playerView.convertToBacking(playerView.convert(event.locationInWindow, from: nil))
-        playerView.mpv.mouseMoved(
-            x: Int(min(size.width - 1, max(0, position.x))),
-            y: Int(min(size.height - 1, max(0, size.height - position.y))))
-        revealChrome()
+        // The native surface can present at a different raster from AppKit.
+        // Use the same conversion for hover, drag and the final button edge.
+        playerView.sendMouse(event)
+        if let desktopModel {
+            desktopModel.pointerActivity(force: entered)
+        } else {
+            let now = ProcessInfo.processInfo.systemUptime
+            if entered || now - lastPointerActivity >= 0.12 {
+                lastPointerActivity = now
+                revealChrome()
+            }
+        }
     }
 
     private func setPointerRegion(_ region: String) {
         guard region != pointerRegion else { return }
         pointerRegion = region
+        if region == "outside" { playerView.mpv.invalidateHover() }
         playerView.mpv.setProperty("user-data/fastio-native-hover", region)
     }
 
     private func revealChrome() {
-        playerView.mpv.scriptMessage("fastio-activity", "")
+        if let desktopModel { desktopModel.interacted() }
+        else { playerView.mpv.scriptMessage("fastio-activity", "") }
     }
 
     private func updateCursor() {
         let point = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
-        let hide = !chromeVisible && chromeOpacity == 0
+        let hide = catalog == nil && !chromeVisible && chromeOpacity == 0
             && bounds.contains(point) && window?.isKeyWindow == true
         NSCursor.setHiddenUntilMouseMoves(hide)
     }
@@ -325,6 +489,116 @@ final class EmbeddedPlayerOverlay: NSView {
         setPointerRegion("outside")
         NSCursor.setHiddenUntilMouseMoves(false)
         super.removeFromSuperview()
+    }
+}
+
+/// Attached to the subtitle menu's context menu in both player interfaces.
+/// The catalog and the saved selection belong to the playback profile.
+@MainActor
+private final class SubtitleFontChoices: ObservableObject {
+    @Published private(set) var fonts: [ImportedSubtitleFont] = []
+    @Published private(set) var selectedID: String?
+    @Published private(set) var loading = false
+    private weak var player: EmbeddedMPV?
+    private let profile: UUID?
+    private var operation: Task<Void, Never>?
+
+    init(player: EmbeddedMPV, profile: UUID?) {
+        self.player = player
+        self.profile = profile
+    }
+
+    var current: Bool { profile != nil && profile == Settings.shared.activeProfileID && player != nil }
+
+    private var preference: String? { profile.map { "fastio.player.subtitleFont." + $0.uuidString } }
+
+    func restore() {
+        guard current, let profile, let preference else { return }
+        let library = SubtitleFontLibrary(profile: profile)
+        let saved = UserDefaults.standard.string(forKey: preference)
+        loading = true
+        operation = Task { [weak self] in
+            let fonts = await Task.detached(priority: .utility) { library.available() }.value
+            guard let self, !Task.isCancelled, self.current else { return }
+            self.fonts = fonts
+            self.loading = false
+            if let font = ImportedSubtitleFont.matching(saved, among: fonts) { self.select(font) }
+        }
+    }
+
+    func select(_ font: ImportedSubtitleFont?) {
+        guard current, let player, let preference else { return }
+        operation?.cancel()
+        operation = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let applied = await player.applySubtitleFont(font)
+            guard let self, !Task.isCancelled, self.current else { return }
+            guard applied else {
+                self.reportError("The player couldn’t load this subtitle font.")
+                return
+            }
+            self.selectedID = font?.id
+            UserDefaults.standard.set(font?.id, forKey: preference)
+        }
+    }
+
+    func chooseFile() {
+        guard current, let profile else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = ["ttf", "otf"].compactMap { UTType(filenameExtension: $0) }
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let file = panel.url, current else { return }
+        let library = SubtitleFontLibrary(profile: profile)
+        operation?.cancel()
+        loading = true
+        operation = Task { [weak self] in
+            let imported = await Task.detached(priority: .userInitiated) { try? library.importFont(file) }.value
+            guard let self, !Task.isCancelled, self.current else { return }
+            self.loading = false
+            guard let imported else {
+                self.reportError("Choose a readable TrueType or OpenType font up to 32 MB.")
+                return
+            }
+            self.fonts.removeAll { $0.id == imported.id }
+            self.fonts.append(imported)
+            self.fonts.sort { $0.displayName < $1.displayName }
+            self.select(imported)
+        }
+    }
+
+    private func reportError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Subtitle font unavailable"
+        alert.informativeText = message
+        alert.runModal()
+    }
+
+    deinit { operation?.cancel() }
+}
+
+private struct SubtitleFontMenu: View {
+    @ObservedObject var menu: PlayerMenuModel
+    @ObservedObject var choices: SubtitleFontChoices
+
+    var body: some View {
+        if menu.tab == .sub, choices.current {
+            Menu("Subtitle Font") {
+                Button { choices.select(nil) } label: {
+                    if choices.selectedID == nil { Label("Default", systemImage: "checkmark") }
+                    else { Text("Default") }
+                }
+                ForEach(choices.fonts) { font in
+                    Button { choices.select(font) } label: {
+                        if choices.selectedID == font.id { Label(font.displayName, systemImage: "checkmark") }
+                        else { Text(font.displayName) }
+                    }
+                }
+                Divider()
+                Button("Import Font…") { choices.chooseFile() }
+            }
+            .disabled(choices.loading)
+        }
     }
 }
 

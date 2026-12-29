@@ -150,6 +150,7 @@ struct SearchScreen: View {
     @ObservedObject private var focusRequest = SearchFocusState.shared
     @StateObject private var store = DiscoverSearchStore()
     @Environment(\.screenIsActive) private var active
+    @Environment(\.nuvioDesktopScale) private var desktopScale
     @State private var path = NavigationPath()
     @State private var query: String
     @FocusState private var focused: Bool
@@ -167,9 +168,32 @@ struct SearchScreen: View {
     }
 
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hideUpcoming: Bool { desktopScale != nil && settings.home.hideUnreleased }
 
-    var body: some View {
+    private var navigation: some View {
         NavigationStack(path: $path) {
+            Group {
+                if let scale = desktopScale {
+                    NuvioSearchPage(scale: scale, query: $query, focused: $focused, store: store,
+                        hideUnreleased: hideUpcoming, highlighted: selectedRecent, onMoveRecent: moveRecent,
+                        onRecentSubmit: submit, onOpen: open, onAll: { path.append(store.gridTarget(for: $0)) },
+                        onRetry: requestSearch)
+                        .id(settings.activeProfileID)
+                } else { classicSearch }
+            }
+            .background(Theme.canvas)
+            .artContext(false)
+            .navigationDestination(for: DiscoverGridTarget.self) { target in
+                DiscoverCatalogGridScreen(target: target, store: store, onOpenDetails: open)
+            }
+            .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
+            .onExitCommand { if !query.isEmpty { clear() } else { focused = false } }
+        }
+    }
+
+    var body: some View { lifecycle(navigation) }
+
+    private var classicSearch: some View {
             GeometryReader { geometry in
                 let inset: CGFloat = geometry.size.width >= 1120 ? 48 : geometry.size.width >= 700 ? 28 : 16
                 VStack(alignment: .leading, spacing: 12) {
@@ -194,14 +218,10 @@ struct SearchScreen: View {
                 .padding(.horizontal, inset)
                 .padding(.top, geometry.size.height >= 680 ? 36 : 24)
             }
-            .background(Theme.canvas)
-            .artContext(false)
-            .navigationDestination(for: DiscoverGridTarget.self) { target in
-                DiscoverCatalogGridScreen(target: target, store: store, onOpenDetails: open)
-            }
-            .navigationDestination(for: MediaItem.self) { DetailScreen(item: $0) }
-            .onExitCommand { if !query.isEmpty { clear() } else { focused = false } }
-        }
+    }
+
+    private func lifecycle(_ content: some View) -> some View {
+        content
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
         .sheet(isPresented: $showingDiscover) {
             DetailSheetPage {
@@ -218,17 +238,16 @@ struct SearchScreen: View {
             path = NavigationPath()
             query = requested
         }
-        .onChange(of: active, initial: true) { _, now in
+        .onChange(of: active && !ArtworkVisibility.shared.suspended, initial: true) { _, now in
             if now {
-                if !trimmed.isEmpty, lastRequested != trimmed { scheduleSearch() }
+                if store.isPending { requestSearch() }
+                else if !trimmed.isEmpty, lastRequested != trimmed { scheduleSearch() }
+                else { store.resumeRequests() }
                 applyFocusRequest()
             } else {
                 focused = false
                 searchTask?.cancel()
-                if store.isPending || store.isLoading {
-                    store.clear()
-                    lastRequested = nil
-                }
+                store.pauseRequests()
             }
         }
         .onChange(of: focusRequest.generation) { _, _ in applyFocusRequest() }
@@ -245,6 +264,7 @@ struct SearchScreen: View {
             lastRequested = nil
         }
         .onChange(of: settings.addons) { _, _ in scheduleSearch() }
+        .onChange(of: hideUpcoming) { _, _ in scheduleSearch() }
         .onChange(of: query) { _, _ in recentSelection.clear(); scheduleSearch() }
         .onDisappear { searchTask?.cancel(); store.clear(); lastRequested = nil }
         .onChange(of: store.isLoading) { _, now in
@@ -301,8 +321,9 @@ struct SearchScreen: View {
     private func scheduleSearch() {
         searchTask?.cancel()
         lastRequested = nil
-        guard active, trimmed.count >= 2 else { store.clear(); return }
-        store.preview(query: trimmed, addons: settings.addons)
+        guard active, !ArtworkVisibility.shared.suspended, trimmed.count >= (desktopScale == nil ? 2 : 1)
+        else { store.clear(); return }
+        store.preview(query: trimmed, addons: settings.addons, hideUnreleased: hideUpcoming)
         searchTask = Task {
             try? await Task.sleep(for: DiscoverSearchStore.typingPause)
             guard !Task.isCancelled, active else { return }
@@ -311,10 +332,10 @@ struct SearchScreen: View {
     }
 
     private func requestSearch() {
-        guard active, !trimmed.isEmpty else { return }
+        guard active, !ArtworkVisibility.shared.suspended, !trimmed.isEmpty else { return }
         lastRequested = trimmed
         searchProfile = settings.activeProfileID
-        store.search(query: trimmed, addons: settings.addons)
+        store.search(query: trimmed, addons: settings.addons, hideUnreleased: hideUpcoming)
     }
 
     private func submit() {

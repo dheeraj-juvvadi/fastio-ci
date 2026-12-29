@@ -21,6 +21,8 @@ struct AddonsSettingsScreen: View {
     @State private var urlDraft = ""
     @State private var installState: InstallState = .idle
     @State private var draggingID: UUID?
+    @State private var pendingRemoval: InstalledAddon?
+    @State private var dragNamespace = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var refreshing: Set<UUID> = []
     @State private var refreshMessages: [UUID: String] = [:]
@@ -36,11 +38,26 @@ struct AddonsSettingsScreen: View {
     var body: some View {
         SettingsPageChrome(title: "Addons", onBack: onBack) {
             if settings.inheritsPrimaryAddons { inheritedSection }
-            if !settings.inheritsPrimaryAddons && prioritizeInstall { addSection }
-            installedSection
-            if !settings.inheritsPrimaryAddons && !prioritizeInstall { addSection }
-            overviewSection
+            if Theme.isNuvio {
+                ServiceAddonOverview(addons: settings.addons)
+                if !settings.inheritsPrimaryAddons { desktopInstall }
+                desktopInstalled
+            } else {
+                if !settings.inheritsPrimaryAddons && prioritizeInstall { addSection }
+                installedSection
+                if !settings.inheritsPrimaryAddons && !prioritizeInstall { addSection }
+                overviewSection
+            }
         }
+        .alert("Remove addon?", isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { addon in
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                guard !settings.inheritsPrimaryAddons, settings.addons.contains(where: { $0.id == addon.id }) else { return }
+                settings.removeAddon(id: addon.id)
+            }
+        } message: { addon in Text("Remove \(addon.name) and its catalogs from this profile?") }
         .sheet(item: $review) { request in
             AddonActivityReviewSheet(review: request, onCancel: { review = nil }) { kinds in
                 guard settings.activeProfileID == request.profile else { review = nil; return }
@@ -71,6 +88,12 @@ struct AddonsSettingsScreen: View {
             prioritizeInstall = true
         }
         .onDisappear { installTask?.cancel() }
+        .onChange(of: settings.activeProfileID) { _, _ in
+            pendingRemoval = nil
+            dragNamespace = UUID()
+            prioritizeInstall = false
+            urlDraft = ""
+        }
         .task(id: settings.activeProfileID) {
             review = nil
             installTask?.cancel()
@@ -92,6 +115,49 @@ struct AddonsSettingsScreen: View {
                     .padding(16)
             }
         }
+    }
+
+    private var desktopInstall: some View {
+        ServiceSection(title: "Add Addon", flush: true, uppercase: false) {
+            ServiceInstallForm(placeholder: "Addon URL", actionTitle: "Install Addon", address: $urlDraft,
+                               busy: installState == .checking, install: install) {
+                installStatus
+            }
+        }
+    }
+
+    private var desktopInstalled: some View {
+        ServiceSection(title: "Installed Addons", flush: true, uppercase: false) {
+            if settings.addons.isEmpty {
+                ServiceCard { ServiceNote(text: "No addons installed.") }
+            } else {
+                VStack(alignment: .leading, spacing: 18) {
+                    ForEach(Array(settings.addons.enumerated()), id: \.element.id) { index, addon in
+                        ServiceAddonCard(addon: addon, index: index, count: settings.addons.count,
+                            namespace: dragNamespace, refreshing: refreshing.contains(addon.id),
+                            message: refreshMessages[addon.id], refresh: { Task { await refresh(addon) } },
+                            move: moveAddon, remove: { pendingRemoval = addon },
+                            toggle: { settings.setAddonEnabled($0, id: addon.id) })
+                            .disabled(settings.inheritsPrimaryAddons)
+                        if !addon.activityKinds.isEmpty, let profile = settings.activeProfileID {
+                            let allowed = activity.allowed(addon, profile: profile)
+                            SettingsGroup {
+                                SettingsNavigationRow(title: "Activity sharing",
+                                    subtitle: allowed.isEmpty ? "Off for this profile" : allowed.map(\.rawValue).sorted().joined(separator: ", ")) {
+                                    review = AddonActivityReview(addon: addon, profile: profile, kinds: allowed, installing: false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func moveAddon(_ id: UUID, _ target: Int) {
+        guard !settings.inheritsPrimaryAddons, settings.addons.indices.contains(target),
+              let source = settings.addons.firstIndex(where: { $0.id == id }), source != target else { return }
+        settings.moveAddon(from: source, to: target > source ? target + 1 : target)
     }
 
     // MARK: OVERVIEW
@@ -142,29 +208,33 @@ struct AddonsSettingsScreen: View {
                             .disabled(urlDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                       || installState == .checking)
                     }
-                    switch installState {
-                    case .idle:
-                        EmptyView()
-                    case .checking:
-                        HStack(spacing: 8) {
-                            FLoader()
-                            Text("Checking manifest…")
-                                .font(FFont.caption)
-                                .foregroundStyle(Theme.ink2)
-                        }
-                    case .success(let name):
-                        Label("Installed \(name)", systemImage: "checkmark.circle.fill")
-                            .font(FFont.caption)
-                            .foregroundStyle(Theme.ok)
-                    case .failure(let message):
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .font(FFont.caption)
-                            .foregroundStyle(Theme.lamp)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    installStatus
                 }
                 .padding(16)
             }
+        }
+    }
+
+    @ViewBuilder private var installStatus: some View {
+        switch installState {
+        case .idle:
+            EmptyView()
+        case .checking:
+            HStack(spacing: 8) {
+                FLoader()
+                Text("Checking manifest…")
+                    .font(FFont.caption)
+                    .foregroundStyle(Theme.ink2)
+            }
+        case .success(let name):
+            Label("Installed \(name)", systemImage: "checkmark.circle.fill")
+                .font(FFont.caption)
+                .foregroundStyle(Theme.ok)
+        case .failure(let message):
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(FFont.caption)
+                .foregroundStyle(Theme.lamp)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

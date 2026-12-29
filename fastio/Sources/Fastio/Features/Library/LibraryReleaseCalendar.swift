@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct LibraryRelease: Identifiable {
@@ -98,6 +99,20 @@ final class LibraryReleaseCalendarLoader: ObservableObject {
     }
 }
 
+/// The calendar and Continue Watching share the same two profile controls.
+/// Unconfirmed watch state stays blurred until the active profile's history
+/// lookup finishes.
+struct NuvioCalendarArt: Equatable {
+    let source: String?
+    let blur: Bool
+
+    init(item: MediaItem, video: Video, home: HomePreferences, watched: Bool, desktop: Bool) {
+        let still = (!desktop || home.useEpisodeThumbnails) && video.thumbnail?.isEmpty == false
+        source = still ? video.thumbnail : item.background ?? item.poster
+        blur = desktop && still && home.blurNextUp && !watched
+    }
+}
+
 struct LibraryReleaseCalendar: View {
     @ObservedObject private var store = LibraryStore.shared
     @ObservedObject private var settings = Settings.shared
@@ -107,6 +122,28 @@ struct LibraryReleaseCalendar: View {
     @State private var selected = Date()
     @State private var revision = UUID()
     @State private var source: LibraryRelease?
+    @Environment(\.screenIsActive) private var active
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @State private var completed = Set<String>()
+    @State private var watchedProfile: UUID?
+    @State private var watchRevision = 0
+
+    private struct WatchKey: Equatable {
+        let profile: UUID?
+        let revision: Int
+    }
+
+    private var watchRequest: WatchKey? {
+        guard active, desktopScale != nil, settings.home.blurNextUp && settings.home.useEpisodeThumbnails else { return nil }
+        return WatchKey(profile: settings.activeProfileID, revision: watchRevision)
+    }
+
+    private func art(_ release: LibraryRelease) -> NuvioCalendarArt {
+        let id = WatchHistory.key(itemID: release.item.id, season: release.video.season, episode: release.video.episode)
+        let watched = watchedProfile == settings.activeProfileID && completed.contains(id)
+        return NuvioCalendarArt(item: release.item, video: release.video, home: settings.home,
+                                watched: watched, desktop: desktopScale != nil)
+    }
 
     init(initialDate: Date = Date()) {
         _selected = State(initialValue: initialDate)
@@ -133,8 +170,8 @@ struct LibraryReleaseCalendar: View {
                     Text(selected.formatted(.dateTime.month(.wide).year())).font(FFont.section)
                     Spacer()
                     Button("Today") { selected = Date() }
-                    Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Previous month") { move(-1) }
-                    Droplet(icon: "chevron.right", size: 32, accessibilityTitle: "Next month") { move(1) }
+                    Droplet(icon: "chevron.backward", size: 32, accessibilityTitle: "Previous month") { move(-1) }
+                    Droplet(icon: "chevron.forward", size: 32, accessibilityTitle: "Next month") { move(1) }
                 }
                 if seeds.isEmpty {
                     DiscoverEmptyCard(title: "No saved series", message: "Save a series to see its episode release dates here.")
@@ -154,15 +191,42 @@ struct LibraryReleaseCalendar: View {
                 }
             }
             .frame(maxWidth: 1000, alignment: .leading)
+            .nuvioStickScrollTarget()
             .padding(28)
             .frame(maxWidth: .infinity)
         }
         .background(Theme.canvas)
+        .nuvioControllerContext(active && desktopScale != nil ? .catalog : [])
+        .onReceive(WatchHistory.shared.$entries.dropFirst()) { _ in
+            if watchRequest != nil { watchRevision &+= 1 }
+        }
+        .onReceive(WatchedStore.shared.$items.dropFirst()) { _ in
+            if watchRequest != nil { watchRevision &+= 1 }
+        }
+        .task(id: watchRequest) {
+            guard let request = watchRequest else { return }
+            let progress = WatchHistory.shared.entries
+            let explicit = WatchedStore.shared.items
+            let watched = await Task.detached(priority: .utility) {
+                var keys = Set<String>()
+                for row in progress where row.isEffectivelyCompleted && row.isEpisode {
+                    keys.insert(WatchHistory.key(itemID: row.itemID, season: row.season, episode: row.episode))
+                }
+                for row in explicit where row.isEpisode {
+                    keys.insert(WatchHistory.key(itemID: row.itemID, season: row.season, episode: row.episode))
+                }
+                return keys
+            }.value
+            guard !Task.isCancelled, request == watchRequest else { return }
+            if completed != watched { completed = watched }
+            if watchedProfile != request.profile { watchedProfile = request.profile }
+        }
         .pushedScreenChrome()
         .sheet(item: $source) { release in
             StreamListView(item: release.item, video: release.video, onClose: { source = nil })
         }
-        .task(id: LoadKey(profile: settings.activeProfileID, ids: seeds.map(\.id), calendar: calendar, revision: revision)) {
+        .task(id: active ? LoadKey(profile: settings.activeProfileID, ids: seeds.map(\.id), calendar: calendar, revision: revision) : nil) {
+            guard active else { return }
             let stored = settings.home.seriesMetadata
             await loader.load(seeds: seeds, calendar: calendar) { seed in
                 let detail = MetaDetailLoader(item: seed)
@@ -236,11 +300,12 @@ struct LibraryReleaseCalendar: View {
                 HStack {
                     Button { pushTitle?(release.item) } label: {
                         HStack(spacing: 14) {
-                            if let raw = release.video.thumbnail ?? release.item.background ?? release.item.poster,
-                               let url = URL(string: raw) {
+                            let image = art(release)
+                            if let raw = image.source, let url = URL(string: raw) {
                                 CachedImage(url: url, contentMode: .fill, targetSize: CGSize(width: 106, height: 60),
                                             placeholder: { Theme.fill }, failure: { Theme.fill })
                                     .frame(width: 106, height: 60)
+                                    .blur(radius: image.blur ? 18 : 0)
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
                             }
                             VStack(alignment: .leading, spacing: 4) {

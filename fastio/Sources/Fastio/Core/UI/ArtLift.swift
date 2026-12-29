@@ -3,10 +3,8 @@ import SwiftUI
 // MARK: - One hover, focus and press language for artwork
 //
 // Every piece of art in the app (posters, stills, portraits, trailers) answers
-// the pointer and the keyboard the same way: it comes forward. Hover grows the
-// art a little and drops a softer, deeper shadow; keyboard focus does the same
-// and adds the ink ring, so focus is never carried by motion alone. Reduce
-// Motion keeps the shadow and ring and drops the movement.
+// the pointer and keyboard with a visible edge. Only the artwork transform
+// eases. Focus is immediate and stays legible without movement or a shadow.
 
 struct ArtLift<Surface: InsettableShape>: ViewModifier {
     let shape: Surface
@@ -15,9 +13,11 @@ struct ArtLift<Surface: InsettableShape>: ViewModifier {
     var surface: CardDepthSurface?
     @Environment(\.isEnabled) private var enabled
     @Environment(\.catalogCardStyle) private var style
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
 
+    @Environment(\.nuvioDesktopScale) private var desktopScale
     private var raised: Bool { enabled && (hovering || focused) }
+    private var growing: Bool { desktopScale == nil ? raised : enabled && hovering }
 
     func body(content: Content) -> some View {
         Group {
@@ -26,7 +26,10 @@ struct ArtLift<Surface: InsettableShape>: ViewModifier {
         }
             .overlay {
                 // A lit top edge: the art catches light as it comes forward.
-                if surface.map(style.depth.applies) != true {
+                if motion.increaseContrast || (raised && !motion.allowsMotion) {
+                    shape.strokeBorder(raised ? Theme.ink : Theme.ink2, lineWidth: raised ? 2 : 1)
+                        .allowsHitTesting(false)
+                } else if desktopScale == nil && surface.map(style.depth.applies) != true {
                     shape.strokeBorder(
                         LinearGradient(colors: [.white.opacity(raised ? 0.38 : 0.10), .white.opacity(raised ? 0.08 : 0.03)],
                                        startPoint: .top, endPoint: .bottom), lineWidth: 1)
@@ -34,20 +37,27 @@ struct ArtLift<Surface: InsettableShape>: ViewModifier {
                 }
             }
             .overlay {
-                if enabled && focused {
-                    shape.inset(by: -3.5).stroke(Theme.ink, lineWidth: 2)
+                if enabled && focused && (motion.increaseContrast || desktopScale == nil || NuvioInputState.shared.keyboard) {
+                    shape.inset(by: -3.5)
+                        .stroke(desktopScale == nil || motion.increaseContrast ? AnyShapeStyle(Theme.ink) : AnyShapeStyle(Theme.accentFill),
+                                lineWidth: motion.increaseContrast ? 3 : 2)
                         .allowsHitTesting(false)
+                        .transition(.identity)
                 }
             }
             // Cast by the card's outline. Shadowing the finished card made the
             // whole picture an offscreen pass per card, on every scrolled frame.
             .background {
-                shape.fill(.black)
-                    .shadow(color: .black.opacity(raised ? 0.5 : 0.22), radius: raised ? 22 : 7, y: raised ? 14 : 4)
-                    .allowsHitTesting(false)
+                if desktopScale == nil && !motion.opaqueSurfaces {
+                    let lifted = raised && motion.allowsMotion
+                    shape.fill(.black)
+                        .shadow(color: .black.opacity(lifted ? 0.5 : 0.22), radius: lifted ? 22 : 7, y: lifted ? 14 : 4)
+                        .allowsHitTesting(false)
+                }
             }
-            .scaleEffect(raised && !reduceMotion ? 1.035 : 1)
-            .fMotion(Motion.lift, value: raised)
+            .animation(motion.movement(Motion.lift)) { card in
+                card.scaleEffect(motion.artworkScale(raised: growing, desktop: desktopScale != nil))
+            }
             .zIndex(raised ? 1 : 0)
     }
 }

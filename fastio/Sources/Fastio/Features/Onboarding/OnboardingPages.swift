@@ -16,6 +16,7 @@ struct OnboardingAccountPage: View {
     let session: AuthState
     let busy: Bool
     let perform: (OnboardingAction) -> Void
+    var returnToSignIn: (() -> Void)? = nil
 
     var body: some View {
         OnboardingPage(step: .account, back: {}) {
@@ -36,12 +37,23 @@ struct OnboardingAccountPage: View {
                                   action: "Continue", plain: true) { perform(.guest) }
                 }
                 .disabled(busy)
-                HStack(spacing: 5) {
-                    ProfilePickerKeycap(text: "↵")
-                    Text("Sign in")
+                HStack(spacing: 12) {
+                    HStack(spacing: 5) {
+                        ProfilePickerKeycap(text: "↵")
+                        Text("Sign in")
+                    }
+                    .accessibilityHidden(true)
+                    if let returnToSignIn {
+                        Spacer(minLength: 0)
+                        Button(action: returnToSignIn) {
+                            Label("Back to sign in", systemImage: "arrow.backward")
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(busy)
+                    }
                 }
                 .foregroundStyle(OnboardingInk.secondary)
-                .accessibilityHidden(true)
             }
         } outcome: { EmptyView() }
     }
@@ -216,7 +228,7 @@ struct OnboardingSnapshot: View {
     var body: some View {
         switch step {
         case .account:
-            OnboardingAccountPage(session: .unauthenticated, busy: false) { _ in }
+            OnboardingAccountPage(session: .unauthenticated, busy: false, perform: { _ in })
         case .profile:
             OnboardingProfilePage(profile: SnapshotHarness.profile, count: [SnapshotHarness.profile].count,
                                   permitted: true, restoring: false, restoreFailed: false, remember: .constant(true)) { _ in }

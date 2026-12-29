@@ -2,6 +2,29 @@ import SwiftUI
 import AppKit
 
 struct SettingsScreen: View {
+    var initialRoute: SettingsRoute? = nil
+    var initialChapter: SettingsChapter? = nil
+    var initialSearch: String? = nil
+    var showChanges = false
+    @ObservedObject private var appearance = AppearanceStore.shared
+
+    var body: some View {
+        if appearance.settings.interfaceTheme == .nuvio && !showChanges {
+            NuvioSettingsScreen(route: initialRoute, chapter: initialChapter, search: initialSearch)
+        } else {
+            FastioSettingsLedger(initialRoute: initialRoute, initialChapter: initialChapter,
+                                 initialSearch: initialSearch, showChanges: showChanges)
+        }
+    }
+
+    static func needsWorkspace(mounted: Bool, selected: Bool?, area: SettingsArea, chapter: SettingsChapter?,
+                               searchOpen: Bool, showingChanges: Bool) -> Bool {
+        FastioSettingsLedger.needsWorkspace(mounted: mounted, selected: selected, area: area, chapter: chapter,
+                                           searchOpen: searchOpen, showingChanges: showingChanges)
+    }
+}
+
+private struct FastioSettingsLedger: View {
     @State private var area: SettingsArea
     @State private var chapter: SettingsChapter?
     @State private var rowTarget: String?

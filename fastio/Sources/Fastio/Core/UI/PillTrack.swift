@@ -2,7 +2,7 @@ import SwiftUI
 
 /// A row of single-choice pills whose selected fill glides to the new choice
 /// instead of blinking off one pill and on at the next. The ink capsule
-/// stretches across on a light spring and the labels cross-fade their colour
+/// moves with the selection and the labels cross-fade their colour
 /// as it passes, so the eye follows the selection.
 ///
 /// Apply to the container that holds the pills, keyed by the selection:
@@ -11,13 +11,12 @@ import SwiftUI
 private struct PillTrackModifier<Value: Equatable>: ViewModifier {
     let value: Value
     @Namespace private var track
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
 
     func body(content: Content) -> some View {
         content
-            .environment(\.fPillTrack, track)
-            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.38, bounce: 0.18),
-                       value: value)
+            .environment(\.fPillTrack, motion.allowsMotion ? track : nil)
+            .animation(motion.movement(Motion.snap), value: value)
     }
 }
 

@@ -50,6 +50,7 @@ extension MetaTrailer {
     /// Trailers first, then teasers, clips and extras; official uploads lead
     /// within a kind. The provider's order is kept otherwise.
     static func ranked(_ trailers: [MetaTrailer]) -> [MetaTrailer] {
+        guard trailers.count > 1 else { return trailers }
         func kind(_ trailer: MetaTrailer) -> Int {
             switch trailer.category.lowercased() {
             case "trailer": return 0
@@ -60,11 +61,12 @@ extension MetaTrailer {
             default: return 5
             }
         }
-        return trailers.enumerated().sorted { a, b in
-            let left = (kind(a.element), a.element.isOfficial ? 0 : 1, a.offset)
-            let right = (kind(b.element), b.element.isOfficial ? 0 : 1, b.offset)
-            return left < right
-        }.map(\.element)
+        // Normalize the category once per row. Stable sorting preserves
+        // provider order without comparing or moving the full payload.
+        return trailers.indices.map { index in
+            let trailer = trailers[index]
+            return (index: index, rank: kind(trailer) * 2 + (trailer.isOfficial ? 0 : 1))
+        }.sorted { $0.rank < $1.rank }.map { trailers[$0.index] }
     }
 }
 
@@ -162,9 +164,13 @@ struct MetaEnrichment: Sendable {
 
     /// Recommended rail prefers TMDB recommendations, then similar titles.
     var moreLikeThis: [MediaItem] {
-        (recommendations + similar).reduce(into: []) { result, item in
-            if !result.contains(where: { $0.id == item.id }) { result.append(item) }
+        var seen = Set<String>()
+        var result: [MediaItem] = []
+        result.reserveCapacity(recommendations.count + similar.count)
+        for rows in [recommendations, similar] {
+            for item in rows where seen.insert(item.id).inserted { result.append(item) }
         }
+        return result
     }
 }
 
@@ -172,11 +178,12 @@ enum PersonCreditOrder: String, CaseIterable, Sendable {
     case popular = "Popular", latest = "Latest", upcoming = "Upcoming"
 
     static func sections(_ rows: [TMDBResult], today: String) -> [Self: [MediaItem]] {
-        var seen = Set<String>()
+        struct Identity: Hashable { let id: Int; let series: Bool }
+        var seen = Set<Identity>()
         let credits = rows.compactMap { row -> (item: MediaItem, rank: Double, date: String)? in
-            guard row.mediaType == "movie" || row.mediaType == "tv" else { return nil }
+            guard row.mediaType == "movie" || row.mediaType == "tv",
+                  seen.insert(Identity(id: row.id, series: row.mediaType == "tv")).inserted else { return nil }
             let item = row.mediaItem(fallbackType: .movie)
-            guard seen.insert(item.type.rawValue + "/" + item.id).inserted else { return nil }
             return (item, row.popularity ?? 0, row.releaseDate ?? row.firstAirDate ?? "")
         }
         let dated = credits.filter { $0.date.count == 10 }
@@ -202,6 +209,16 @@ struct PersonProfile: Sendable {
 }
 
 enum MetaFormat {
+    private static let dayParser: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    static func calendarDay(from value: String) -> Date? { dayParser.date(from: value) }
+
     static func money(_ value: Int?) -> String? {
         guard let value, value > 0 else { return nil }
         return NumberFormatter.money.string(from: NSNumber(value: value))
@@ -217,10 +234,7 @@ enum MetaFormat {
 
     static func date(_ raw: String?) -> String? {
         guard let raw, raw.count >= 10 else { return raw }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        guard let date = formatter.date(from: String(raw.prefix(10))) else { return raw }
+        guard let date = calendarDay(from: String(raw.prefix(10))) else { return raw }
         return DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .none)
     }
 }

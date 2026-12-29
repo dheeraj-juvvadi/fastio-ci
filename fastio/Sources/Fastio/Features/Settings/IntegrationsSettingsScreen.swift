@@ -22,6 +22,7 @@ struct IntegrationsSettingsScreen: View {
     @State private var trackingTarget: String?
     @State private var localImport = false
     @State private var standaloneWidth: CGFloat = 500
+    @State private var mount = BrowseMount.primary
 
     var body: some View {
         SettingsPageChrome(title: "Integrations", onBack: onBack) {
@@ -62,30 +63,41 @@ struct IntegrationsSettingsScreen: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 28) {
+        // A named setting must be available for the initial scroll request.
+        let stage: BrowseMount = rowTarget == nil ? mount : .complete
+        return VStack(alignment: .leading, spacing: 28) {
             IntegrationsDebridSection(profile: settings.activeProfileID, open: onOpenDebrid)
             listsAndReviews
-            SettingsSection(title: "Recommendations") {
-                SettingsGroup { AppleMusicSettingsRow() }
+            if stage != .primary {
+                AnyView(SettingsSection(title: "Recommendations") {
+                    SettingsGroup { AppleMusicSettingsRow() }
+                })
+                IntegrationsTrackingSection(profile: settings.activeProfileID, configure: configure,
+                                            openNextEpisode: onOpenNextEpisode, scrobbleControls: scrobbleControls)
+                if inlineInspector { IntegrationsInspector(timeline: timeline) }
             }
-            IntegrationsTrackingSection(profile: settings.activeProfileID, configure: configure,
-                                        openNextEpisode: onOpenNextEpisode, scrobbleControls: scrobbleControls)
-            if inlineInspector { IntegrationsInspector(timeline: timeline) }
-            SettingsSection(title: "Library and metadata") {
-                SettingsGroup {
-                    SettingsNavigationRow(title: "Import from Stremio",
-                        subtitle: "Saved titles, watched episodes and resume positions",
-                        systemImage: "square.and.arrow.down") { showingStremio = true }
-                    SettingsNavigationRow(title: "TMDB Enrichment", subtitle: tmdbSubtitle,
-                                          systemImage: "film.fill") { showingTMDB = true }
-                }
+            if stage == .complete {
+                AnyView(librarySection)
+                if ledger != nil { DiscordPresenceSettings() }
             }
-            if ledger != nil { DiscordPresenceSettings() }
         }
         .font(.system(size: 13))
         .foregroundStyle(SettingsLedgerStyle.ink)
         .buttonStyle(.bordered)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .task { await BrowseMount.finish($mount) }
+    }
+
+    private var librarySection: some View {
+        SettingsSection(title: "Library and metadata") {
+            SettingsGroup {
+                SettingsNavigationRow(title: "Import from Stremio",
+                    subtitle: "Saved titles, watched episodes and resume positions",
+                    systemImage: "square.and.arrow.down") { showingStremio = true }
+                SettingsNavigationRow(title: "TMDB Enrichment", subtitle: tmdbSubtitle,
+                                      systemImage: "film.fill") { showingTMDB = true }
+            }
+        }
     }
 
     private var listsAndReviews: some View {

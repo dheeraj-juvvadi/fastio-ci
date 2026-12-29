@@ -24,7 +24,17 @@ struct DetailSplitButton: View, Equatable {
 
     private enum Segment: Hashable { case play, sources }
 
-    @FocusState private var focused: Segment?
+    @Environment(\.detailFocus) private var pageFocus
+    @Environment(\.detailBar) private var bar
+    @FocusState private var localFocus: DetailFocus?
+    private var focus: FocusState<DetailFocus?>.Binding { pageFocus ?? $localFocus }
+    private var playControl: DetailFocus { bar ? .barPlay : .play }
+    private var sourceControl: DetailFocus { bar ? .barSources : .sources }
+    private var focused: Segment? {
+        if focus.wrappedValue == playControl { return .play }
+        if focus.wrappedValue == sourceControl { return .sources }
+        return nil
+    }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -47,7 +57,7 @@ struct DetailSplitButton: View, Equatable {
         HStack(spacing: 0) {
             Button(action: onPlay) { primaryLabel }
                 .buttonStyle(segmentStyle(.play))
-                .focused($focused, equals: .play)
+                .focused(focus, equals: playControl)
                 .focusEffectDisabled()
                 .keyboardShortcut(acceptsReturn && focused != .sources ? KeyboardShortcut(.return, modifiers: []) : nil)
                 .accessibilityLabel(title)
@@ -62,8 +72,8 @@ struct DetailSplitButton: View, Equatable {
                     .contentShape(DetailSplitSegmentShape(isLeading: false, innerRadius: 0))
             }
             .buttonStyle(segmentStyle(.sources, isSelected: sourcesOpen))
-            .focused($focused, equals: .sources)
-            .onKeyPress(.return) {
+            .focused(focus, equals: sourceControl)
+            .onKeyPress(keys: [.return], phases: .down) { _ in
                 guard focused == .sources else { return .ignored }
                 onSources()
                 return .handled

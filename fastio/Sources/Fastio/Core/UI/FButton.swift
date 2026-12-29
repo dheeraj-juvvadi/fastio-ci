@@ -69,12 +69,12 @@ private struct FButtonFace: View {
     @Environment(\.fButtonForceHover) private var forceHover
     @Environment(\.fButtonForcePressed) private var forcePressed
     @Environment(\.fButtonForceFocus) private var forceFocus
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.fPillTrack) private var track
     @State private var hovering = false
 
-    private var hover: Bool { enabled && (hovering || forceHover) }
-    private var pressed: Bool { enabled && (configuration.isPressed || forcePressed) }
+    private var hover: Bool { enabled && !isLoading && (hovering || forceHover) }
+    private var pressed: Bool { enabled && !isLoading && (configuration.isPressed || forcePressed) }
     private var showsRing: Bool { enabled && (focused || forceFocus) }
 
     private var shape: Capsule { Capsule() }
@@ -83,18 +83,19 @@ private struct FButtonFace: View {
         configuration.label
             .contentShape(shape)
             .pillTrackFill(shape, isOn: isOn && variant != .play, track: track)
-            .fGlass(shape, style: variant == .play || (isOn && track == nil) ? .bright : (glassStyle ?? .clear),
-                    interactive: enabled && !isLoading)
-            .overlay(shape.fill(Theme.ink.opacity(hover && variant != .play && !isOn ? 0.04 : 0)))
-            // The bright play capsule lifts a touch on hover instead of the ink wash.
-            .brightness(hover && (variant == .play || isOn) ? 0.06 : 0)
+            .fGlass(shape, style: variant == .play || (isOn && track == nil) ? .bright : (glassStyle ?? .clear))
+            .overlay {
+                if hover {
+                    let bright = variant == .play || isOn
+                    shape.fill((bright ? Theme.canvas : Theme.ink).opacity(contrast == .increased ? 0.15 : 0.06))
+                        .allowsHitTesting(false).transition(.identity)
+                }
+            }
             .fFocusRing(shape, isFocused: showsRing)
-            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
-            .opacity(enabled ? (pressed && reduceMotion ? 0.8 : 1) : 0.4)
+            .fPressFeedback(pressed)
+            .opacity(enabled || isLoading ? 1 : (contrast == .increased ? 0.65 : 0.4))
             .environment(\.fButtonHovered, hover)
-            .onHover { hovering = $0 }
-            .fMotion(Motion.snap, value: hover)
-            .fMotion(Motion.tap, value: pressed)
+            .onHover { if hovering != $0 { hovering = $0 } }
     }
 }
 

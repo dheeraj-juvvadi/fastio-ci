@@ -42,7 +42,7 @@ struct TmdbConfiguration: Sendable, Hashable {
 }
 
 /// The next announced episode for a series, used by the episode-release
-/// notification scheduler. `airDate` is midnight local on the announced day;
+/// notification scheduler. `airDate` is local noon on the announced day;
 /// the scheduler shifts it to a friendly hour before showing it.
 struct UpcomingEpisode: Sendable, Equatable {
     var airDate: Date
@@ -71,8 +71,16 @@ struct TmdbClient: Sendable {
                 }
             }
         }
-        let response: Configuration = try await get("configuration")
+        let response: Configuration = try await sharedGet("configuration")
         return response.images?.secureBaseURL ?? "Connected"
+    }
+
+    private struct EnrichmentKey: Hashable, Sendable {
+        let configuration: TmdbConfiguration
+        let type: MediaType
+        let id: Int
+        let forceRefresh: Bool
+        let session = HTTP.sessionOverride.map { ObjectIdentifier($0) }
     }
 
     func enrichment(
@@ -93,21 +101,27 @@ struct TmdbClient: Sendable {
             result.tmdbID = id
             return result
         }
-        let details: TMDBDetailsResponse = try await get(
-            "\(kind)/\(id)",
-            query: enrichmentQuery(kind: kind),
-            forceRefresh: forceRefresh
-        )
-        var collection: TMDBCollectionResponse?
-        if modules.contains(.collections), let collectionID = details.belongsToCollection?.id {
-            collection = try? await get("collection/\(collectionID)", forceRefresh: forceRefresh)
+        // A hero and its details sheet may arrive through different IDs.
+        // Once resolved they can share the collection lookup and mapping too.
+        let key = EnrichmentKey(configuration: configuration, type: mediaType, id: id, forceRefresh: forceRefresh)
+        return try await SingleFlight.shared.value(for: key) {
+            let details: TMDBDetailsResponse = try await sharedGet(
+                "\(kind)/\(id)",
+                query: enrichmentQuery(kind: kind),
+                forceRefresh: forceRefresh
+            )
+            var collection: TMDBCollectionResponse?
+            if modules.contains(.collections), let collectionID = details.belongsToCollection?.id {
+                collection = try? await sharedGet("collection/\(collectionID)", forceRefresh: forceRefresh)
+            }
+            try Task.checkCancellation()
+            return TmdbMapping.enrichment(
+                details: details,
+                collection: collection,
+                mediaType: mediaType,
+                tmdbID: id, modules: modules, language: configuration.language
+            )
         }
-        return TmdbMapping.enrichment(
-            details: details,
-            collection: collection,
-            mediaType: mediaType,
-            tmdbID: id, modules: modules, language: configuration.language
-        )
     }
 
     func enrichmentQuery(kind: String) -> [URLQueryItem] {
@@ -127,23 +141,23 @@ struct TmdbClient: Sendable {
 
     func episodeMetadata(seriesID: Int, season: Int) async throws -> [Int: TMDBSeasonEpisodes.Episode] {
         guard configuration.isConfigured, configuration.modules.contains(.episodes), season >= 0 else { return [:] }
-        let response: TMDBSeasonEpisodes = try await get("tv/\(seriesID)/season/\(season)")
-        return Dictionary(response.episodes.map { ($0.episodeNumber, $0) }, uniquingKeysWith: { first, _ in first })
+        let response: TMDBSeasonEpisodes = try await sharedGet("tv/\(seriesID)/season/\(season)")
+        return Dictionary(response.episodes.lazy.map { ($0.episodeNumber, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     func bannerTrailerKey(for item: MediaItem) async throws -> String? {
         guard configuration.modules.contains(.trailers) else { return nil }
         let kind = item.type == .series || item.type == .tv ? "tv" : "movie"
         let id = try await resolveID(imdbID: item.imdbID, tmdbID: item.tmdbID, kind: kind, forceRefresh: false)
-        let list: TMDBDetailsResponse.VideoList = try await get("\(kind)/\(id)/videos")
-        return MetaTrailer.ranked(TmdbMapping.trailers(list))
+        let list: TMDBDetailsResponse.VideoList = try await sharedGet("\(kind)/\(id)/videos")
+        return MetaTrailer.ranked(TmdbMapping.trailers(list)).lazy
             .filter { ["trailer", "teaser"].contains($0.category.lowercased()) }
             .compactMap { HomeBannerTrailer.videoKey($0.key) }.first
     }
 
     func person(id: Int) async throws -> PersonProfile {
         guard configuration.isConfigured else { throw TmdbError.notConfigured }
-        let response: TMDBPersonResponse = try await get(
+        let response: TMDBPersonResponse = try await sharedGet(
             "person/\(id)",
             query: [URLQueryItem(name: "append_to_response", value: "combined_credits")]
         )
@@ -171,7 +185,7 @@ struct TmdbClient: Sendable {
     ) async throws -> UpcomingEpisode? {
         guard configuration.isConfigured else { throw TmdbError.notConfigured }
         let id = try await resolveID(imdbID: imdbID, tmdbID: tmdbID, kind: "tv", forceRefresh: forceRefresh)
-        let details: TMDBDetailsResponse = try await get("tv/\(id)", forceRefresh: forceRefresh)
+        let details: TMDBDetailsResponse = try await sharedGet("tv/\(id)", forceRefresh: forceRefresh)
         guard let air = details.nextEpisodeToAir,
               let raw = air.airDate,
               let date = TmdbClient.airDate(from: raw) else { return nil }
@@ -187,15 +201,19 @@ struct TmdbClient: Sendable {
     /// TMDB air dates are plain calendar days; they are anchored to local noon
     /// so timezone drift can never move the reminder to the previous day.
     static func airDate(from value: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "yyyy-MM-dd"
-        guard let day = formatter.date(from: value) else { return nil }
+        guard let day = MetaFormat.calendarDay(from: value) else { return nil }
         return Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: day)
     }
 
     // MARK: Resolve + transport
+
+    // ID resolution is on both the poster and details paths. Skip the
+    // localized names, overviews, image paths and ratings in /find results.
+    private struct Matches: Decodable, Sendable {
+        struct Hit: Decodable, Sendable { let id: Int }
+        let movie_results: [Hit]?
+        let tv_results: [Hit]?
+    }
 
     private func resolveID(
         imdbID: String?,
@@ -205,59 +223,77 @@ struct TmdbClient: Sendable {
     ) async throws -> Int {
         if let tmdbID { return tmdbID }
         guard let imdbID, !imdbID.isEmpty else { throw TmdbError.noMatch }
-        let response: TMDBFindResponse = try await get(
+        let response: Matches = try await sharedGet(
             "find/\(imdbID)",
             query: [URLQueryItem(name: "external_source", value: "imdb_id")],
             forceRefresh: forceRefresh
         )
-        let candidates = kind == "tv" ? (response.tvResults ?? []) : (response.movieResults ?? [])
-        guard let first = candidates.first else { throw TmdbError.noMatch }
+        let candidates = kind == "tv" ? response.tv_results : response.movie_results
+        guard let first = candidates?.first else { throw TmdbError.noMatch }
         return first.id
     }
 
+    // Credentials separate in-flight work only. The persisted key remains
+    // the same ordered, credential-free v1 key used by Search and Spotlight.
+    struct RequestKey: Hashable, Sendable {
+        let path: String
+        let query: [URLQueryItem]
+        let language: String
+        let credential: String
+        let forceRefresh: Bool
+        let session = HTTP.sessionOverride.map { ObjectIdentifier($0) }
+    }
+
+    private func sharedGet<T: Decodable & Sendable>(
+        _ path: String, query: [URLQueryItem] = [], forceRefresh: Bool = false
+    ) async throws -> T {
+        guard configuration.isConfigured else { throw TmdbError.notConfigured }
+        let key = RequestKey(path: path, query: query, language: configuration.language,
+                             credential: configuration.apiKey, forceRefresh: forceRefresh)
+        return try await SingleFlight.shared.value(for: key) {
+            try await get(path, query: query, forceRefresh: forceRefresh)
+        }
+    }
+
+    // Keep this entry point usable by callers with arbitrary Decodable models.
     func get<T: Decodable>(
         _ path: String,
         query: [URLQueryItem] = [],
         forceRefresh: Bool = false
     ) async throws -> T {
         guard configuration.isConfigured else { throw TmdbError.notConfigured }
-        var components = URLComponents(string: "\(TmdbClient.base)/\(path)")
+        try Task.checkCancellation()
         var items = query
         if !configuration.language.isEmpty {
             items.append(URLQueryItem(name: "language", value: configuration.language))
         }
+        var cacheKey = "tmdb:v1:\(path)?"
+        for (index, item) in items.enumerated() {
+            if index != 0 { cacheKey.append("&") }
+            cacheKey += item.name + "=" + (item.value ?? "")
+        }
+        if !forceRefresh, let entry = await ResponseCache.shared.lookup(cacheKey),
+           entry.isFresh(ttl: 6 * 3600) {
+            try Task.checkCancellation()
+            if let cached = try? JSONDecoder().decode(T.self, from: entry.data) { return cached }
+        }
+
+        // Do not build, encode and reparse a credential-bearing URL on hits.
+        let bearer = configuration.apiKey.hasPrefix("eyJ")
+        if !bearer { items.append(URLQueryItem(name: "api_key", value: configuration.apiKey)) }
+        var components = URLComponents(string: "\(Self.base)/\(path)")
         components?.queryItems = items
-        guard let plainURL = components?.url else { throw TmdbError.decoding }
-
-        var requestURL = plainURL
-        if !configuration.apiKey.hasPrefix("eyJ") {
-            var requestComponents = URLComponents(url: plainURL, resolvingAgainstBaseURL: false)
-            var requestItems = requestComponents?.queryItems ?? []
-            requestItems.append(URLQueryItem(name: "api_key", value: configuration.apiKey))
-            requestComponents?.queryItems = requestItems
-            guard let built = requestComponents?.url else { throw TmdbError.decoding }
-            requestURL = built
-        }
-
-        let cacheKey = "tmdb:v1:\(path)?\(items.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&"))"
-        if !forceRefresh,
-           let entry = await ResponseCache.shared.lookup(cacheKey),
-           entry.isFresh(ttl: 6 * 3600),
-           let decoded: T = try? JSONDecoder().decode(T.self, from: entry.data) {
-            return decoded
-        }
-
-        var request = HTTP.request(url: requestURL)
-        if configuration.apiKey.hasPrefix("eyJ") {
-            request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
-        }
+        guard let url = components?.url else { throw TmdbError.decoding }
+        var request = HTTP.request(url: url, timeout: 12)
+        if bearer { request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization") }
+        // The six-hour response cache owns freshness. Once a lookup misses,
+        // a manual refresh and an ordinary request can share the same GET.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, http) = try await HTTP.data(for: request, kind: .general)
-        guard (200..<300).contains(http.statusCode) else {
-            throw TmdbError.http(http.statusCode)
-        }
-        guard let decoded = try? JSONDecoder().decode(T.self, from: data) else {
-            throw TmdbError.decoding
-        }
+        guard (200..<300).contains(http.statusCode) else { throw TmdbError.http(http.statusCode) }
+        try Task.checkCancellation()
+        guard let decoded = try? JSONDecoder().decode(T.self, from: data) else { throw TmdbError.decoding }
+        try Task.checkCancellation()
         await ResponseCache.shared.store(cacheKey, data: data)
         return decoded
     }

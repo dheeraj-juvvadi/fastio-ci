@@ -29,9 +29,9 @@ struct ScenePreviewRequest: Hashable, Sendable {
     let height: Int
 
     init?(_ payload: String?) {
-        let fields = payload?.split(separator: "|") ?? []
+        let fields = payload?.split(separator: "|", omittingEmptySubsequences: false) ?? []
         guard fields.count == 4, let id = Int(fields[0]), id > 0,
-              let time = Double(fields[1]), (0...604800).contains(time),
+              let time = Double(fields[1]), time.isFinite, (0...604800).contains(time),
               let width = Int(fields[2]), (16...320).contains(width),
               let height = Int(fields[3]), (9...180).contains(height) else { return nil }
         self.id = id
@@ -43,7 +43,7 @@ struct ScenePreviewRequest: Hashable, Sendable {
 
 /// A sweep samples at most once per 80 ms, with only one pending
 /// destination. Never leave a stopped pointer behind a full backlog.
-struct PreviewReadWindow {
+struct PreviewReadWindow: Sendable {
     static let capacity = 3
     private(set) var active: [Int] = []
     private var lastStart = -Double.infinity
@@ -66,6 +66,154 @@ struct PreviewReadWindow {
     mutating func finish(_ id: Int) { active.removeAll { $0 == id } }
 }
 
+/// Only temporary failures are eligible for a stationary retry. The helper
+/// owns the shared origin leases and provider cooldown. Never bypass it by
+/// requesting the original movie directly.
+enum PreviewMiss: Error, Equatable, Sendable {
+    case unavailable
+    case busy
+    case cooldown(TimeInterval)
+    case renewed
+
+    static func http(_ response: HTTPURLResponse) -> Self {
+        switch response.statusCode {
+        case 202, 408, 429, 502, 503, 504:
+            if let delay = DownloadStream.backoff(response) ?? RetryAfterParser.advertised(by: response) {
+                return .cooldown(delay)
+            }
+            return response.statusCode == 429 ? .cooldown(300) : .busy
+        default: return .unavailable
+        }
+    }
+
+    var retryDelay: TimeInterval? {
+        switch self {
+        case .unavailable: return nil
+        case .busy: return 0.25
+        case .renewed: return 0
+        case .cooldown(let seconds): return seconds.isFinite && seconds > 0 ? seconds : nil
+        }
+    }
+}
+
+/// One destination per player. OSC sequence numbers increase for the life
+/// of the script, including after a leave or a file replacement.
+struct SceneHover: Sendable {
+    enum Phase: Equatable, Sendable { case idle, local, reserve, delayed, remote, settled }
+    enum Admission: Equatable, Sendable { case ignore, reserve, delay(Double), start }
+
+    private(set) var request: ScenePreviewRequest?
+    private(set) var phase = Phase.idle
+    private(set) var attempts = 0
+    private(set) var superseded = 0
+    private(set) var retries = 0
+    private var highestID = 0
+    private var began = 0.0
+    private var localMS = 0
+    private var waitingSince = 0.0
+    private var waited = 0.0
+    private var retryAt = -Double.infinity
+    private var cooldownUntil = -Double.infinity
+    private var window = PreviewReadWindow()
+
+    mutating func replace(with next: ScenePreviewRequest, at now: Double) -> Bool {
+        guard next.id > highestID else { return false }
+        if phase != .idle && phase != .settled { superseded += 1 }
+        cancel()
+        highestID = next.id
+        request = next
+        phase = .local
+        began = now
+        return true
+    }
+
+    mutating func cancel() {
+        if let request { window.finish(request.id) }
+        request = nil
+        phase = .idle
+        attempts = 0
+        localMS = 0
+        waitingSince = 0
+        waited = 0
+        retryAt = -.infinity
+    }
+
+    mutating func resetSource() {
+        cancel()
+        window = PreviewReadWindow()
+        cooldownUntil = -.infinity
+    }
+
+    /// Called only after memory, local sidecars, archive and resident helper
+    /// bytes have all missed. Reassess the reserve after every delayed wake.
+    mutating func admit(_ target: ScenePreviewRequest, ready: Bool, at now: Double) -> Admission {
+        guard target == request, phase == .local || phase == .reserve || phase == .delayed,
+              attempts < 2 else { return .ignore }
+        if phase == .local {
+            localMS = Self.milliseconds(now - began)
+            waitingSince = now
+        }
+        guard ready else {
+            phase = .reserve
+            return .reserve
+        }
+        let delay = max(window.delay(at: now), retryAt - now, cooldownUntil - now)
+        if delay > 0 {
+            phase = .delayed
+            return .delay(delay)
+        }
+        phase = .remote
+        attempts += 1
+        if attempts == 2 { retries += 1 }
+        waited += max(0, now - waitingSince)
+        _ = window.start(target.id, at: now)
+        return .start
+    }
+
+    mutating func miss(_ target: ScenePreviewRequest, reason: PreviewMiss, at now: Double) -> Bool {
+        guard target == request, phase == .remote else { return false }
+        window.finish(target.id)
+        if case .cooldown(let delay) = reason, delay.isFinite {
+            cooldownUntil = max(cooldownUntil, now + delay)
+        }
+        guard attempts == 1, let delay = reason.retryDelay else {
+            phase = .settled
+            return false
+        }
+        retryAt = now + delay
+        waitingSince = now
+        phase = .delayed
+        return true
+    }
+
+    mutating func finish(_ target: ScenePreviewRequest, at now: Double) {
+        guard target == request else { return }
+        window.finish(target.id)
+        if phase == .local { localMS = Self.milliseconds(now - began) }
+        phase = .settled
+    }
+
+    private static func milliseconds(_ seconds: Double) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int(min(seconds * 1000, Double(Int32.max)))
+    }
+
+    /// Keep the original six fields first. All remaining values are monotonic
+    /// durations or counts, never media metadata, paths or account information.
+    func timing(frame: ScenePreview.Frame?, at now: Double, moves: UInt64, activity: UInt64) -> String {
+        let source: String
+        switch frame?.source {
+        case "memory", "saved", "timeline", "cache", "disk", "network", "lite", "sheet":
+            source = frame?.source ?? "miss"
+        default: source = "miss"
+        }
+        let elapsed = Self.milliseconds(now - began)
+        let waitMS = Self.milliseconds(waited)
+        return "\(request?.id ?? 0)|\(source)|\(elapsed)|\(frame?.requestMS ?? 0)|\(frame?.decodeMS ?? 0)|\(frame?.bytesIn ?? 0)"
+            + "|\(localMS)|\(waitMS)|\(attempts)|\(retries)|\(superseded)|\(moves)|\(activity)"
+    }
+}
+
 /// The files are bounded, store premultiplied BGRA and live only for the
 /// selected source. mpv holds at most one scene bitmap at a time.
 actor ScenePreview {
@@ -82,9 +230,8 @@ actor ScenePreview {
     }
 
     static func cueRange(start: String?, end: String?, time: Double) -> Range<Double>? {
-        guard let start, let end, let a = Double(start), let b = Double(end),
-              a >= 0, a <= time, time < b, b.isFinite else { return nil }
-        return a..<b
+        guard let start, let end, let a = Double(start), let b = Double(end) else { return nil }
+        return SceneTimeline.interval(from: a, to: b, containing: time)
     }
 
     // Compressed 4K intra frames can exceed 1 MiB. This is an in-flight
@@ -99,7 +246,7 @@ actor ScenePreview {
     private static let heldSheetLimit = 768 * 1024
     private static let opacities = [255, 212, 236, 249]
 
-    enum Input: Sendable {
+    enum Input: Equatable, Sendable {
         case none
         case file(URL)
         case proxy(URL)
@@ -122,43 +269,92 @@ actor ScenePreview {
     }
 
     typealias Renew = @MainActor @Sendable () async -> Bool
+    typealias PacketRead = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    private let packetRead: PacketRead?
+    private var boundInput: Input?
+    private var boundSheet: ScenePreviewSheet?
+    private var destination: ScenePreviewRequest?
+    private var invalidatedThrough = 0
+    private struct ArchiveOwner: Equatable {
+        let profile: UUID
+        let item: String
+        let key: String?
+        let size: Int64?
+        let duration: Double
+    }
+
+    private var archiveOwner: ArchiveOwner?
     private var archive: SceneArchive?
+    private var archiveWrite: Task<Void, Never>?
+
+    init(packetRead: PacketRead? = nil) {
+        self.packetRead = packetRead
+    }
+
+    /// A worker is never transferred to a different file, proxy or sidecar.
+    /// A memory-only probe may omit the input once a worker has been bound.
+    private func accepts(_ input: Input, sheet: ScenePreviewSheet?) -> Bool {
+        guard !closed, !Task.isCancelled else { return false }
+        if input == .none && sheet == nil { return true }
+        if let boundInput { return boundInput == input && boundSheet == sheet }
+        boundInput = input
+        boundSheet = sheet
+        return true
+    }
+
+    private func begin(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?) -> Bool {
+        guard request.id > invalidatedThrough,
+              destination.map({ $0 == request || $0.id < request.id }) ?? true,
+              accepts(input, sheet: sheet) else { return false }
+        destination = request
+        return true
+    }
+
+    /// A nil owner is reserved for the separate background decoder.
+    private func current(_ owner: ScenePreviewRequest?) -> Bool {
+        !closed && !Task.isCancelled && (owner == nil || owner == destination)
+    }
 
     func configure(proxy: URL, profile: UUID, item: String, duration: Double,
-                   size: Int64?, key: String?) async -> String {
-        guard !closed, !Task.isCancelled,
+                   size: Int64?, key: String?, cache: ResponseCache = .shared) async -> String {
+        let owner = ArchiveOwner(profile: profile, item: item, key: key, size: size, duration: duration)
+        guard !closed, !Task.isCancelled, archiveOwner == nil || archiveOwner == owner,
               var parts = URLComponents(url: proxy, resolvingAgainstBaseURL: false),
-              parts.scheme == "http", parts.host == "127.0.0.1" else { return "disabled" }
+              parts.scheme == "http", parts.host == "127.0.0.1",
+              accepts(.proxy(proxy), sheet: nil) else { return "disabled" }
+        archiveOwner = owner
         // Install the scoped fallback immediately, then upgrade to content
         // identity without issuing a network read or moving the playhead.
-        archive = SceneArchive(profile: profile, item: item, key: key, size: size, duration: duration)
+        archive = SceneArchive(profile: profile, item: item, key: key, size: size, duration: duration, cache: cache)
         parts.path = "/stream"
         parts.query = nil
         if let url = parts.url {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.5)
             request.setValue("1", forHTTPHeaderField: "X-NVP-Cache-Only")
             request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
-            if let (data, response) = try? await Self.loopback.data(for: request),
-               !closed, !Task.isCancelled, let http = response as? HTTPURLResponse, http.statusCode == 206,
+            if let (data, http) = try? await readLoopback(request),
+               !closed, !Task.isCancelled, archiveOwner == owner, http.statusCode == 206,
                let range = http.value(forHTTPHeaderField: "Content-Range"),
                let matched = SceneArchive.fromPrefix(data, contentRange: range, profile: profile, item: item,
-                                                     duration: duration, advertised: size) {
+                                                     duration: duration, advertised: size, cache: cache) {
                 archive = matched
                 return "content"
             }
         }
+        guard !closed, !Task.isCancelled else { return "disabled" }
         return archive == nil ? "disabled" : "key"
     }
 
     // Only one small header read, after startup. The helper enforces the
     // same playback and provider checks as other background work.
     func prime(_ proxy: URL) async {
-        guard !closed, !Task.isCancelled, var parts = URLComponents(url: proxy, resolvingAgainstBaseURL: false),
+        guard !closed, !Task.isCancelled, boundInput == nil || boundInput == .proxy(proxy),
+              var parts = URLComponents(url: proxy, resolvingAgainstBaseURL: false),
               parts.scheme == "http", parts.host == "127.0.0.1" else { return }
         parts.path = "/scene-preview/prime"
         parts.query = nil
         guard let url = parts.url else { return }
-        _ = try? await Self.loopback.data(for: URLRequest(url: url, timeoutInterval: 2))
+        _ = try? await readLoopback(URLRequest(url: url, timeoutInterval: 2))
     }
 
     // The background reader has its own decoder so a slow 4K decode
@@ -176,46 +372,42 @@ actor ScenePreview {
     private var failureCount = 0
 
     private func planFor(_ proxy: URL, token: UUID?) async -> SceneTimeline? {
-        guard var parts = URLComponents(url: proxy, resolvingAgainstBaseURL: false),
+        guard !closed, !Task.isCancelled, boundInput == .proxy(proxy),
+              var parts = URLComponents(url: proxy, resolvingAgainstBaseURL: false),
               parts.scheme == "http", parts.host == "127.0.0.1" else { return nil }
         parts.path = "/scene-preview/plan/" + (token?.uuidString ?? "main")
         parts.query = nil
         guard let url = parts.url,
-              let (data, response) = try? await Self.loopback.data(for: URLRequest(url: url, timeoutInterval: 1)),
-              (response as? HTTPURLResponse)?.statusCode == 200, data.count < 2_000_000,
+              let (data, response) = try? await readLoopback(URLRequest(url: url, timeoutInterval: 1)),
+              !closed, !Task.isCancelled, response.statusCode == 200, data.count < 2_000_000,
               let timeline = try? JSONDecoder().decode(SceneTimeline.self, from: data),
               timeline.small == (token != nil), timeline.valid else { return nil }
         return timeline
-    }
-
-    private func timelineImage(at time: Double) async -> (CGImage, Range<Double>)? {
-        guard let plan, let index = plan.index(at: time), let span = plan.cue(index) else { return nil }
-        return await archive?.read(at: time, planned: span, small: plan.small)
     }
 
     private func materialize(proxy: URL, cue: Range<Double>, token: UUID?,
                              archive: SceneArchive) async -> (jpeg: Int, transfer: Int)? {
         let t = cue.lowerBound + min(0.01, (cue.upperBound - cue.lowerBound) / 2)
         guard !closed, !Task.isCancelled, let dir = directory(),
-              let sample = await sample(.proxy(proxy), at: t, directory: dir, network: true,
+              let sample = try? await sample(.proxy(proxy), at: t, directory: dir, network: true,
                                         token: token, renew: nil, preparing: true),
-              !Task.isCancelled, !closed, let actual = sample.2,
-              abs(actual.lowerBound - cue.lowerBound) < 0.000_001,
-              abs(actual.upperBound - cue.upperBound) < 0.000_001 else { return nil }
+              !Task.isCancelled, !closed, sample.2 == cue else { return nil }
         let size = await archive.save(sample.0, at: t, cue: cue, planned: true, small: token != nil)
+        guard !Task.isCancelled, !closed else { return nil }
         return size > 0 ? (size, sample.1 == "cache" ? 0 : sample.5) : nil
     }
 
     // Called by the existing player heartbeat. The caller cancels this
     // task on pointer entry, buffer loss, seek, source change or teardown.
     func prepareTimeline(_ proxy: URL, position: Double, token: UUID?, indexOnly: Bool) async -> String? {
-        guard !closed, !Task.isCancelled, let archive else { return nil }
+        guard !closed, !Task.isCancelled, boundInput == .proxy(proxy), let archive else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= nextBuild else { return nil }
         if plan == nil || (token != nil && plan?.small == false && now - lastPlanCheck >= 10) {
             lastPlanCheck = now
             var fresh: SceneTimeline?
             if let token { fresh = await planFor(proxy, token: token) }
+            guard !closed, !Task.isCancelled else { return nil }
             if fresh == nil && plan == nil { fresh = await planFor(proxy, token: nil) }
             guard !closed, !Task.isCancelled else { return nil }
             if let fresh {
@@ -234,7 +426,7 @@ actor ScenePreview {
         if order.isEmpty { order = plan.order(around: position) }
         guard cursor < order.count,
               storedBytes < 64 * 1024 * 1024, fetchedBytes < 3_000_000_000 else { return nil }
-        if builder == nil { builder = ScenePreview() }
+        if builder == nil { builder = ScenePreview(packetRead: packetRead) }
         guard let builder else { return nil }
         // Skip saved cues in batches. Limit origin work to a single new
         // primary image or two 720p images on each healthy heartbeat.
@@ -243,7 +435,9 @@ actor ScenePreview {
             guard !closed, !Task.isCancelled, cursor < order.count else { break }
             let index = order[cursor]
             guard let cue = plan.cue(index) else { cursor += 1; continue }
-            if await archive.read(at: cue.lowerBound, planned: cue, small: plan.small) != nil {
+            let existing = await archive.read(at: cue.lowerBound, planned: cue, small: plan.small)
+            guard !closed, !Task.isCancelled else { return nil }
+            if existing != nil {
                 readyCount += 1
                 cursor += 1
                 continue
@@ -277,53 +471,126 @@ actor ScenePreview {
     private var retained = 0
     private var indexedCount = 0
     private var sidecars: [(URL, Data)] = []
-    private static let loopback = URLSession(configuration: .ephemeral, delegate: SourceRedirectPolicy(), delegateQueue: nil)
+    private var sheetMiss: PreviewMiss?
+    private static let loopback: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 4
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: SourceRedirectPolicy(), delegateQueue: nil)
+    }()
 
+    private func readLoopback(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard !closed, !Task.isCancelled else { throw CancellationError() }
+        if let packetRead { return try await packetRead(request) }
+        let (body, response) = try await Self.loopback.data(for: request)
+        guard !closed, !Task.isCancelled, let http = response as? HTTPURLResponse else { throw PreviewMiss.unavailable }
+        return (body, http)
+    }
+
+    /// Keep a one-shot entry point for offline playback and frame fixtures.
     func frame(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?,
                network: Bool, token: UUID? = nil, renew: Renew? = nil) async -> Frame? {
-        guard !closed, !Task.isCancelled else { return nil }
+        let local = await localFrame(request, input: input, sheet: sheet)
+        guard current(request) else { return nil }
+        if let local { return local }
+        guard network else { return nil }
+        return try? await remoteFrame(request, input: input, sheet: sheet, token: token, renew: renew)
+    }
+
+    private func memoryFrame(_ request: ScenePreviewRequest) -> Frame? {
         let key = Key(time: request.time, width: request.width, height: request.height)
-        // Only reuse intervals supplied by the active source's seek index.
-        // Rounding timestamps would show the wrong image across a keyframe boundary.
-        if let hit = recent.last(where: { candidate in
-            candidate == key || (candidate.width == key.width && candidate.height == key.height
-                && cache[candidate]?.cue?.contains(request.time) == true)
-        }), let frame = cache[hit] {
-            recent.removeAll { $0 == hit }
-            recent.append(hit)
-            return frame
+        guard let hit = recent.last(where: { candidate in
+            guard candidate.width == key.width, candidate.height == key.height,
+                  let frame = cache[candidate] else { return false }
+            guard let span = frame.cue else { return candidate == key }
+            return span.contains(request.time) && matchesPlan(span, at: request.time, source: frame.source)
+        }), let frame = cache[hit] else { return nil }
+        recent.removeAll { $0 == hit }
+        recent.append(hit)
+        return Frame(url: frame.url, bytes: frame.bytes, source: "memory", cue: frame.cue,
+                     requestMS: 0, decodeMS: 0, bytesIn: 0)
+    }
+
+    /// Alternate renditions have their own index. Require exact agreement
+    /// whenever the corresponding index is known, including for older saves.
+    private func matchesPlan(_ span: Range<Double>, at time: Double, source: String) -> Bool {
+        guard let plan, plan.small == (source == "lite") else { return true }
+        return plan.cue(at: time) == span
+    }
+
+    /// This path never opens an origin connection. In particular a remote
+    /// sheet may use already held bytes, but cannot delay an archive hit.
+    func localFrame(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?) async -> Frame? {
+        guard begin(request, input: input, sheet: sheet) else { return nil }
+        if let hit = memoryFrame(request) { return hit }
+        if let preferred = sheet ?? localSheet(input) {
+            let still = await preferred.image(at: request.time) { @Sendable [self] raw, limit in
+                await self.readSheet(raw, limit: limit, network: false, owner: request)
+            }
+            guard current(request) else { return nil }
+            if let still { return store(request, image: still, source: "sheet") }
         }
-        guard !closed, !Task.isCancelled, let directory = directory() else { return nil }
-        let preferred = sheet ?? localSheet(input)
-        let image: CGImage
-        let source: String
-        var cue: Range<Double>?
-        var requestMS = 0, decodeMS = 0, bytesIn = 0
-        if let preferred, let still = await preferred.image(at: request.time, read: readSheet) {
-            image = still
-            source = "sheet"
-        } else if case .proxy = input, let prepared = await timelineImage(at: request.time) {
-            (image, source, cue) = (prepared.0, "timeline", prepared.1)
-        } else if case .proxy = input, let saved = await archive?.read(at: request.time) {
-            (image, source, cue) = (saved.0, "saved", saved.1)
-        } else {
-            guard !closed, !Task.isCancelled,
-                  let decoded = await sample(input, at: request.time, directory: directory, network: network, token: token, renew: renew) else { return nil }
-            (image, source, cue, requestMS, decodeMS, bytesIn) = decoded
+        if case .proxy = input, let archive {
+            if let plan, let span = plan.cue(at: request.time) {
+                let ready = await archive.read(at: request.time, planned: span, small: plan.small)
+                guard current(request) else { return nil }
+                if let ready { return store(request, image: ready.0, source: "timeline", cue: ready.1) }
+            }
+            let saved = await archive.read(at: request.time)
+            guard current(request) else { return nil }
+            if let saved, matchesPlan(saved.1, at: request.time, source: "saved") {
+                return store(request, image: saved.0, source: "saved", cue: saved.1)
+            }
         }
-        guard !closed, !Task.isCancelled,
+        guard input != .none, current(request), let directory = directory(),
+              let decoded = try? await sample(input, at: request.time, directory: directory,
+                                              network: false, token: nil, renew: nil, owner: request),
+              current(request) else { return nil }
+        return store(request, image: decoded.0, source: decoded.1, cue: decoded.2,
+                     requestMS: decoded.3, decodeMS: decoded.4, bytesIn: decoded.5)
+    }
+
+    /// A single admitted attempt. The caller owns all retry and reserve
+    /// decisions, including the fallback from an unusable small rendition.
+    func remoteFrame(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?,
+                     token: UUID? = nil, renew: Renew? = nil) async throws -> Frame? {
+        guard begin(request, input: input, sheet: sheet) else { return nil }
+        if let hit = memoryFrame(request) { return hit }
+        if let sheet {
+            sheetMiss = nil
+            let still = await sheet.image(at: request.time) { @Sendable [self] raw, limit in
+                await self.readSheet(raw, limit: limit, network: true, owner: request)
+            }
+            guard current(request) else { return nil }
+            if let still { return store(request, image: still, source: "sheet") }
+            if let sheetMiss { throw sheetMiss }
+        }
+        guard case .proxy = input, let directory = directory(),
+              let decoded = try await sample(input, at: request.time, directory: directory,
+                                             network: true, token: token, renew: renew, owner: request),
+              current(request) else { return nil }
+        return store(request, image: decoded.0, source: decoded.1, cue: decoded.2,
+                     requestMS: decoded.3, decodeMS: decoded.4, bytesIn: decoded.5)
+    }
+
+    private func store(_ request: ScenePreviewRequest, image: CGImage, source: String, cue: Range<Double>? = nil,
+                       requestMS: Int = 0, decodeMS: Int = 0, bytesIn: Int = 0) -> Frame? {
+        guard current(request), cue?.contains(request.time) != false, let directory = directory(),
               let bitmap = Self.bitmap(image, width: request.width, height: request.height,
-                                       single: cue != nil) else { return nil }
+                                       single: cue != nil), !Task.isCancelled else { return nil }
         let url = directory.appendingPathComponent(UUID().uuidString + (cue == nil ? ".bgra" : ".still.bgra"))
         guard (try? bitmap.write(to: url, options: .atomic)) != nil else { return nil }
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        let key = Key(time: request.time, width: request.width, height: request.height)
         let frame = Frame(url: url, bytes: bitmap.count, source: source, cue: cue,
                           requestMS: requestMS, decodeMS: decodeMS, bytesIn: bytesIn)
-        // Keep the cache write off the interactive return path.
-        if let archive, let cue, source != "saved" && source != "lite" && source != "timeline" {
-            Task(priority: .utility) { await archive.save(image, at: request.time, cue: cue) }
+        if let archive, let cue, source == "cache" || source == "network" {
+            archiveWrite?.cancel()
+            archiveWrite = Task(priority: .utility) { _ = await archive.save(image, at: request.time, cue: cue) }
         }
-        // If a canceled reader completed late, never accumulate inaccessible
-        // duplicates for the same key.
         remove(key)
         if cue != nil { indexedCount += 1 } else { retained += frame.bytes }
         cache[key] = frame
@@ -357,23 +624,46 @@ actor ScenePreview {
         }
     }
 
-    func close() {
-        closed = true
-        if let builder { Task { await builder.close() } }
-        builder = nil
-        plan = nil
-        order.removeAll()
+    private func cancelAuxiliaryWork() {
+        archiveWrite?.cancel()
+        archiveWrite = nil
         decoderExpiry?.cancel()
         decoderExpiry = nil
         decoder.close()
+    }
+
+    func cancelOutstanding(through id: Int) async {
+        invalidatedThrough = max(invalidatedThrough, id)
+        // A leave can reach this actor after the next entry. Never retire
+        // that newer destination or its pending archive write.
+        if (destination?.id ?? 0) <= invalidatedThrough {
+            destination = nil
+            cancelAuxiliaryWork()
+        }
+        await builder?.cancelAuxiliaryWork()
+    }
+
+    func close() async {
+        closed = true
+        destination = nil
+        cancelAuxiliaryWork()
+        let background = builder
+        builder = nil
+        plan = nil
+        order.removeAll()
         indexedCount = 0
         archive = nil
+        boundInput = nil
+        boundSheet = nil
+        sheetMiss = nil
+        archiveOwner = nil
         if let root { try? FileManager.default.removeItem(at: root) }
         root = nil
         cache.removeAll()
         recent.removeAll()
         sidecars.removeAll()
         retained = 0
+        await background?.close()
     }
 
     func cachedBytes() -> Int { cache.values.reduce(0) { $0 + $1.bytes } }
@@ -387,8 +677,8 @@ actor ScenePreview {
         return FileManager.default.fileExists(atPath: vtt.path) ? .vtt(URLRequest(url: vtt)) : nil
     }
 
-    private func readSheet(_ raw: URLRequest, limit: Int) async -> Data? {
-        guard !closed, !Task.isCancelled, let url = raw.url else { return nil }
+    private func readSheet(_ raw: URLRequest, limit: Int, network: Bool, owner: ScenePreviewRequest) async -> Data? {
+        guard current(owner), let url = raw.url else { return nil }
         if let cached = sidecars.first(where: { $0.0 == url })?.1 { return cached.count <= limit ? cached : nil }
         let data: Data?
         if url.isFileURL {
@@ -397,11 +687,41 @@ actor ScenePreview {
                 data = try? file.read(upToCount: limit + 1)
             } else { data = nil }
         } else {
-            var request = raw
-            request.timeoutInterval = 1.5
-            data = try? await SourceHTTP.data(request, maximumBytes: limit)
+            // External sheets do not pass through nvp. Borrow a shared
+            // transfer slot only after all local lookups have missed.
+            guard network, let host = url.host, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+            let blocked = await RateLimiter.shared.blockedFor(host: host)
+            guard current(owner) else { return nil }
+            if blocked > 0 {
+                sheetMiss = .cooldown(blocked)
+                return nil
+            }
+            do {
+                let slot = try await MediaConnectionSlot.acquire(in: MediaConnectionSlot.sharedDirectory, for: url)
+                guard current(owner) else { return nil }
+                defer {
+                    if Task.isCancelled { slot.retireAfterInterruption() }
+                    withExtendedLifetime(slot) {}
+                }
+                var request = raw
+                request.timeoutInterval = 1.5
+                data = try await SourceHTTP.data(request, maximumBytes: limit)
+            } catch {
+                guard current(owner) else { return nil }
+                if let delay = (error as? DownloadError)?.retryAfter {
+                    sheetMiss = .cooldown(delay)
+                } else if let failure = error as? SourceServiceError, case .http(let status) = failure,
+                          status == 429 || (500...599).contains(status) {
+                    let delay = await RateLimiter.shared.blockedFor(host: host)
+                    guard current(owner) else { return nil }
+                    sheetMiss = delay > 0 ? .cooldown(delay) : .busy
+                } else if error is RateLimiter.WaitError {
+                    sheetMiss = .busy
+                }
+                return nil
+            }
         }
-        guard !closed, !Task.isCancelled, let data, data.count <= limit else { return nil }
+        guard current(owner), let data, data.count <= limit else { return nil }
         if data.count <= Self.heldSheetLimit {
             sidecars.append((url, data))
             while sidecars.reduce(0, { $0 + $1.1.count }) > Self.heldSheetLimit { sidecars.removeFirst() }
@@ -409,36 +729,33 @@ actor ScenePreview {
         return data
     }
 
-    // A held pointer produces one event. A busy slot must not leave the
-    // timestamp there forever. Only retry explicit temporary refusals from
-    // the helper. It never charges a media request for these responses.
-    private func packet(_ url: URL, network: Bool, renew: Renew?) async -> (Data, HTTPURLResponse)? {
+    private func packet(_ url: URL, network: Bool, renew: Renew?,
+                        owner: ScenePreviewRequest?) async throws -> (Data, HTTPURLResponse)? {
+        guard current(owner) else { return nil }
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
-        // Retry quickly around a frame slot becoming free. Keep the
-        // deadline bounded even if the provider is cooling down.
-        let deadline = ContinuousClock.now + .seconds(5)
-        var delay = 35
-        while !closed && !Task.isCancelled {
-            guard let (data, result) = try? await Self.loopback.data(for: request),
-                  !closed, !Task.isCancelled, let response = result as? HTTPURLResponse else { return nil }
-            switch response.statusCode {
-            case 200: return (data, response)
-            case 202 where network:
-                guard ContinuousClock.now < deadline else { return nil }
-                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return nil }
-                delay = min(250, delay * 2)
-            case 410 where network:
-                guard let renew, lastRenewal.map({ $0.duration(to: .now) >= .seconds(45) }) ?? true else { return nil }
-                lastRenewal = .now
-                guard await renew() else { return nil }
-            default: return nil
-            }
+        let data: Data, response: HTTPURLResponse
+        do {
+            (data, response) = try await readLoopback(request)
+        } catch let error as URLError {
+            guard network, current(owner),
+                  [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code) else { return nil }
+            throw PreviewMiss.busy
         }
-        return nil
+        guard current(owner) else { return nil }
+        if response.statusCode == 200 { return (data, response) }
+        guard network else { return nil }
+        if response.statusCode == 410 {
+            guard let renew, lastRenewal.map({ $0.duration(to: .now) >= .seconds(45) }) ?? true else { return nil }
+            lastRenewal = .now
+            guard await renew(), current(owner) else { return nil }
+            throw PreviewMiss.renewed
+        }
+        throw PreviewMiss.http(response)
     }
 
     private func sample(_ input: Input, at time: Double, directory: URL,
-                        network: Bool, token: UUID?, renew: Renew?, preparing: Bool = false) async -> (CGImage, String, Range<Double>?, Int, Int, Int)? {
+                        network: Bool, token: UUID?, renew: Renew?, preparing: Bool = false,
+                        owner: ScenePreviewRequest? = nil) async throws -> (CGImage, String, Range<Double>?, Int, Int, Int)? {
         switch input {
         case .none: return nil
         case .file(let local):
@@ -462,9 +779,13 @@ actor ScenePreview {
             parts.query = nil
             guard let url = parts.url else { return nil }
             let began = ProcessInfo.processInfo.systemUptime
-            guard let (data, response) = await packet(url, network: network && !preparing, renew: renew),
+            guard let (data, response) = try await packet(url, network: network && !preparing, renew: renew, owner: owner),
+                  current(owner),
                   let source = response.value(forHTTPHeaderField: "X-Fastio-Preview"),
-                  source == "cache" || source == "network" || (liveToken != nil && source == "lite"),
+                  source == "cache" || (network && (source == "network" || (liveToken != nil && source == "lite"))),
+                  let cue = Self.cueRange(start: response.value(forHTTPHeaderField: "X-Fastio-Cue-Start"),
+                                          end: response.value(forHTTPHeaderField: "X-Fastio-Cue-End"), time: time),
+                  matchesPlan(cue, at: time, source: source),
                   (1...Self.packetLimit).contains(data.count) else { return nil }
             let received = ProcessInfo.processInfo.systemUptime
             guard !closed, !Task.isCancelled else { return nil }
@@ -478,10 +799,9 @@ actor ScenePreview {
             guard let frame = decoder.load(packet: data, in: directory) else {
                 guard !preparing, source == "lite", !Task.isCancelled else { return nil }
                 failedRendition = liveToken
-                return await sample(input, at: time, directory: directory, network: network, token: nil, renew: renew)
+                throw PreviewMiss.busy
             }
-            let cue = Self.cueRange(start: response.value(forHTTPHeaderField: "X-Fastio-Cue-Start"),
-                                    end: response.value(forHTTPHeaderField: "X-Fastio-Cue-End"), time: time)
+            guard !Task.isCancelled else { return nil }
             return (frame, source, cue, Int((received - began) * 1000),
                     Int((ProcessInfo.processInfo.systemUptime - received) * 1000), data.count)
         }

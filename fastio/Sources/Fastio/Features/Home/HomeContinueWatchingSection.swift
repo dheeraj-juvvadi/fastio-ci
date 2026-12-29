@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// Card art, best first. Landscape art (a still, the saved backdrop, the
@@ -47,18 +48,46 @@ struct HomeContinueWatchingSection: View {
     var onOpenDetails: ((MediaItem) -> Void)? = nil
     var title = "Keep watching."
     var onPlay: ((WatchHistoryEntry, Bool) -> Void)? = nil
+    var onChooseSource: ((WatchHistoryEntry) -> Void)? = nil
     var rowFocus: FocusState<String?>.Binding? = nil
     var rowID: String? = nil
     var expanded = false
+    var pageWidth: CGFloat = 1280
+    var premieres: [String: Video] = [:]
+    var firstShelf = true
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @Environment(\.catalogCardStyle) private var style
+    private var desktopMetrics: NuvioContinueMetrics? {
+        desktopScale.map { NuvioContinueMetrics(page: pageWidth, scale: $0, poster: style,
+                                                style: settings.home.continueWatchingStyle) }
+    }
+    private var desktopTitle: String {
+        switch title {
+        case "Keep watching.": NuvioText.string("Continue Watching")
+        case "Upcoming.": NuvioText.string("Upcoming")
+        default: title
+        }
+    }
     @ObservedObject private var settings = Settings.shared
     @FocusState private var gridFocus: String?
 
     private var identity: String { rowID ?? title }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            RowHeader(title: title, note: "\(entries.count) in progress", action: onSeeAll)
-                .padding(.horizontal, sectionPadding)
+        let metrics = desktopMetrics
+        let width = metrics?.size.width ?? 328
+        let spacing = metrics?.gap ?? itemSpacing
+        VStack(alignment: .leading, spacing: desktopScale.map { $0 * 10 } ?? 12) {
+            if let desktopScale {
+                // Desktop keeps the heading's trailing slot empty. The
+                // title still opens Fastio's expanded keyboard-accessible grid.
+                NuvioShelfHeader(title: desktopTitle, scale: desktopScale, onSeeAll: nil,
+                                 onTitleClick: onSeeAll, compact: false)
+                    .padding(.horizontal, sectionPadding)
+            } else {
+                RowHeader(title: title, note: "\(entries.count) in progress", action: onSeeAll)
+                    .padding(.horizontal, sectionPadding)
+            }
 
             if entries.isEmpty {
                 Text("Your next watch starts here.")
@@ -68,22 +97,24 @@ struct HomeContinueWatchingSection: View {
             }
 
             if expanded {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 328, maximum: 328), spacing: 20)],
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: width, maximum: width), spacing: spacing)],
                           alignment: .leading, spacing: 24) {
                     ForEach(entries) { entry in
-                        ContinueWatchingCard(entry: entry, preferences: settings.home,
-                                             onOpen: onOpenDetails, onPlay: onPlay,
-                                             rowFocus: $gridFocus, focusID: entry.id)
+                        ContinueWatchingCard(entry: entry, preferences: settings.home, metrics: metrics,
+                                             premiere: premieres[entry.itemID], onOpen: onOpenDetails, onPlay: onPlay,
+                                             onChooseSource: onChooseSource, rowFocus: $gridFocus, focusID: entry.id)
                     }
                 }
                 .padding(.horizontal, sectionPadding)
             } else {
                 HomeHorizontalRow(id: identity, itemIDs: entries.map { "\(identity)/\($0.id)" },
-                              sectionPadding: sectionPadding, spacing: itemSpacing, rowFocus: rowFocus) { focus in
+                              sectionPadding: sectionPadding, spacing: spacing, rowFocus: rowFocus,
+                              trailingPadding: metrics == nil ? nil : sectionPadding,
+                              desktopOverdraw: desktopScale.map { 12 * $0 }) { focus in
                     ForEach(entries) { entry in
-                        ContinueWatchingCard(entry: entry, preferences: settings.home,
-                                             onOpen: onOpenDetails, onPlay: onPlay,
-                                             rowFocus: focus, focusID: "\(identity)/\(entry.id)")
+                        ContinueWatchingCard(entry: entry, preferences: settings.home, metrics: metrics,
+                                             premiere: premieres[entry.itemID], onOpen: onOpenDetails, onPlay: onPlay,
+                                             onChooseSource: onChooseSource, rowFocus: focus, focusID: "\(identity)/\(entry.id)")
                             .id("\(identity)/\(entry.id)")
                     }
                 }
@@ -91,21 +122,28 @@ struct HomeContinueWatchingSection: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.artContext, false)
+        .modifier(HomeShelfDemand(id: identity, first: firstShelf))
     }
 }
 
 private struct ContinueWatchingCard: View {
     let entry: WatchHistoryEntry
     var preferences: HomePreferences
+    let metrics: NuvioContinueMetrics?
+    let premiere: Video?
     var onOpen: ((MediaItem) -> Void)? = nil
     var onPlay: ((WatchHistoryEntry, Bool) -> Void)? = nil
+    var onChooseSource: ((WatchHistoryEntry) -> Void)? = nil
     var rowFocus: FocusState<String?>.Binding
     let focusID: String
     @ObservedObject private var resumePlayback = ResumePlaybackCoordinator.shared
     @ObservedObject private var player = PlayerBridge.shared
 
-    private let cardWidth: CGFloat = 328
-    private let cardHeight: CGFloat = 185
+    private var cardWidth: CGFloat {
+        guard let metrics else { return 328 }
+        return metrics.style == .wide ? metrics.strip : metrics.size.width
+    }
+    private var cardHeight: CGFloat { metrics?.size.height ?? 185 }
     @State private var failedArt: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
@@ -132,11 +170,21 @@ private struct ContinueWatchingCard: View {
 
     /// The show or film leads; an episode's own name belongs to its page.
     private var headline: String { entry.title }
-    private var displayTitle: String { homeEpisode(entry, preferences: preferences)?.title ?? entry.title }
+    private var displayTitle: String { (premiere ?? homeEpisode(entry, preferences: preferences))?.title ?? entry.title }
     private var artworkSource: ContinueWatchingArtwork.Source? {
-        ContinueWatchingArtwork.sources(
-            for: entry, metadata: preferences.seriesMetadata[entry.itemID],
-            thumbnail: preferences.useEpisodeThumbnails ? homeEpisode(entry, preferences: preferences)?.thumbnail : nil
+        if let metrics, metrics.style != .card {
+            let still = preferences.useEpisodeThumbnails ? ((premiere ?? homeEpisode(entry, preferences: preferences))?.thumbnail ?? entry.still) : nil
+            let candidates = metrics.style == .poster ? [entry.poster, entry.background] : [still, entry.poster, entry.background]
+            if let url = candidates.compactMap({ $0 }).first(where: { !$0.isEmpty && !failedArt.contains($0) }) {
+                return .init(url: url, isLandscape: true)
+            }
+        }
+        var choice = entry
+        let preferStill = preferences.useEpisodeThumbnails && metrics?.style != .poster && !(metrics != nil && unaired && isNextUp)
+        if !preferStill { choice.still = nil }
+        return ContinueWatchingArtwork.sources(
+            for: choice, metadata: preferences.seriesMetadata[entry.itemID],
+            thumbnail: preferStill ? (premiere ?? homeEpisode(entry, preferences: preferences))?.thumbnail : nil
         ).first { !failedArt.contains($0.url) }
     }
     private var mediaItem: MediaItem {
@@ -156,52 +204,56 @@ private struct ContinueWatchingCard: View {
 
     var body: some View {
         Button(action: open) {
-            VStack(alignment: .leading, spacing: 12) {
-                ZStack {
+            if let metrics {
+                NuvioContinueVisual(metrics: metrics, entry: entry, episode: (premiere ?? homeEpisode(entry, preferences: preferences)),
+                                    hovering: hovering, focused: focused, launching: launching,
+                                    shuffle: Settings.shared.metaScreen.shuffle(for: entry.itemID, type: mediaItem.type).enabled) {
                     artwork
-                        .customPoster(for: mediaItem, on: .continueWatching, shape: .landscape, size: CGSize(width: cardWidth, height: cardHeight))
-                        .blur(radius: isNextUp && preferences.blurNextUp && !hovering && !focused ? 12 : 0)
-                    if launching {
-                        Color.black.opacity(0.55)
-                        StatusLine(label: "Starting", ink: .white.opacity(0.6), shine: .white)
-                    } else if hovering || focused {
-                        ArtPlayMark()
-                            .transition(reduceMotion ? .opacity : .scale(scale: 0.8).combined(with: .opacity))
-                    }
+                        .frame(width: cardWidth, height: cardHeight)
+                        .customPoster(for: mediaItem, on: .continueWatching,
+                                      shape: metrics.style == .card ? .landscape : .poster,
+                                      size: CGSize(width: cardWidth, height: cardHeight))
+                        .blur(radius: blurEpisode ? 18 * metrics.scale : 0)
+                        .clipped()
                 }
-                .frame(width: cardWidth, height: cardHeight)
-                .overlay(alignment: .bottom) {
-                    if progress > 0 { progressTrack }
-                }
-                .artCard(14, hovering: hovering, focused: focused, surface: .resume)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(headline)
-                        .jbs(15, .semibold)
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .jbs(13)
-                        .monospacedDigit()
-                        .foregroundStyle(isNextUp ? Theme.ink : Theme.ink2)
-                        .lineLimit(1)
-                }
+            } else {
+                legacyContent
             }
-            .frame(width: cardWidth, alignment: .leading)
-            .contentShape(Rectangle())
-            .fMotion(Motion.lift, value: hovering || focused)
         }
         .buttonStyle(.plain)
         .environment(\.artContext, true)
         .focusEffectDisabled()
         .focused(rowFocus, equals: focusID)
-        .onHover { hovering = $0 }
-        .onKeyPress(.return) { onOpen?(mediaItem); return .handled }
+        .onHomeHover { if hovering != $0 { hovering = $0 } }
+        .onKeyPress(.return) {
+            if metrics != nil { open() } else { onOpen?(mediaItem) }
+            return .handled
+        }
         .onKeyPress(.space) { open(); return .handled }
         .help(displayTitle == entry.title ? entry.title : "\(entry.title): \(displayTitle)")
         .accessibilityLabel(displayTitle == entry.title ? "\(entry.title), \(subtitle)"
                             : "\(entry.title), \(displayTitle), \(subtitle)")
         .accessibilityValue(isNextUp ? "" : "\(entry.percent) percent watched")
+        .nuvioSecondary(hovered: hovering, focused: focused, size: metrics?.size, radius: metrics?.radius ?? 14) {
+            var actions = [NuvioPosterOptions.Action]()
+            if let onOpen {
+                actions.append(.init(label: "Go to details", symbol: "info.circle") { onOpen(mediaItem) })
+            }
+            if let onChooseSource, !unaired, Settings.shared.streamSelection.autoplayMode != .manual {
+                actions.append(.init(label: "Play manually", symbol: "play.fill") { onChooseSource(entry) })
+            }
+            if !isNextUp, !unaired, let onPlay {
+                actions.append(.init(label: "Start from beginning", symbol: "arrow.counterclockwise") { onPlay(entry, true) })
+            }
+            if !unaired {
+                actions.append(.init(label: "Mark as watched", symbol: "checkmark.circle", perform: markWatched))
+            }
+            actions.append(.init(label: "Remove", symbol: "trash", destructive: true) {
+                Settings.shared.home.dismissedEntries[entry.id] = Date()
+            })
+            return NuvioPosterOptions(title: entry.title, subtitle: subtitle, image: artworkSource?.url ?? entry.poster,
+                                       blur: blurEpisode, actions: actions)
+        }
         .contextMenu {
             Button("Details") { onOpen?(mediaItem) }
             Button("Play") { onPlay?(entry, false) }.disabled(unaired)
@@ -221,12 +273,56 @@ private struct ContinueWatchingCard: View {
         .environment(\.customPosterSurface, .continueWatching)
     }
 
+    private var legacyContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ZStack {
+                artwork
+                    .customPoster(for: mediaItem, on: .continueWatching, shape: .landscape, size: CGSize(width: cardWidth, height: cardHeight))
+                    .blur(radius: isNextUp && preferences.blurNextUp && !hovering && !focused ? 12 : 0)
+                if launching {
+                    Color.black.opacity(0.55)
+                    StatusLine(label: "Starting", ink: .white.opacity(0.6), shine: .white)
+                } else if hovering || focused {
+                    ArtPlayMark()
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.8).combined(with: .opacity))
+                }
+            }
+            .frame(width: cardWidth, height: cardHeight)
+            .overlay(alignment: .bottom) {
+                if progress > 0 { progressTrack }
+            }
+            .artCard(14, hovering: hovering, focused: focused, surface: .resume)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(headline)
+                    .jbs(15, .semibold)
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .jbs(13)
+                    .monospacedDigit()
+                    .foregroundStyle(isNextUp ? Theme.ink : Theme.ink2)
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: cardWidth, alignment: .leading)
+        .contentShape(Rectangle())
+        .fMotion(Motion.lift, value: hovering || focused)
+    }
+
+    private var blurEpisode: Bool {
+        guard entry.isEpisode, preferences.blurNextUp, preferences.useEpisodeThumbnails,
+              !entry.isEffectivelyCompleted, let source = artworkSource else { return false }
+        return entry.still == source.url || (premiere ?? homeEpisode(entry, preferences: preferences))?.thumbnail == source.url
+    }
+
     private var unaired: Bool {
-        homeReleaseDate(homeEpisode(entry, preferences: preferences)?.released).map { $0 > Date() } ?? false
+        homeReleaseDate((premiere ?? homeEpisode(entry, preferences: preferences))?.released).map { $0 > Date() } ?? false
     }
 
     private func open() {
-        if !isNextUp && preferences.resumePrompt && onPlay != nil { askingResume = true }
+        if metrics != nil && preferences.continueWatchingAction.opensDetails(unaired: unaired), let onOpen { onOpen(mediaItem) }
+        else if !isNextUp && preferences.resumePrompt && onPlay != nil { askingResume = true }
         else if let onPlay { onPlay(entry, false) }
         else { onOpen?(mediaItem) }
     }

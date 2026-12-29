@@ -84,11 +84,12 @@ struct DetailAboutSection<Ratings: View>: View {
     let showDetails: Bool
     let onPerson: (Int) -> Void
     let onBrowse: (TMDBEntityCatalog) -> Void
+    var title = "About"
     @ViewBuilder let ratings: () -> Ratings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            MetaSectionHeader(title: "About")
+            MetaSectionHeader(title: title)
             ratings()
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 320), spacing: 16, alignment: .topLeading)],
                       alignment: .leading, spacing: 24) {

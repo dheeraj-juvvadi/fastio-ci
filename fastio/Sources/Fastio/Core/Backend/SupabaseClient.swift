@@ -5,10 +5,8 @@ import Foundation
 // Port of upstream core/network/ServerConfiguration.kt + ServerDiscovery.kt.
 // The official backend host is committed in the source
 // (ServerDiscoveryPolicy.canonicalOfficialBackend = "https://api.nuvio.tv").
-// The publishable key is not committed upstream — it is generated from the
-// (gitignored) local.properties — so it is resolved from the source's own
-// discovery endpoint, `GET https://api.nuvio.tv/.well-known/nuvio`, which
-// returns the backend URL and publishable key. CI omits the bundled fallback.
+// Fresh installs get their public client configuration over HTTPS from
+// GET /.well-known/nuvio. The app and repository carry no fallback token.
 
 public struct BackendServerConfiguration: Codable, Sendable, Equatable {
     public var backendURL: String
@@ -40,9 +38,6 @@ public struct BackendServerConfiguration: Codable, Sendable, Equatable {
 private enum BackendDefaults {
     static let officialBackendURL = "https://api.nuvio.tv"
     static let discoveryPath = "/.well-known/nuvio"
-    static let officialPublishableKey =
-        ""
-
     /// Upstream sends `NuvioMobile/<version>` on every Supabase request.
     static var userAgent: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1"
@@ -60,10 +55,17 @@ public actor BackendConfiguration {
     private var didLoadFromDisk = false
     private var didRefreshDiscovery = false
 
-    private init() {
+    private let session: URLSession
+    private let storageOverride: URL?
+    private var discovery: (id: UUID, task: Task<BackendServerConfiguration?, Never>)?
+    private var revision = UUID()
+
+    init(session: URLSession = .shared, storageFile: URL? = nil) {
+        self.session = session
+        self.storageOverride = storageFile
         self.config = BackendServerConfiguration(
             backendURL: BackendDefaults.officialBackendURL,
-            publishableKey: BackendDefaults.officialPublishableKey,
+            publishableKey: "",
             fallbackURL: nil,
             isCustom: false
         )
@@ -74,51 +76,92 @@ public actor BackendConfiguration {
         return config
     }
 
+    /// A new installation may reach the account screen before the startup
+    /// discovery task. Join that request, retry a previous offline failure,
+    /// and never send a login to a different server after an intervening edit.
+    func configurationForRequest() async throws -> BackendServerConfiguration {
+        loadFromDiskIfNeeded()
+        if !config.publishableKey.isEmpty { return config }
+        let original = revision
+        let resolved = await refreshFromDiscoveryIfNeeded()
+        try Task.checkCancellation()
+        guard revision == original, !resolved.publishableKey.isEmpty else {
+            throw SupabaseError.notConfigured
+        }
+        return resolved
+    }
+
     /// POSTs nothing; GETs `/.well-known/nuvio` and applies backend_url +
     /// publishable_key when the document is a valid self-hosted nuvio v1 doc.
-    /// Network failures leave the committed defaults untouched. Runs once per
-    /// launch; callers that need a forced refresh use `refreshFromDiscovery()`.
+    /// A valid cached configuration is available even when the network is down.
     @discardableResult
     public func refreshFromDiscoveryIfNeeded() async -> BackendServerConfiguration {
-        if didRefreshDiscovery { return config }
-        didRefreshDiscovery = true
+        loadFromDiskIfNeeded()
+        if didRefreshDiscovery && !config.publishableKey.isEmpty { return config }
         return await refreshFromDiscovery()
     }
 
     @discardableResult
     public func refreshFromDiscovery() async -> BackendServerConfiguration {
         loadFromDiskIfNeeded()
-        let urlString = config.normalizedBackendURL + BackendDefaults.discoveryPath
-        guard let url = URL(string: urlString) else { return config }
+        let attempt: (id: UUID, task: Task<BackendServerConfiguration?, Never>)
+        if let discovery {
+            attempt = discovery
+        } else {
+            let prior = config
+            let session = session
+            let task = Task { await Self.discover(using: session, config: prior) }
+            attempt = (UUID(), task)
+            discovery = attempt
+        }
+        let fetched = await attempt.task.value
+        guard discovery?.id == attempt.id else { return config }
+        discovery = nil
+        didRefreshDiscovery = true
+        if let fetched, fetched != config {
+            config = fetched
+            persist()
+        }
+        return config
+    }
 
+    private static func discover(using session: URLSession,
+                                 config: BackendServerConfiguration) async -> BackendServerConfiguration? {
+        let official = BackendDefaults.officialBackendURL
+        let base = config.isCustom ? config.normalizedBackendURL : official
+        guard let url = URL(string: base + BackendDefaults.discoveryPath) else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(BackendDefaults.userAgent, forHTTPHeaderField: "User-Agent")
-
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
+              !Task.isCancelled, data.count <= 128 * 1024,
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let document = try? JSONDecoder().decode(DiscoveryDocument.self, from: data),
-              document.version == 1,
-              document.service.lowercased() == "nuvio",
-              document.selfHosted == true
-        else { return config }
-
+              document.version == 1, document.service.lowercased() == "nuvio",
+              config.isCustom || document.selfHosted == true else { return nil }
         let key = document.publishableKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let backend = document.backendURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, !backend.isEmpty else { return config }
+        let advertised = document.backendURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // Server changes go through the explicit server picker. A silent
+        // refresh must never transfer an existing login to another origin.
+        guard !key.isEmpty, !key.contains("\n"), !key.contains("\r"),
+              advertised == base,
+              config.isCustom || response.url == url else { return nil }
+        return BackendServerConfiguration(backendURL: base, publishableKey: key,
+                                          fallbackURL: config.fallbackURL, isCustom: config.isCustom)
+    }
 
-        config = BackendServerConfiguration(
-            backendURL: backend,
-            publishableKey: key,
-            fallbackURL: config.fallbackURL,
-            isCustom: false
-        )
-        persist()
-        return config
+    private func invalidateDiscovery() {
+        discovery?.task.cancel()
+        discovery = nil
+        revision = UUID()
+        didRefreshDiscovery = false
+        didLoadFromDisk = true
     }
 
     public func apply(_ newConfig: BackendServerConfiguration) {
+        invalidateDiscovery()
         config = newConfig
         persist()
     }
@@ -147,7 +190,7 @@ public actor BackendConfiguration {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(BackendDefaults.userAgent, forHTTPHeaderField: "User-Agent")
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
         else { throw CustomServerError.unreachable }
 
@@ -171,12 +214,13 @@ public actor BackendConfiguration {
         return newConfig
     }
 
-    /// Restores the committed official backend and re-runs discovery.
+    /// Restores the official backend and re-runs discovery.
     @discardableResult
     public func resetToOfficial() async -> BackendServerConfiguration {
+        invalidateDiscovery()
         config = BackendServerConfiguration(
             backendURL: BackendDefaults.officialBackendURL,
-            publishableKey: BackendDefaults.officialPublishableKey,
+            publishableKey: "",
             fallbackURL: nil,
             isCustom: false
         )
@@ -187,8 +231,9 @@ public actor BackendConfiguration {
     private func loadFromDiskIfNeeded() {
         guard !didLoadFromDisk else { return }
         didLoadFromDisk = true
-        guard let stored = Self.read(from: BackendConfiguration.storageFile) else { return }
-        if !stored.publishableKey.trimmingCharacters(in: .whitespaces).isEmpty {
+        guard let stored = Self.read(from: storageFile) else { return }
+        if (stored.isCustom || stored.normalizedBackendURL == BackendDefaults.officialBackendURL),
+           !stored.publishableKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             config = stored
         }
     }
@@ -205,18 +250,18 @@ public actor BackendConfiguration {
     private func persist() {
         do {
             try FileManager.default.createDirectory(
-                at: BackendConfiguration.storageFile.deletingLastPathComponent(),
+                at: storageFile.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             let data = try JSONEncoder().encode(config)
-            try data.write(to: BackendConfiguration.storageFile, options: .atomic)
+            try data.write(to: storageFile, options: .atomic)
         } catch {
             print("[fastio] backend config save failed: \(LogRedaction.redact(error.localizedDescription))")
         }
     }
 
-    private static var storageFile: URL {
-        StoreLocation.directory.appendingPathComponent("backend.json")
+    private var storageFile: URL {
+        storageOverride ?? StoreLocation.directory.appendingPathComponent("backend.json")
     }
 }
 
@@ -360,7 +405,10 @@ public actor SupabaseClient {
 
     private let session: URLSession
 
-    public init(session: URLSession? = nil) {
+    private let backend: BackendConfiguration
+
+    public init(session: URLSession? = nil, backend: BackendConfiguration = .shared) {
+        self.backend = backend
         if let session {
             self.session = session
         } else {
@@ -372,7 +420,7 @@ public actor SupabaseClient {
     }
 
     public func configuration() async -> BackendServerConfiguration {
-        await BackendConfiguration.shared.current()
+        await backend.current()
     }
 
     // MARK: Auth (GoTrue)
@@ -525,7 +573,7 @@ public actor SupabaseClient {
         accessToken: String?,
         allowFallback: Bool
     ) async throws -> Data {
-        let config = await configuration()
+        let config = try await backend.configurationForRequest()
         guard !config.normalizedBackendURL.isEmpty,
               let primary = URL(string: config.normalizedBackendURL) else {
             throw SupabaseError.notConfigured

@@ -41,14 +41,7 @@ enum PendingScrobbleStopStore {
         let manager = FileManager.default
         if manager.fileExists(atPath: legacy.path), isRegularFile(legacy) {
             if var stop = load(from: legacy), stop.profileID != nil, stop.provider != nil {
-                // A scoped predecessor may already have finished migrating
-                // the delivery before it was interrupted removing the old file.
-                let id = stop.deliveryID ?? UUID()
-                stop.deliveryID = id
-                let destination = file(id, in: directory)
-                if isRegularFile(destination) || saveDelivery(stop, in: directory) {
-                    clear(from: legacy)
-                }
+                migrateLegacy(&stop, from: legacy, in: directory)
             } else if manager.fileExists(atPath: legacy.path), clear(from: legacy) {
                 log("[fastio] Dropped a legacy pending scrobble without a profile and provider binding.")
             }
@@ -71,6 +64,29 @@ enum PendingScrobbleStopStore {
             }
             return row
         }.sorted { $0.entry.updatedAt < $1.entry.updatedAt }
+    }
+
+    private static func migrateLegacy(_ stop: inout PendingScrobbleStop, from legacy: URL, in directory: URL) {
+        let id = stop.deliveryID ?? UUID()
+        if stop.deliveryID == nil {
+            stop.deliveryID = id
+            guard save(stop, to: legacy) else { return }
+        }
+        let destinationFolder = folder(in: directory)
+        do {
+            try FileManager.default.createDirectory(at: destinationFolder, withIntermediateDirectories: true)
+            guard isDeliveryFolder(destinationFolder) else { return }
+            let destination = file(id, in: directory)
+            if isRegularFile(destination) {
+                // An older migration may already have copied this delivery.
+                clear(from: legacy)
+            } else {
+                // A same-volume move transfers ownership of the pending stop in one step.
+                try FileManager.default.moveItem(at: legacy, to: destination)
+            }
+        } catch {
+            print("[fastio] Could not migrate a pending scrobble.")
+        }
     }
 
     private static func isRegularFile(_ file: URL) -> Bool {

@@ -4,6 +4,7 @@ import Foundation
 /// Same four lock files as nvp. The files contain no URLs. Closing a descriptor
 /// releases its slot even if Fastio or the helper crashes.
 final class MediaConnectionSlot: @unchecked Sendable {
+    static let capacity = 4
     let number: Int
     private let fd: Int32
     let directory: URL
@@ -51,19 +52,35 @@ final class MediaConnectionSlot: @unchecked Sendable {
     }
 
     static func acquire(in directory: URL, for url: URL? = nil) async throws -> MediaConnectionSlot {
+        try await acquire(in: directory, for: url, download: false, cancelled: { false })
+    }
+
+    static func acquireForDownload(in directory: URL, for url: URL,
+                                   cancelled: @Sendable () -> Bool = { false }) async throws -> MediaConnectionSlot {
+        try await acquire(in: directory, for: url, download: true, cancelled: cancelled)
+    }
+
+    private static func acquire(in directory: URL, for url: URL?, download: Bool,
+                                cancelled: @Sendable () -> Bool) async throws -> MediaConnectionSlot {
+        try Task.checkCancellation()
+        if cancelled() { throw CancellationError() }
         try createDirectory(directory)
         let deadline = ContinuousClock.now + .seconds(30)
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
-            if let url, let key = MediaCooldown.hostKey(url) {
-                let remaining = MediaCooldown.remaining(in: directory, key: key)
-                if remaining > 0 {
-                    var error = DownloadError.http(429)
-                    error.retryAfter = remaining
-                    throw error
-                }
+            if cancelled() { throw CancellationError() }
+            let hostDelay = url.flatMap(MediaCooldown.hostKey).map { MediaCooldown.remaining(in: directory, key: $0) } ?? 0
+            let queueDelay = download ? MediaCooldown.remaining(in: directory, key: "download-queue") : 0
+            if max(hostDelay, queueDelay) > 0 {
+                var error = DownloadError.http(429)
+                error.retryAfter = max(hostDelay, queueDelay)
+                throw error
             }
-            if let slot = try tryAcquire(in: directory) { return slot }
+            if let slot = try tryAcquire(in: directory) {
+                try Task.checkCancellation()
+                if cancelled() { throw CancellationError() }
+                return slot
+            }
             try await Task.sleep(for: .milliseconds(40))
         }
         throw DownloadError.message("Other media transfers are busy. Resume this download when a connection is free.")
@@ -75,7 +92,7 @@ final class MediaConnectionSlot: @unchecked Sendable {
         guard waiter >= 0 else { throw DownloadError.message("Could not open the shared transfer budget.") }
         defer { Darwin.close(waiter) }
         guard try lock(waiter, mode: LOCK_SH) else { return nil }
-        for number in (0..<4).reversed() {
+        for number in (0..<capacity).reversed() {
             let fd = open(directory.appendingPathComponent("slot-\(number)").path,
                           O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { throw DownloadError.message("Could not open the shared transfer budget.") }

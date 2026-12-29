@@ -8,9 +8,14 @@ import SwiftUI
 
 struct PosterCustomizationScreen: View {
     var onBack: () -> Void
+    var hoverOnly = false
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var enrichment = EnrichmentStore.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingTMDBKey = false
+    @Environment(\.settingsContentWidth) private var contentWidth
+    @State private var resettingAll = false
+    @State private var previewHovered = false
     @State private var draftTemplate = ""
     @State private var templateError: String?
 
@@ -18,11 +23,10 @@ struct PosterCustomizationScreen: View {
     private var sample: MediaItem {
         if let saved = LibraryStore.shared.items.first(where: { $0.poster != nil }) { return saved.mediaItem }
         return MediaItem(
-            id: "fastio:preview",
+            id: "tt0816692",
             type: .movie,
-            name: "Sample Title",
-            year: 2024,
-            rating: 8.1
+            name: "Interstellar",
+            year: 2014
         )
     }
 
@@ -32,7 +36,7 @@ struct PosterCustomizationScreen: View {
             set: {
                 var next = settings.posters
                 next[keyPath: key] = $0
-                settings.posters = next
+                if settings.posters != next { settings.posters = next }
             }
         )
     }
@@ -43,7 +47,7 @@ struct PosterCustomizationScreen: View {
             var preview = posters.previews
             preview[keyPath: key] = value
             posters.hoverPreview = preview
-            settings.posters = posters
+            if settings.posters != posters { settings.posters = posters }
         })
     }
 
@@ -84,12 +88,19 @@ struct PosterCustomizationScreen: View {
         }
     }
 
-    private var artworkStyleSettings: some View {
-        SettingsControlSection(title: "Artwork and depth") {
-            SettingsPreferencePicker("Animated artwork", selection: Binding(
-                get: { settings.posters.animatedArtwork ?? .always }, set: { settings.posters.animatedArtwork = $0 })) {
-                ForEach(CatalogArtworkMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+    private var animationSetting: some View {
+        SettingsPreferencePicker("Animated artwork", selection: Binding(
+            get: { settings.posters.animatedArtwork ?? .always },
+            set: { if settings.posters.animatedArtwork != $0 { settings.posters.animatedArtwork = $0 } })) {
+            ForEach(CatalogArtworkMode.allCases, id: \.self) { mode in
+                Text(Theme.isNuvio && mode == .hover ? "On hover" : mode.rawValue).tag(mode)
             }
+        }
+    }
+
+    private var artworkStyleSettings: some View {
+        SettingsControlSection(title: Theme.isNuvio ? "Card Depth" : "Artwork and depth") {
+            if !Theme.isNuvio { animationSetting }
             SettingsPreferenceToggle("Card depth", isOn: depthBinding(\.enabled))
             if settings.posters.depth.enabled {
                 depthControl("Edge glow", key: \.edge, presets: [("Subtle", 28), ("Balanced", 42), ("Bold", 56)])
@@ -110,13 +121,13 @@ struct PosterCustomizationScreen: View {
     }
 
     private var customArtSettings: some View {
-        SettingsControlSection(title: "Custom poster URLs") {
-            Text("Use {id}, {id_type}, {typed_id}, {type}, {shape} or a service ID such as {imdb_id}. A question mark makes a value optional; a pipe chooses the first available ID.")
+        SettingsControlSection(title: Theme.isNuvio ? "Custom Poster Source" : "Custom poster URLs") {
+            Text("Use {id}, {id_type}, {typed_id}, {type}, {shape} or a service ID such as {imdb_id}. Use ? for an optional value or | to choose the first available ID. Missing values fall back to the original poster.")
                 .font(FFont.caption).foregroundStyle(Theme.ink2)
             SecureField("https://example.com/{type}/{imdb_id|tmdb_id}.jpg", text: $draftTemplate)
                 .accessibilityLabel("Poster URL template")
             HStack {
-                PillButton(title: "Save template", height: 32) {
+                PillButton(title: Theme.isNuvio ? "Save" : "Save template", height: 32) {
                     guard let profile = settings.activeProfileID else { return }
                     do {
                         let revision = try CustomPosterVault.shared.save(draftTemplate, profile: profile)
@@ -159,19 +170,169 @@ struct PosterCustomizationScreen: View {
     }
 
     var body: some View {
-        SettingsPageChrome(title: "Posters", onBack: onBack) {
-            VStack(alignment: .leading, spacing: 24) {
-                SettingsControlSection(title: "Preview") {
-                    HStack {
-                        Spacer()
-                        HomePosterCard(item: sample).environment(\.catalogCardStyle, settings.posters)
-                        Spacer()
+        if hoverOnly {
+            SettingsPageChrome(title: "Hover Preview", onBack: onBack) {
+                VStack(alignment: .leading, spacing: Theme.isNuvio ? 18 : 24) {
+                    SettingsControlSection(title: "Behavior") {
+                        SettingsSwitchRow(title: "Enable Hover Preview",
+                            subtitle: "Show a larger preview after hovering over a poster.", isOn: previewBinding(\.enabled))
+                        SettingsSliderRow(title: "Open Delay",
+                            subtitle: "How long a poster must be hovered before its preview opens.",
+                            value: previewBinding(\.delaySeconds), range: 0.5...5, step: 0.5,
+                            enabled: settings.posters.previews.enabled) { $0.formatted() + " s" }
                     }
-                    .padding(.vertical, 8)
+                    trailerSettings
+                }
+            }
+        } else {
+            posterPage
+        }
+    }
+
+    private var trailerSettings: some View {
+        let preferences = settings.posters.previews
+        return SettingsControlSection(title: "Trailer") {
+            SettingsSwitchRow(title: "Preview Trailers", subtitle: "Play a trailer in the hover preview when one is available.",
+                              isOn: previewBinding(\.trailers), enabled: preferences.enabled)
+            SettingsSwitchRow(title: "Play with Sound", subtitle: "Play hover preview trailers with audio. Turn this off to keep previews muted.",
+                              isOn: previewBinding(\.sound), enabled: preferences.enabled && preferences.trailers)
+            SettingsSliderRow(title: "Trailer Start Time",
+                              subtitle: "Choose how far into the trailer the hover preview begins.",
+                              value: previewBinding(\.startSeconds), range: 0...5, step: 1,
+                              enabled: preferences.enabled && preferences.trailers) { "\(Int($0)) s" }
+            SettingsSwitchRow(title: "Home Banner Trailers", subtitle: "Play the trailer behind the Home banner when one is available. It starts muted.",
+                              isOn: Binding(get: { settings.home.playsBannerTrailers }, set: {
+                                  if settings.home.playsBannerTrailers != $0 { settings.home.playsBannerTrailers = $0 }
+                              }), enabled: settings.home.showHero)
+        }
+    }
+
+    /// Use the card renderer's depth and artwork policy. The artwork loader is
+    /// disk-only so opening Settings never starts a catalog or image request.
+    private var liveCardPreview: some View {
+        let style = settings.posters
+        let metrics = NuvioPosterPreviewMetrics(style)
+        let saved = LibraryStore.shared.items.first { $0.poster != nil }
+        let item = saved ?? SettingsPreviewArt.defaults[0]
+        let layout = contentWidth >= metrics.width + 238 ?
+            AnyLayout(HStackLayout(alignment: .top, spacing: 24)) :
+            AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(NuvioText.string("Live Preview")).jbs(15, .semibold)
+            layout {
+                previewArtwork(item: item, saved: saved != nil, style: style, metrics: metrics)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(NuvioText.string("Width")): \(Int(metrics.width))dp").jbs(14)
+                    Text("\(NuvioText.string("Corner radius")): \(Int(metrics.radius))dp").jbs(14)
+                    Text("\(NuvioText.string("Height")): \(Int(metrics.height))dp").jbs(12)
+                        .tracking(0.48).foregroundStyle(Theme.ink3)
+                }
+                .monospacedDigit().fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func previewArtwork(item: LibraryItem, saved: Bool, style: PosterCustomization,
+                                metrics: NuvioPosterPreviewMetrics) -> some View {
+        let shape = RoundedRectangle(cornerRadius: metrics.radius, style: .circular)
+        let wide = style.shape == .landscape
+        return VStack(alignment: .leading, spacing: 6) {
+            SettingsPreviewArt.cover(item, wide: wide)
+                .frame(width: metrics.width, height: metrics.height)
+                .overlay(alignment: .bottomLeading) {
+                    if wide && style.alwaysShowLandscapeClearlogo {
+                        if let logo = item.logo.flatMap(URL.init(string:)) {
+                            CachedImage(url: logo, contentMode: .fit, targetSize: CGSize(width: 100, height: 36),
+                                        diskOnly: true) { Color.clear } failure: { Color.clear }
+                                .frame(width: metrics.width * 0.65, height: metrics.height * 0.36)
+                                .padding(8)
+                        }
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if saved && style.showLibraryBadge && style.shape != .circle {
+                        Image(systemName: "bookmark.fill").font(.system(size: 11))
+                            .foregroundStyle(.white).padding(6).background(.black.opacity(0.68), in: Circle())
+                            .padding(6).accessibilityLabel(NuvioText.string("In library"))
+                    }
+                }
+                .clipShape(shape)
+                .overlay { shape.strokeBorder(Color(hex: "49454F"), lineWidth: 1) }
+                .catalogArtwork(shape, surface: .posters, highlighted: previewHovered)
+                .environment(\.catalogCardStyle, style)
+                .animation(NuvioDesktop.tween(220, reduced: reduceMotion), value: metrics.radius)
+                .animation(NuvioDesktop.tween(280, reduced: reduceMotion), value: metrics.width)
+            if style.labels == .always || (style.labels == .hover && previewHovered) {
+                Text(item.name).font(NuvioDesktop.font(12, .semibold)).lineLimit(1)
+                    .frame(width: metrics.width, alignment: .leading)
+            }
+        }
+        .onHover { previewHovered = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(item.name), \(style.shape.rawValue)")
+    }
+
+    private var desktopCardSettings: some View {
+        NuvioResetSection(title: "Poster Card Style", reset: {
+            var next = settings.posters
+            next.resetDesktopCardStyle()
+            if settings.posters != next { settings.posters = next }
+        }) {
+            SettingsControlGroup {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(NuvioText.string("Tune card width and corner radius."))
+                        .font(NuvioDesktop.font(14)).foregroundStyle(Theme.ink3)
+                    liveCardPreview
+                    Rectangle().fill(Color(hex: "49454F")).frame(height: 1)
+                }
+                NuvioPosterOptionRow<Double>(title: "Width", options: [
+                    ("Compact", 104), ("Dense", 112), ("Standard", 120),
+                    ("Balanced", 126), ("Comfort", 134), ("Large", 140)
+                ], value: binding(\.cardWidth))
+                NuvioPosterOptionRow<CGFloat>(title: "Corner Radius", options: [
+                    ("Sharp", 0), ("Subtle", 4), ("Classic", 8), ("Rounded", 12), ("Pill", 16)
+                ], value: binding(\.desktopCornerRadius))
+                SettingsPreferenceToggle("Landscape Posters", isOn: Binding(get: { settings.posters.shape == .landscape }, set: {
+                    binding(\.shape).wrappedValue = $0 ? .landscape : .poster
+                }))
+                SettingsPreferenceToggle("Hide labels", isOn: Binding(get: { settings.posters.labels == .never }, set: {
+                    binding(\.labels).wrappedValue = $0 ? .never : .always
+                }))
+                SettingsPreferenceToggle("Always backdrop with logo for landscape posters",
+                                         isOn: binding(\.alwaysShowLandscapeClearlogo))
+                NuvioPosterOptionRow<CatalogArtworkMode>(title: "Animated artwork", options: [
+                    ("Always", .always), ("On hover", .hover), ("Off", .off)
+                ], value: Binding(get: { settings.posters.animatedArtwork ?? .always },
+                                  set: { binding(\.animatedArtwork).wrappedValue = $0 }))
+                SettingsPreferenceToggle("Show \"In library\" badge", isOn: binding(\.showLibraryBadge))
+            }
+        }
+    }
+
+    private var posterPage: some View {
+        SettingsPageChrome(title: Theme.isNuvio ? "Poster Card Style" : "Posters", onBack: onBack) {
+            VStack(alignment: .leading, spacing: Theme.isNuvio ? 18 : 24) {
+                if Theme.isNuvio {
+                    desktopCardSettings
+                } else {
+                    SettingsControlSection(title: "Preview") {
+                        HStack {
+                            Spacer()
+                            HomePosterCard(item: sample).environment(\.catalogCardStyle, settings.posters)
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+                    }
                 }
 
-                artworkStyleSettings
-                hoverSettings
+                if Theme.isNuvio {
+                    customArtSettings
+                    NuvioCardDepthControls()
+                } else {
+                    artworkStyleSettings
+                    hoverSettings
+                }
 
                 SettingsControlSection(title: "Shape") {
                     SettingsPreferencePicker("Poster shape", selection: binding(\.shape)) {
@@ -194,19 +355,21 @@ struct PosterCustomizationScreen: View {
                     }
                 }
 
-                SettingsControlSection(title: "Card") {
-                    SettingsSliderRow(title: "Card width", value: binding(\.cardWidth), range: 90...180, step: 2) {
-                        "\(Int($0)) pt"
+                if !Theme.isNuvio {
+                    SettingsControlSection(title: "Card") {
+                        SettingsSliderRow(title: "Card width", value: binding(\.cardWidth), range: 90...180, step: 2) {
+                            "\(Int($0)) pt"
+                        }
+                        SettingsPreferenceToggle("Border", isOn: binding(\.showBorder))
+                        SettingsPreferenceToggle("Shadow", isOn: binding(\.showShadow))
+                        SettingsPreferenceToggle("Scale on hover", isOn: binding(\.hoverScale))
+                        Text("Rails that request an explicit width keep their own size; every other poster follows these values.")
+                            .font(FFont.caption)
+                            .foregroundStyle(Theme.ink2)
                     }
-                    SettingsPreferenceToggle("Border", isOn: binding(\.showBorder))
-                    SettingsPreferenceToggle("Shadow", isOn: binding(\.showShadow))
-                    SettingsPreferenceToggle("Scale on hover", isOn: binding(\.hoverScale))
-                    Text("Rails that request an explicit width keep their own size; every other poster follows these values.")
-                        .font(FFont.caption)
-                        .foregroundStyle(Theme.ink2)
                 }
 
-                customArtSettings
+                if !Theme.isNuvio { customArtSettings }
 
                 SettingsControlSection(title: "Poster art") {
                     SettingsPreferencePicker("Poster art", selection: Binding(
@@ -245,17 +408,55 @@ struct PosterCustomizationScreen: View {
                     }
                 }
 
-                PillButton(title: "Reset poster customization", height: 32) {
-                    if settings.posters.templateRevision != nil, let profile = settings.activeProfileID {
-                        CustomPosterVault.shared.clear(profile)
+                PillButton(title: "Reset poster customization", height: 32) { resettingAll = true }
+                    .confirmationDialog("Reset all poster settings?", isPresented: $resettingAll) {
+                        Button("Reset all", role: .destructive) {
+                            if settings.posters.templateRevision != nil, let profile = settings.activeProfileID {
+                                CustomPosterVault.shared.clear(profile)
+                            }
+                            draftTemplate = ""
+                            templateError = nil
+                            settings.posters = PosterCustomization()
+                        }
+                    } message: {
+                        Text("This also removes this profile’s custom poster URL and resets hover previews.")
                     }
-                    draftTemplate = ""
-                    templateError = nil
-                    settings.posters = PosterCustomization()
-                }
             }
-            .onChange(of: settings.activeProfileID) { _, _ in draftTemplate = ""; templateError = nil }
+            .onChange(of: settings.activeProfileID) { _, _ in draftTemplate = ""; templateError = nil; resettingAll = false; showingTMDBKey = false }
             .sheet(isPresented: $showingTMDBKey) { TMDBKeySheet() }
         }
+    }
+}
+
+/// The dimensions in Settings are the base dp values, before the desktop
+/// shelf's scale is applied. Keep the primary reset separate from lookups,
+/// custom poster credentials, depth and hover behaviour.
+struct NuvioPosterPreviewMetrics: Equatable {
+    let width: CGFloat
+    let height: CGFloat
+    let radius: CGFloat
+
+    init(_ style: PosterCustomization) {
+        let base = style.width.isFinite ? min(196, max(72, style.width)) : 126
+        width = base
+        switch style.shape {
+        case .poster: height = floor(base * 1.5)
+        case .landscape: height = floor(base / 1.77)
+        case .square, .circle: height = base
+        }
+        radius = style.shape == .circle ? base / 2 : style.desktopCornerRadius
+    }
+}
+
+extension PosterCustomization {
+    mutating func resetDesktopCardStyle() {
+        let defaults = PosterCustomization()
+        cardWidth = defaults.cardWidth
+        desktopRadius = defaults.desktopRadius
+        shape = defaults.shape
+        labels = defaults.labels
+        preferLandscapeClearlogo = defaults.preferLandscapeClearlogo
+        animatedArtwork = defaults.animatedArtwork
+        displayLibraryBadge = defaults.displayLibraryBadge
     }
 }

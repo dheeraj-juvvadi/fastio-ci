@@ -1,4 +1,28 @@
 import SwiftUI
+import CoreFoundation
+
+/// Mount the first controls immediately. Append the rest at layout
+/// boundaries rather than constructing a full page in the input event.
+/// Each screen owns its progress so reopening it is synchronous.
+enum BrowseMount: Equatable {
+    case primary, secondary, complete
+
+    @MainActor static func finish(_ state: Binding<BrowseMount>) async {
+        while !Task.isCancelled, state.wrappedValue != .complete {
+            await afterLayout()
+            guard !Task.isCancelled, state.wrappedValue != .complete else { return }
+            state.wrappedValue = state.wrappedValue == .primary ? .secondary : .complete
+        }
+    }
+
+    @MainActor static func afterLayout() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue,
+                                                              false, .max) { _, _ in continuation.resume() }
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        }
+    }
+}
 
 private struct BrowseContentKey: EnvironmentKey {
     static let defaultValue = true

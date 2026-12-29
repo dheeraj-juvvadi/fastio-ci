@@ -16,6 +16,7 @@ struct DownloadsScreen: View {
 
     @Environment(\.mountsBrowseContent) private var mountsBrowseContent
     @State private var scrollMemory = BrowseScrollMemory()
+    @State private var mount = BrowseMount.primary
 
     var body: some View {
         let request = mountsBrowseContent ? manager.storageRequest : nil
@@ -30,7 +31,9 @@ struct DownloadsScreen: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 28) {
                                 header
-                                content(width: width)
+                                if mount != .primary || rowTarget != nil {
+                                    AnyView(content(width: width))
+                                }
                             }
                             .frame(maxWidth: 1100, alignment: .leading)
                             .padding(.leading, inlinePage ? 0 : 24)
@@ -40,6 +43,7 @@ struct DownloadsScreen: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .restoreBrowseScroll(scrollMemory)
+                        .task { await BrowseMount.finish($mount) }
                         .scrollIndicators(.hidden)
                         .task(id: rowTarget) {
                             guard let rowTarget else { return }
@@ -144,11 +148,13 @@ struct DownloadsScreen: View {
                 section("In progress.", items: inProgress, width: width)
                 section("On this Mac.", items: completed, width: width)
             }
-            if let profile = manager.profileID {
-                EpisodeAutomationControls(profile: profile, activeID: manager.activeID, downloadCount: manager.items.count)
-                    .id(profile)
+            if embeddedPage || rowTarget != nil || mount == .complete {
+                if let profile = manager.profileID {
+                    EpisodeAutomationControls(profile: profile, activeID: manager.activeID, downloadCount: manager.items.count)
+                        .id(profile)
+                }
+                if manager.items.isEmpty || embeddedPage { storage }
             }
-            if manager.items.isEmpty || embeddedPage { storage }
         }
         .frame(maxWidth: 1100, alignment: .leading)
         .animation(Motion.animation(.easeOut(duration: 0.2), reduceMotion: reduceMotion), value: structure)

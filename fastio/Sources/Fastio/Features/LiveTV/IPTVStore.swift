@@ -101,6 +101,7 @@ final class IPTVChannelIndex: Sendable {
     }
 
     func contains(id: String) -> Bool { positions[id] != nil }
+    func channel(id: String) -> IPTVChannel? { position(of: id).map { channels[$0] } }
     /// Zero-based lineup position, the basis of the displayed channel number.
     func position(of id: String) -> Int? { positions[id].map(Int.init) }
     func groupPosition(_ name: String) -> Int? { groupSlots[name] }
@@ -212,6 +213,26 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     func position(at slot: Int) -> Int { positions.map { Int($0[slot]) } ?? slot }
 }
 
+/// XMLTV reads a 48-hour horizon. Refresh while the guide is open or
+/// when returning to it. A failed refresh can keep still-valid listings.
+struct IPTVGuideFreshness {
+    let fetchedAt: Date?
+    let lastStop: Date?
+    let retryAfter: Date?
+
+    func expired(at now: Date) -> Bool {
+        guard let lastStop else { return false }
+        guard let fetchedAt else { return true }
+        return now >= lastStop || now.timeIntervalSince(fetchedAt) >= 48 * 3600
+    }
+
+    func needsRefresh(at now: Date) -> Bool {
+        if let retryAfter { return now >= retryAfter }
+        guard let fetchedAt else { return true }
+        return expired(at: now) || now < fetchedAt || now.timeIntervalSince(fetchedAt) >= 3600
+    }
+}
+
 @MainActor final class IPTVStore: ObservableObject {
     let profile: UUID
     @Published private(set) var document: IPTVSourceList
@@ -239,6 +260,8 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     private var pendingLineup = false
     private var guideURL: URL?
     private var guideReady = false
+    private var guideRetryAfter: Date?
+    var usesGuideClock: Bool { !guide.schedules.isEmpty || (guideURL != nil && loaded != nil) }
     private var packing: Task<Void, Never>?
     private var archive: LiveTVArchive?
     // A small archive can serve subsequent departures without re-encoding
@@ -351,11 +374,15 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     }
 
     func toggleFavorite(_ channel: IPTVChannel) throws {
-        guard currentProfile() == profile, let source = selected, channelIndex.contains(id: channel.id) else { throw IPTVError.owner }
+        guard let source = selected, isCurrent(channel) else { throw IPTVError.owner }
         var next = document
         if next.favorites[source.id, default: []].contains(channel.id) { next.favorites[source.id]?.remove(channel.id) }
         else { next.favorites[source.id, default: []].insert(channel.id) }
         try persist(next)
+    }
+
+    func isCurrent(_ channel: IPTVChannel) -> Bool {
+        currentProfile() == profile && channelIndex.channel(id: channel.id) == channel
     }
 
     private func persist(_ next: IPTVSourceList) throws {
@@ -391,9 +418,10 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
     @discardableResult
     func retireLargeLineup(after delay: Duration? = nil,
                            releaseRows: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
+        // An unavailable guide must not pin the entire lineup in memory.
+        // Its retry state survives packing and is checked on restoration.
         guard packing == nil, archive == nil, let source = loaded, source == document.selected,
-              !loading, !guideLoading, error == nil, guideError == nil,
-              guideURL == nil || guideReady, channels.count >= 5_000 else { return nil }
+              !loading, !guideLoading, error == nil, channels.count >= 5_000 else { return nil }
         let run = generation
         let deadline = ContinuousClock.now.advanced(by: delay ?? Self.indexGracePeriod(channelCount: channels.count))
         let identity = channelIndex.id
@@ -474,6 +502,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         loaded = nil
         guideURL = nil
         guideReady = false
+        guideRetryAfter = nil
         // The index and guide retire their own storage when the last reader
         // releases it, including readers still held by the outgoing view.
         if !channels.isEmpty { channelIndex = .empty }
@@ -491,9 +520,10 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         }
         pendingLineup = false
         if !force && loaded == source.id {
-            if !guideReady && guideError == nil { await loadGuide() }
+            await maintainGuide(at: Date())
             return
         }
+        if guideURL != nil { discardExpiredGuide(at: Date()) }
         let run = UUID()
         generation = run
         loaded = nil
@@ -520,6 +550,7 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
             update(\.summary, to: result.summary)
             guideURL = result.guideURL
             guideReady = false
+            guideRetryAfter = nil
             loaded = source.id
             update(\.loading, to: false)
             await loadGuide()
@@ -530,9 +561,33 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         }
     }
 
+    private var guideFreshness: IPTVGuideFreshness {
+        IPTVGuideFreshness(fetchedAt: guideFetchedAt, lastStop: guide.lastStop, retryAfter: guideRetryAfter)
+    }
+
+    private func discardExpiredGuide(at now: Date) {
+        guard guideFreshness.expired(at: now) else { return }
+        reusableArchive = nil
+        guide = IPTVGuide()
+        guideReady = false
+        update(\.summary, to: IPTVLineupSummary(count: channels.count, skipped: skipped))
+    }
+
+    func maintainGuide(at now: Date) async {
+        guard !Task.isCancelled, archive == nil, !loading, !guideLoading, currentProfile() == profile,
+              guideURL != nil else { return }
+        discardExpiredGuide(at: now)
+        guard loaded != nil, loaded == document.selected else { return }
+        if (!guideReady && guideRetryAfter == nil) || guideFreshness.needsRefresh(at: now) {
+            await loadGuide()
+        }
+    }
+
     func loadGuide() async {
-        guard !Task.isCancelled, archive == nil, !loading, !guideLoading, currentProfile() == profile, let url = guideURL else { return }
+        guard !Task.isCancelled, archive == nil, !loading, !guideLoading, currentProfile() == profile,
+              loaded != nil, loaded == document.selected, let url = guideURL else { return }
         cancelPacking()
+        discardExpiredGuide(at: Date())
         let run = generation
         update(\.guideLoading, to: true)
         update(\.guideError, to: nil)
@@ -542,9 +597,13 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
             guard valid(run) else { return }
             let index = channelIndex, previous = guide, skippedCount = skipped
             let work = Task.detached(priority: .utility) {
-                let parsed = try autoreleasepool { try IPTVGuide.read(bytes, channels: index.channels) }
+                let fetchedAt = Date()
+                let feed = try autoreleasepool { try IPTVGuide.read(bytes, channels: index.channels, now: fetchedAt) }
+                // Past-only feeds should follow the empty-feed refresh
+                // interval instead of requesting the same data every tick.
+                let parsed = feed.lastStop.map { $0 <= fetchedAt } == true ? IPTVGuide() : feed
                 let replacement = parsed.matches(previous) ? nil : Optional(parsed)
-                let summary = IPTVLineupSummary(count: index.channels.count, skipped: skippedCount, fetchedAt: Date())
+                let summary = IPTVLineupSummary(count: index.channels.count, skipped: skippedCount, fetchedAt: fetchedAt)
                 return (replacement, summary)
             }
             let (parsed, summary) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -554,10 +613,16 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
                     guide = parsed
                 }
                 guideReady = true
+                guideRetryAfter = nil
                 update(\.summary, to: summary)
             }
         } catch {
-            if valid(run) { update(\.guideError, to: "The programme guide could not be loaded. Channels are still available.") }
+            if valid(run) {
+                let now = Date()
+                discardExpiredGuide(at: now)
+                guideRetryAfter = now.addingTimeInterval(15 * 60)
+                update(\.guideError, to: "The programme guide could not be loaded. Channels are still available.")
+            }
         }
     }
 
@@ -569,6 +634,10 @@ struct IPTVChannelRows: RandomAccessCollection, Sendable {
         archive = nil
         reusableArchive = nil
         self.loading = loading
+        guideURL = nil
+        guideRetryAfter = nil
+        update(\.error, to: nil)
+        update(\.guideError, to: nil)
         document = sources
         channelIndex = index
         self.guide = guide

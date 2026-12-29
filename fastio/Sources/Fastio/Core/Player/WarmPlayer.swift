@@ -2,27 +2,42 @@ import Foundation
 
 // MARK: - Warm player (A4)
 //
-// The nvp daemon owns the warm mpv now. The app no longer spawns a second mpv:
-// this class is only the launch/details hook that keeps the daemon resident.
-// Playback itself still uses the per-session path until nvp exposes the open
-// handoff; the daemon is capability-gated by NvpDaemonClient.
+// Connect while the picker, resume lookup or torrent resolver is working.
+// This only readies the control socket. The session owns the choice between
+// embedded and standalone mpv and is the only one allowed to open a title.
 
 @MainActor
 final class WarmPlayer {
     static let shared = WarmPlayer()
 
-    private init() {}
+    private let connect: @Sendable () async -> Void
+    private var preparation: Task<Void, Never>?
+
+    init(connect: @escaping @Sendable () async -> Void = {
+        guard !SnapshotHarness.isActive else { return }
+        await NvpDaemonClient.shared.prepareForPlayback()
+    }) {
+        self.connect = connect
+    }
 
     /// Called at launch (after posters) and whenever a details screen opens.
     func prepare() {
-        Task { await NvpDaemonClient.shared.start() }
+        guard preparation == nil else { return }
+        preparation = Task(priority: .userInitiated) { [weak self, connect] in
+            guard !Task.isCancelled else { return }
+            await connect()
+            if !Task.isCancelled { self?.preparation = nil }
+        }
     }
 
-    /// Playback started; the daemon owns its own idle lifecycle.
-    func touch() {}
+    /// A deep link, resume or Next can bypass the details screen entirely.
+    func touch() { prepare() }
 
     /// The daemon is app-session scoped; do not stop it with playback.
-    func shutdown() {}
+    func shutdown() {
+        preparation?.cancel()
+        preparation = nil
+    }
 }
 
 /// One locator for the nvp binary, shared by the engine and the daemon client.

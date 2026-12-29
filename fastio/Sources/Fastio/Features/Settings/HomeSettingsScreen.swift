@@ -150,7 +150,7 @@ struct ContinueWatchingSettingsScreen: View {
 }
 
 /// One shelf: on or off and its place, with its own title and hero use folded.
-private struct ShelfRow: View {
+struct ShelfRow: View {
     let name: String
     let enabled: Binding<Bool>
     let title: Binding<String>

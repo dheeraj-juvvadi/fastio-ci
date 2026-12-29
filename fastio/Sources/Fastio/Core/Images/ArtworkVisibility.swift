@@ -8,6 +8,17 @@ extension EnvironmentValues {
     /// Selected tab independently of keyboard focus. Absent on a standalone
     /// image, where the existing screen activity signal remains the fallback.
     @Entry var artworkIsVisible: Bool? = nil
+    /// A small, already mounted result pane can hold its own painted images
+    /// while the shared decoded cache and background work are released.
+    @Entry var artworkPhase: ArtworkPhase?
+}
+
+enum ArtworkPhase: Equatable {
+    case active, covered, released
+
+    func forPane(selected: Bool?, active: Bool) -> Self {
+        (selected ?? active) ? self : .released
+    }
 }
 
 enum ArtworkRetention {
@@ -47,20 +58,32 @@ struct BrowseWindowAnchor: NSViewRepresentable {
 final class ArtworkVisibility {
     static let shared = ArtworkVisibility()
     let offscreenHost: Bool
-    private(set) var suspended = false
+    private(set) var phase: ArtworkPhase = .active
+    var suspended: Bool { phase != .active }
     private(set) var profileRevision: UInt64 = 0
 
     @ObservationIgnored private var subscriptions = Set<AnyCancellable>()
     @ObservationIgnored private let anchors = NSHashTable<NSView>.weakObjects()
     @ObservationIgnored private var occlusionTask: Task<Void, Never>?
     @ObservationIgnored private var releaseTask: Task<Void, Never>?
-    @ObservationIgnored private var occluded = false
+    @ObservationIgnored private var exposure: ArtworkPhase = .active
+    @ObservationIgnored private let pressure = DispatchSource.makeMemoryPressureSource(
+        eventMask: [.normal, .warning, .critical], queue: .main)
+    @ObservationIgnored private var constrained = false
     @ObservationIgnored private var playing = false
     @ObservationIgnored private var changingProfile = false
 
     private init() {
         offscreenHost = SnapshotHarness.isActive || IsolatedRun.isActive || NSClassFromString("XCTestCase") != nil || NSApp == nil
         guard !offscreenHost || IsolatedRun.isActive else { return }
+        pressure.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let event = self.pressure.data
+                self.memoryPressureChanged(!event.contains(.normal) || !event.isDisjoint(with: [.warning, .critical]))
+            }
+        }
+        pressure.activate()
         for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification,
                      NSApplication.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
                      NSWindow.didDeminiaturizeNotification, NSWindow.didChangeOcclusionStateNotification,
@@ -88,30 +111,49 @@ final class ArtworkVisibility {
         Task { @MainActor [weak self] in self?.windowStateChanged() }
     }
 
-    private var hasVisibleBrowser: Bool {
-        guard !NSApp.isHidden else { return false }
-        return anchors.allObjects.contains { anchor in
-            guard let window = anchor.window else { return false }
+    private var browserExposure: ArtworkPhase {
+        guard !NSApp.isHidden else { return .released }
+        var result = ArtworkPhase.released
+        for anchor in anchors.allObjects {
+            guard let window = anchor.window, !window.isMiniaturized else { continue }
             let state = BrowseWindowState(ordered: window.isVisible, miniaturized: window.isMiniaturized,
                                           exposed: window.occlusionState.contains(.visible))
-            return state.needsArtwork(offscreen: offscreenHost)
+            if state.needsArtwork(offscreen: offscreenHost) { return .active }
+            // An ordinary window on another Space is still owned by this
+            // browser. Closing, minimising or hiding it retires its contents.
+            if state.ordered || !window.isOnActiveSpace { result = .covered }
         }
+        return result
     }
 
     private func windowStateChanged() {
-        occlusionTask?.cancel()
-        guard !hasVisibleBrowser else {
-            occluded = false
-            updateSuspension()
+        let next = browserExposure
+        if next != .covered || exposure != .active {
+            occlusionTask?.cancel()
+            occlusionTask = nil
+            setExposure(next)
             return
         }
         // AppKit reports brief occlusion while moving or ordering a window.
+        guard occlusionTask == nil else { return }
         occlusionTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-            guard let self, !Task.isCancelled, !self.hasVisibleBrowser else { return }
-            self.occluded = true
-            self.updateSuspension()
+            guard let self, !Task.isCancelled else { return }
+            self.occlusionTask = nil
+            self.setExposure(self.browserExposure)
         }
+    }
+
+    func setExposure(_ next: ArtworkPhase) {
+        guard exposure != next else { return }
+        exposure = next
+        updateSuspension()
+    }
+
+    func memoryPressureChanged(_ value: Bool) {
+        guard constrained != value else { return }
+        constrained = value
+        updateSuspension()
     }
 
     private func changeProfile() {
@@ -128,9 +170,15 @@ final class ArtworkVisibility {
     }
 
     private func updateSuspension() {
-        let next = occluded || playing || changingProfile
-        guard next != suspended else { return }
-        suspended = next
+        let wasSuspended = suspended
+        // After a purge, never rebuild a covered pane until it is exposed.
+        let release = playing || changingProfile ||
+            (exposure == .covered && (constrained || phase == .released))
+        let updated: ArtworkPhase = release ? .released : exposure
+        guard phase != updated else { return }
+        phase = updated
+        let next = suspended
+        guard next != wasSuspended else { return }
         releaseTask?.cancel()
         releaseTask = Task { [weak self] in
             guard self?.suspended == next else { return }

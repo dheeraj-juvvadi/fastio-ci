@@ -4,8 +4,9 @@ import Foundation
 //
 // One per-host token bucket plus the shared TorBox budgets from the policy:
 // 240/min total (headroom under 300), requestdl 20/min, uncached creates 60/h.
-// A 429/5xx blocks the whole host until Retry-After (300 s default) and then
-// applies exponential backoff with jitter so retries never storm.
+// A 429/5xx blocks the whole host until Retry-After, or for a default that
+// depends on the host and status, with exponential backoff and jitter so
+// retries never storm.
 
 public actor RateLimiter {
     public static let shared = RateLimiter()
@@ -64,6 +65,8 @@ public actor RateLimiter {
 
     private var buckets: [String: Bucket] = [:]
     private var blockedUntil: [String: Date] = [:]
+    /// Hosts blocked by our own backoff after a 5xx, with no delay requested.
+    private var guessedBlocks: Set<String> = []
     private var failures: [String: Int] = [:]
     private var torboxMinute = Budget(start: .distantPast, count: 0)
     private var torboxHour = Budget(start: .distantPast, count: 0)
@@ -126,11 +129,19 @@ public actor RateLimiter {
         let exponential = min(base * pow(2, Double(attempt - 1)), cap)
         let jitter = Double.random(in: 0...min(15, exponential * 0.15))
         blockedUntil[host] = Date().addingTimeInterval(exponential + jitter)
+        if status != 429, retryAfter == nil, !isTorBox { guessedBlocks.insert(host) } else { guessedBlocks.remove(host) }
+    }
+
+    /// Someone pressed Refresh. Our own backoff after a server error must not
+    /// answer for the server; a 429 or a requested delay still stands.
+    public func allowManualRetry(host: String) {
+        if guessedBlocks.remove(host) != nil { blockedUntil[host] = nil }
     }
 
     public func recordSuccess(host: String) {
         failures[host] = nil
         blockedUntil[host] = nil
+        guessedBlocks.remove(host)
     }
 
     /// Test-only: shortens the wait before acquire throws.
@@ -143,6 +154,7 @@ public actor RateLimiter {
         waitLimit = 10
         buckets = [:]
         blockedUntil = [:]
+        guessedBlocks = []
         failures = [:]
         torboxMinute = Budget(start: .distantPast, count: 0)
         torboxHour = Budget(start: .distantPast, count: 0)

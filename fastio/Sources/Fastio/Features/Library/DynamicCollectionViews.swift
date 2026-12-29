@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Combine
 import UniformTypeIdentifiers
 
 struct CollectionDefinitionEditor: View {
@@ -67,7 +68,7 @@ struct CollectionDefinitionEditor: View {
     }
 }
 
-private struct CollectionSourceEditor: View {
+struct CollectionSourceEditor: View {
     @Binding var source: CollectionSourceDefinition
     @ObservedObject private var addons = AddonStore.shared
     private let filterFields: [(String, String)] = [
@@ -156,6 +157,74 @@ private struct CollectionSourceEditor: View {
     }
 }
 
+/// The folder owns only the selection, filters and scroll positions. Source
+/// views can release their loaded pages whenever they leave the screen.
+@MainActor final class CollectionFolderBrowsing: ObservableObject {
+    @Published var selected: Int
+    @Published private var filters = [Int: String]()
+    private var positions = [Int: BrowseScrollMemory]()
+    let rows = LibraryHorizontalOffsets()
+
+    init(showAll: Bool) { selected = showAll ? -1 : 0 }
+
+    func query(for source: Int) -> Binding<String> {
+        Binding(get: { self.filters[source, default: ""] }, set: { self.filters[source] = $0 })
+    }
+
+    func position(rows: Bool) -> BrowseScrollMemory {
+        let key = rows ? -2 : selected
+        if let position = positions[key] { return position }
+        let position = BrowseScrollMemory()
+        positions[key] = position
+        return position
+    }
+}
+
+private struct FolderScrollRestoration: ViewModifier {
+    let memory: BrowseScrollMemory
+    @State private var scroll = ScrollPosition()
+    @State private var pending: CGFloat?
+    @State private var mounted = false
+
+    private struct Sample: Equatable {
+        let y: CGFloat
+        let limit: CGFloat
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($scroll)
+            .onAppear {
+                mounted = true
+                pending = memory.beginRestore()
+                if let pending { scroll.scrollTo(y: pending) }
+            }
+            .onDisappear { mounted = false }
+            .onScrollPhaseChange { _, phase in
+                if phase == .interacting { pending = nil }
+            }
+            .onScrollGeometryChange(for: Sample?.self) { geometry in
+                let viewport = geometry.containerSize.height
+                let insets = geometry.contentInsets
+                let height = geometry.contentSize.height
+                guard viewport > 0, height > 0 else { return nil }
+                let y = BrowseRowScrollMemory.offset(geometry.contentOffset.y, top: insets.top,
+                                                     bottom: insets.bottom, height: height, viewport: viewport)
+                return Sample(y: y, limit: max(0, height + insets.top + insets.bottom - viewport))
+            } action: { previous, sample in
+                guard mounted, let sample else { return }
+                // The first layout often contains just the source picker.
+                // Retry as pages arrive, until the user takes over.
+                if let pending, abs(sample.y - pending) > 0.5 {
+                    if sample.limit != previous?.limit { scroll.scrollTo(y: min(pending, sample.limit)) }
+                    return
+                }
+                pending = nil
+                memory.record(sample.y, userInitiated: true)
+            }
+    }
+}
+
 struct CollectionFolderScreen: View {
     let folder: CollectionFolderDefinition
     let viewMode: String
@@ -168,6 +237,7 @@ struct CollectionFolderScreen: View {
         self.viewMode = viewMode
         self.showAll = showAll
         _preview = StateObject(wrappedValue: preview ?? FolderVideoPreview())
+        _browsing = StateObject(wrappedValue: CollectionFolderBrowsing(showAll: showAll))
     }
 
     @Environment(\.scenePhase) private var scenePhase
@@ -176,7 +246,9 @@ struct CollectionFolderScreen: View {
               url.host != nil else { return nil }
         return url
     }
-    @State private var selected = -1
+    @StateObject private var browsing: CollectionFolderBrowsing
+    @Environment(\.mountsBrowseContent) private var mounted
+    @Environment(\.screenIsActive) private var active
     @ObservedObject private var display = LibraryDisplaySettings.shared
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var enrichment = EnrichmentStore.shared
@@ -184,6 +256,28 @@ struct CollectionFolderScreen: View {
     @ObservedObject private var credentials = TrackingCredentialStore.shared
     private var usesRows: Bool { viewMode == "ROWS" || (viewMode == "FOLLOW_LAYOUT" && display.layoutMode == .horizontal) }
     var body: some View {
+        let memory = browsing.position(rows: usesRows)
+        BrowseScrollHost(mounted: mounted) {
+            folderContent
+                .modifier(FolderScrollRestoration(memory: memory))
+                .id(ObjectIdentifier(memory))
+        }
+        .background(Theme.canvas)
+        .onDisappear { preview.stop() }
+        .onChange(of: active && mounted) { _, visible in if !visible { preview.stop() } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { preview.stop() } }
+        .onChange(of: settings.activeProfileID) { _, _ in preview.stop() }
+        .onReceive(PlayerBridge.shared.$state.map(\.isActive).removeDuplicates()) { if $0 { preview.stop() } }
+        .sheet(item: $connection) { target in
+            switch target {
+            case .addons: AddonsSettingsScreen(onBack: { connection = nil }).frame(width: 680, height: 600)
+            case .tmdb: TMDBKeySheet()
+            case .tracking: TrackingSettingsView(onBack: { connection = nil }).frame(width: 680, height: 600)
+            }
+        }
+    }
+
+    private var folderContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 HStack {
@@ -218,34 +312,24 @@ struct CollectionFolderScreen: View {
                 }
                 if folder.sources.isEmpty { Text("This folder has no sources. Add one in Edit collection.").foregroundStyle(Theme.ink2) }
                 if !usesRows {
-                    Picker("Source", selection: $selected) {
+                    Picker("Source", selection: $browsing.selected) {
                         if showAll { Text("All sources").tag(-1) }
                         ForEach(folder.sources.indices, id: \.self) { Text(folder.sources[$0].title).tag($0) }
                     }.pickerStyle(.menu)
                 }
-                if selected == -1 && !usesRows && showAll {
-                    CollectionAllSourcesSection(sources: folder.sources)
+                if browsing.selected == -1 && !usesRows && showAll {
+                    CollectionAllSourcesSection(sources: folder.sources, query: browsing.query(for: -1))
                         .id("all:\(folder.hashValue):\(settings.activeProfileID?.uuidString ?? "guest"):\(addons.addons.hashValue):\(enrichment.settings.hashValue):\(credentials.credentials.traktClientID)")
                 }
                 ForEach(folder.sources.indices, id: \.self) { index in
-                    if usesRows || selected == index {
-                        CollectionSourceSection(source: folder.sources[index], rows: usesRows)
+                    if usesRows || browsing.selected == index {
+                        CollectionSourceSection(source: folder.sources[index], rows: usesRows,
+                                                query: browsing.query(for: index),
+                                                offset: browsing.rows[.shelf(String(index))])
                             .id("\(index):\(folder.sources[index].hashValue):\(settings.activeProfileID?.uuidString ?? "guest"):\(addons.addons.hashValue):\(enrichment.settings.hashValue):\(credentials.credentials.traktClientID)")
                     }
                 }
             }.padding(24)
-        }.background(Theme.canvas)
-        .onAppear { if !showAll { selected = 0 } }
-        .onDisappear { preview.stop() }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { preview.stop() } }
-        .onChange(of: settings.activeProfileID) { _, _ in preview.stop() }
-        .onReceive(PlayerBridge.shared.$state.map(\.isActive).removeDuplicates()) { if $0 { preview.stop() } }
-        .sheet(item: $connection) { target in
-            switch target {
-            case .addons: AddonsSettingsScreen(onBack: { connection = nil }).frame(width: 680, height: 600)
-            case .tmdb: TMDBKeySheet()
-            case .tracking: TrackingSettingsView(onBack: { connection = nil }).frame(width: 680, height: 600)
-            }
         }
     }
 }
@@ -254,20 +338,25 @@ private struct CollectionSourceSection: View {
     let source: CollectionSourceDefinition
     let rows: Bool
     @StateObject private var loader = CollectionSourceLoader()
-    @State private var query = ""
+    @Binding var query: String
+    let offset: BrowseHorizontalScrollMemory
+    @State private var request = 0
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             SectionTitle(source.title)
             TextField("Filter loaded titles", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 320)
-            if rows { ScrollView(.horizontal) { LazyHStack(alignment: .top, spacing: 16) { cards } } }
+            if rows {
+                ScrollView(.horizontal) { LazyHStack(alignment: .top, spacing: 16) { cards } }
+                    .restoreHorizontalBrowseScroll(offset)
+            }
             else { LazyVGrid(columns: [GridItem(.adaptive(minimum: 158, maximum: 176), spacing: 16)], alignment: .leading, spacing: 22) { cards } }
             if loader.loading { ProgressView().accessibilityLabel("Loading source") }
             if let error = loader.error { Text(error).foregroundStyle(Theme.ink2) }
             if loader.hasMore && !loader.loading {
-                PillButton(title: loader.error == nil ? "Load more" : "Retry", height: 32) { Task { await loader.load(source) } }
+                PillButton(title: loader.error == nil ? "Load more" : "Retry", height: 32) { request &+= 1 }
             }
             if !loader.loading && loader.items.isEmpty && loader.error == nil { Text("No titles in this source.").foregroundStyle(Theme.ink2) }
-        }.task { await loader.load(source) }.onDisappear { loader.reset() }
+        }.task(id: request) { await loader.load(source) }.onDisappear { loader.reset() }
     }
     private var cards: some View { CollectionTitleCards(items: loader.items.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) }
 }
@@ -306,8 +395,12 @@ private struct CollectionPosterArtwork: View {
 
 private struct CollectionAllSourcesSection: View {
     @StateObject private var loader: CollectionFolderLoader
-    @State private var query = ""
-    init(sources: [CollectionSourceDefinition]) { _loader = StateObject(wrappedValue: CollectionFolderLoader(sources: sources)) }
+    @Binding var query: String
+    @State private var request = 0
+    init(sources: [CollectionSourceDefinition], query: Binding<String>) {
+        _loader = StateObject(wrappedValue: CollectionFolderLoader(sources: sources))
+        _query = query
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             TextField("Filter loaded titles", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 320)
@@ -317,8 +410,8 @@ private struct CollectionAllSourcesSection: View {
             if loader.loading { ProgressView() }
             if let error = loader.error { Text(error).foregroundStyle(Theme.ink2) }
             if !loader.loading && loader.items.isEmpty && loader.error == nil { Text("No titles in these sources.").foregroundStyle(Theme.ink2) }
-            if loader.hasMore && !loader.loading { PillButton(title: loader.error == nil ? "Load more" : "Retry", height: 32) { Task { await loader.load() } } }
-        }.task { await loader.load() }.onDisappear { loader.reset() }
+            if loader.hasMore && !loader.loading { PillButton(title: loader.error == nil ? "Load more" : "Retry", height: 32) { request &+= 1 } }
+        }.task(id: request) { await loader.load() }.onDisappear { loader.reset() }
     }
 }
 
@@ -382,69 +475,96 @@ struct CollectionTransferSheet: View {
 
 private enum CollectionConnection: String, Identifiable { case addons, tmdb, tracking; var id: String { rawValue } }
 
+/// Share the pipeline's original bytes, while keeping the two rendered
+/// representations distinct even when the cover and focus URLs coincide.
+struct CollectionFolderArtworkRequest: Hashable, Sendable {
+    enum Mode: Hashable, Sendable { case still, focused }
+    let url: URL
+    let mode: Mode
+    let scale: CGFloat
+    let profileRevision: UInt64
+
+    func representation(of source: CGImageBox) -> CGImageBox {
+        switch mode {
+        case .still: CGImageBox(source.image)
+        case .focused: source
+        }
+    }
+}
+
+private struct FolderArtwork: View {
+    let request: CollectionFolderArtworkRequest
+    @State private var box: CGImageBox?
+
+    var body: some View {
+        GeometryReader { geo in
+            if let box {
+                CatalogArtworkFrames(box: box) { frame in
+                    Image(decorative: frame, scale: request.scale)
+                        .resizable().aspectRatio(contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height).clipped()
+                }
+                .environment(\.playsCatalogAnimation, request.mode == .focused)
+            }
+        }
+        .allowsHitTesting(false)
+        .task(id: request) {
+            let size = CGSize(width: 240, height: 360)
+            guard let source = await ImagePipeline.shared.imageBox(for: request.url, targetSize: size, scale: request.scale),
+                  !Task.isCancelled, !ArtworkVisibility.shared.suspended,
+                  request.profileRevision == ArtworkVisibility.shared.profileRevision else { return }
+            box = request.representation(of: source)
+        }
+        .onDisappear { box = nil }
+    }
+}
+
 struct CollectionFolderTile: View {
     let folder: CollectionFolderDefinition
     @Environment(\.isFocused) private var focused
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.screenIsActive) private var active
+    @Environment(\.artworkIsVisible) private var tabVisible
+    @Environment(\.artworkPhase) private var phase
+    @Environment(\.scenePhase) private var scene
+    @Environment(\.catalogCardStyle) private var style
+    @Environment(\.displayScale) private var scale
     @State private var hovered = false
-    @State private var animatedImage: NSImage?
-    @State private var loadedURL: URL?
     private var animatedURL: URL? {
-        folder.focusedArtworkURL(active: focused || hovered, reduceMotion: reduceMotion)
+        let highlighted = focused || hovered
+        let allowed = (style.animatedArtwork ?? .always).permits(highlighted: highlighted)
+        return folder.focusedArtworkURL(active: active && scene == .active && highlighted && allowed,
+                                        reduceMotion: reduceMotion)
+    }
+
+    @ViewBuilder private func artwork(_ url: URL?, mode: CollectionFolderArtworkRequest.Mode) -> some View {
+        let visibility = ArtworkVisibility.shared
+        if let url, phase != .covered, phase != .released,
+           ArtworkRetention.permitsView(tab: tabVisible, screenActive: active, suspended: visibility.suspended,
+                                        offscreenHost: visibility.offscreenHost) {
+            let request = CollectionFolderArtworkRequest(url: url, mode: mode, scale: scale,
+                                                         profileRevision: visibility.profileRevision)
+            FolderArtwork(request: request).id(request)
+        }
     }
     private var ratio: CGFloat { ["landscape", "wide"].contains(folder.tileShape) ? 16 / 9 : folder.tileShape == "square" ? 1 : 2 / 3 }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ZStack {
                 Theme.surface
-                if !folder.coverImageURL.isEmpty {
-                    AsyncImage(url: URL(string: folder.coverImageURL)) { image in image.resizable().aspectRatio(contentMode: .fill) } placeholder: { Theme.surface }
+                if folder.coverImageURL.isEmpty && folder.coverEmoji.isEmpty {
+                    Image(systemName: "folder.fill").font(.system(size: 40)).foregroundStyle(Theme.accent)
                 }
+                artwork(folder.stillArtworkURL, mode: .still)
                 if !folder.coverEmoji.isEmpty { Text(folder.coverEmoji).font(.system(size: 44)) }
-                else if folder.coverImageURL.isEmpty { Image(systemName: "folder.fill").font(.system(size: 40)).foregroundStyle(Theme.accent) }
-                if let animatedImage, let loadedURL, loadedURL == animatedURL {
-                    GeometryReader { geo in
-                        FolderGIF(image: animatedImage)
-                            .aspectRatio(animatedImage.size, contentMode: .fill)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                    }.allowsHitTesting(false)
-                }
+                artwork(animatedURL, mode: .focused)
             }.aspectRatio(ratio, contentMode: .fit).clipped().clipShape(RoundedRectangle(cornerRadius: Radius.artwork))
             if !folder.hideTitle { Text(folder.title).font(FFont.body).foregroundStyle(Theme.ink).lineLimit(2) }
             Text("\(folder.sources.count) sources").font(FFont.caption).foregroundStyle(Theme.ink2)
         }
         .onHover { hovered = $0 }
-        .task(id: animatedURL) {
-            loadedURL = nil
-            animatedImage = nil
-            guard let url = animatedURL else { return }
-            do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                guard !Task.isCancelled, let http = response as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode), data.starts(with: Data("GIF8".utf8)),
-                      let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 else { return }
-                animatedImage = image
-                loadedURL = url
-            } catch { /* Continue displaying the folder cover. */ }
-        }
+        .onDisappear { hovered = false }
+        .onChange(of: active) { _, visible in if !visible { hovered = false } }
         .accessibilityElement(children: .ignore).accessibilityLabel("Open folder \(folder.title), \(folder.sources.count) sources")
-    }
-}
-
-private struct FolderGIF: NSViewRepresentable {
-    let image: NSImage
-    func makeNSView(context: Context) -> NSImageView {
-        let view = NSImageView()
-        view.imageScaling = .scaleProportionallyUpOrDown
-        view.animates = true
-        return view
-    }
-    func updateNSView(_ view: NSImageView, context: Context) {
-        if view.image !== image { view.image = image }
-    }
-    static func dismantleNSView(_ view: NSImageView, coordinator: ()) {
-        view.animates = false
-        view.image = nil
     }
 }

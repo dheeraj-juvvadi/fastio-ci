@@ -20,14 +20,17 @@ extension SnapshotHarness.Coverage {
             guard let scroll = view as? NSScrollView, let document = scroll.documentView,
                   document.frame.width > scroll.contentSize.width + 1 else { continue }
             let row = root.convert(scroll.bounds, from: scroll)
-            let isWide = abs(row.height - (wide.size.height + 40)) < 2
-            guard isWide || abs(row.height - (poster.height + 61)) < 3 else { continue }
-            let size = isWide ? wide.size : poster
-            let gap = isWide ? HomeSpotlightLayout.gap : 18
-            let top = (root.isFlipped ? row.minY : root.bounds.maxY - row.maxY) + 20
-            let left = 76 + inset
-            for column in 0..<(isWide ? 7 : 18) {
+            let native = (scroll as? HomePosterLane.Scroller)?.desktopSnapshotLayout
+            let isWide = native == nil && abs(row.height - (wide.size.height + 40)) < 2
+            let posterHeight = native?.metrics.laneHeight ?? (poster.height + 61)
+            guard isWide || abs(row.height - posterHeight) < 3 else { continue }
+            let size = isWide ? wide.size : (native?.metrics.size ?? poster)
+            let gap = isWide ? HomeSpotlightLayout.gap : (native?.metrics.spacing ?? 18)
+            let top = (root.isFlipped ? row.minY : root.bounds.maxY - row.maxY) + (native?.metrics.top ?? 20)
+            let left = native.map { row.minX + $0.x } ?? (76 + inset)
+            for column in 0..<(isWide ? 7 : (native?.count ?? 18)) {
                 let x = left + CGFloat(column) * (size.width + gap)
+                if native != nil && x < row.minX { continue }
                 guard x + size.width <= root.bounds.maxX else { break }
                 let region = CGRect(x: x + size.width * 0.23, y: top + size.height * 0.21,
                                     width: size.width * 0.54, height: size.height * 0.48)

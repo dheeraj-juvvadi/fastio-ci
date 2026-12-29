@@ -33,14 +33,65 @@ struct PlayerMenuPayload: Decodable, Equatable {
     var secondaryPosition: Double?
     var audioDelay: Double?
     var audioChannels: String?
+    /// A direct menu shortcut may request a tab without changing the stored default.
+    var requestedTab: String?
 
     var stereoDownmix: Bool {
         audioChannels == "stereo" || audioChannels == FastioAudioLayout.stereo.allowedLayouts
     }
 
+    /// The OSC appends the codec to the track detail, followed only by the
+    /// optional External tag. A title containing "ASS" is not a codec.
+    var usesASS: Bool {
+        guard let meta = subs.first(where: { $0.selected && $0.id != "no" })?.meta else { return false }
+        let codec = meta.split(separator: "·").reversed()
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .first { $0 != "external" }
+        return codec == "ass" || codec == "ssa"
+    }
+
     static func decode(_ text: String) -> PlayerMenuPayload? {
         guard !text.isEmpty, let data = text.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(PlayerMenuPayload.self, from: data)
+        guard let menu = try? JSONDecoder().decode(Self.self, from: data),
+              Int(exactly: menu.session) != nil, menu.session >= 0 else { return nil }
+        return menu
+    }
+}
+
+/// Width is a profile setting, not a field in the OSC's track refreshes.
+/// Keep the saved width when the outline is switched off.
+enum PlayerSubtitleOutline {
+    static let range = 0.0...4.0
+    static let step = 0.5
+
+    static func width(_ value: Double) -> Double {
+        let finite = value.isFinite ? value : SubtitleStyle().outlineWidth
+        return min(range.upperBound, max(range.lowerBound, finite))
+    }
+
+    static func applying(to playback: PlaybackSettings, ass: Bool, width: Double? = nil,
+                         enabled: Bool? = nil) -> PlaybackSettings? {
+        var style = ass ? playback.effectiveASSStyle : playback.subtitleStyle
+        guard !ass || style.customizeASS else { return nil }
+        if let width {
+            guard style.outlineEnabled, width.isFinite else { return nil }
+            let next = (Self.width(width) / step).rounded() * step
+            guard next != style.outlineWidth else { return nil }
+            style.outlineWidth = next
+        } else if let enabled, enabled != style.outlineEnabled {
+            style.outlineEnabled = enabled
+        } else {
+            return nil
+        }
+        var updated = playback
+        if ass {
+            updated.assSubtitleStyle = style
+        } else {
+            // Match the Settings editor's copy-on-first-edit migration.
+            if updated.assSubtitleStyle == nil { updated.assSubtitleStyle = playback.subtitleStyle }
+            updated.subtitleStyle = style
+        }
+        return updated
     }
 }
 
@@ -57,16 +108,28 @@ final class PlayerMenuModel: ObservableObject {
     @Published private(set) var showsAllTracks = false
     @Published private(set) var expanded = false
     @Published private(set) var contentVisible = false
+    private var entrance: Task<Void, Never>?
     private var dismissAfterPick: Task<Void, Never>?
     private(set) var closedSession: Double = -1
     private var preferredTab = PlayerMenuTab.sub
     private var previousChannels: String?
     private let defaults: UserDefaults?
+    private let playback: @MainActor () -> PlaybackSettings
+    private let savePlayback: @MainActor (PlaybackSettings) -> Void
+    private let activeProfile: @MainActor () -> UUID?
+    private var menuProfile: UUID?
+    private weak var desktop: NuvioPlaybackModel?
     private var preferenceKey: String?
     private var lastPicks: [PlayerMenuTab: PlayerMenuPayload.Entry] = [:]
 
-    init(defaults: UserDefaults? = .standard) {
+    init(defaults: UserDefaults? = .standard,
+         playback: @escaping @MainActor () -> PlaybackSettings = { PlaybackStore.shared.settings },
+         savePlayback: @escaping @MainActor (PlaybackSettings) -> Void = { Settings.shared.playback = $0 },
+         activeProfile: @escaping @MainActor () -> UUID? = { Settings.shared.activeProfileID }) {
         self.defaults = defaults
+        self.playback = playback
+        self.savePlayback = savePlayback
+        self.activeProfile = activeProfile
     }
 
     /// mpv property writes, including "the menu is gone" for the script.
@@ -74,7 +137,26 @@ final class PlayerMenuModel: ObservableObject {
 
     var captions: PlayerCaptionChoices?
 
-    var isPresented: Bool { payload != nil }
+    var isPresented: Bool { payload.map { $0.session != closedSession } ?? false }
+
+    private var activePayload: PlayerMenuPayload? {
+        guard isPresented, menuProfile == activeProfile(), desktop?.current != false else { return nil }
+        return payload
+    }
+
+    private var menuAction: NuvioPlayerAction {
+        switch tab {
+        case .audio: .audio
+        case .speed: .speed
+        case .sub, .secondary: .subtitles
+        }
+    }
+
+    func buttonFrame(in size: CGSize) -> CGRect? {
+        guard let desktop, !desktop.stopped else { return nil }
+        let frames = desktop.transport(NuvioPlayerMetrics(size)).frames
+        return frames[menuAction] ?? frames[.more]
+    }
 
     private var menuAnimation: Animation {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -85,21 +167,29 @@ final class PlayerMenuModel: ObservableObject {
     /// A new payload opens the menu; one for the open session refreshes it; an
     /// empty one (the script closed the menu) collapses it.
     func receive(_ text: String) {
+        let owner = NuvioPlaybackModel.takeMenuOwner()
         guard let next = PlayerMenuPayload.decode(text) else {
             if payload != nil, !text.isEmpty { return }
             if payload != nil { close(notify: false) }
             return
         }
-        guard next.session != closedSession else { return }
+        // The script's serial increases for each opening. A delayed refresh
+        // may not revive a closed menu or replace a newer one.
+        guard next.session > closedSession, next.session >= (payload?.session ?? 0) else { return }
         if let current = payload, current.session == next.session {
             if current != next { payload = next }
             if tab == .secondary, next.secondaryID == nil { switchTab(.sub) }
             return
         }
+        let replacing = isPresented && expanded && contentVisible
+        entrance?.cancel()
         dismissAfterPick?.cancel()
+        captions?.cancelSelection()
+        desktop = owner
+        menuProfile = activeProfile()
         // Only remember a tab name. Track identity and language preference
         // belong to TrackAutoSelector and remain scoped to the current show.
-        if next.kind == "tracks", defaults != nil, let profile = Settings.shared.activeProfileID {
+        if next.kind == "tracks", defaults != nil, let profile = menuProfile {
             let key = "fastio.player.trackTab.\(profile.uuidString)"
             if preferenceKey != key {
                 preferenceKey = key
@@ -107,16 +197,18 @@ final class PlayerMenuModel: ObservableObject {
                 lastPicks = [:]
             }
         }
-        let initial = next.kind == "tracks" ? preferredTab : PlayerMenuTab(rawValue: next.kind) ?? .sub
+        let requested = next.requestedTab.flatMap(PlayerMenuTab.init(rawValue:))
+        let direct = requested == .audio || requested == .sub ? requested : nil
+        let initial = next.kind == "tracks" ? (direct ?? preferredTab) : PlayerMenuTab(rawValue: next.kind) ?? .sub
         if tab != initial { tab = initial }
+        desktop?.menuAction = menuAction
         if showsAllTracks { showsAllTracks = false }
-        if expanded { expanded = false }
-        if contentVisible { contentVisible = false }
         payload = next
+        guard !replacing else { return }
         // One frame later, so the shape is first drawn on the button and
         // the spring has somewhere to grow from.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(16))
+        entrance = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
             guard let self, self.payload?.session == next.session, self.closedSession != next.session else { return }
             withAnimation(self.menuAnimation) { self.expanded = true }
             withAnimation(.easeOut(duration: 0.18)) { self.contentVisible = true }
@@ -126,9 +218,12 @@ final class PlayerMenuModel: ObservableObject {
     /// Collapse back into the button, then go away.
     func close(notify: Bool = true) {
         guard let session = payload?.session, closedSession != session else { return }
+        entrance?.cancel()
+        entrance = nil
         dismissAfterPick?.cancel()
         captions?.cancelSelection()
         closedSession = session
+        desktop?.menuAction = nil
         if notify { setProperty("user-data/fastio-menu-closed", String(Int(session))) }
         withAnimation(.easeIn(duration: 0.08)) { contentVisible = false }
         withAnimation(menuAnimation) {
@@ -139,8 +234,24 @@ final class PlayerMenuModel: ObservableObject {
         }
     }
 
+    /// Only switch between the three menu buttons. An outside click anywhere
+    /// else dismisses the menu without accidentally activating playback.
+    func tapOutside(at point: CGPoint) {
+        guard isPresented else { return }
+        let buttons: [NuvioPlayerAction] = [.audio, .subtitles, .speed]
+        guard let desktop, desktop.current,
+              let action = buttons.first(where: { desktop.hitAreas[$0]?.contains(point) == true }),
+              action != menuAction else { close(); return }
+        if action == .speed || tab == .speed {
+            desktop.press(action)
+        } else {
+            switchTab(action == .audio ? .audio : .sub)
+        }
+    }
+
     func switchTab(_ next: PlayerMenuTab) {
-        guard let current = payload, current.session != closedSession,
+        guard let current = activePayload,
+              current.kind != "speed", next != .speed,
               next != .secondary || current.secondaryID != nil,
               tab != next || showsAllTracks else { return }
         dismissAfterPick?.cancel()
@@ -151,13 +262,13 @@ final class PlayerMenuModel: ObservableObject {
         }
         withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : menuAnimation) {
             if tab != next { tab = next }
+            desktop?.menuAction = menuAction
             if showsAllTracks { showsAllTracks = false }
         }
     }
 
     func showAllTracks(_ all: Bool) {
-        guard let current = payload, current.session != closedSession,
-              showsAllTracks != all, tab == .audio || tab == .sub else { return }
+        guard activePayload != nil, showsAllTracks != all, tab == .audio || tab == .sub else { return }
         dismissAfterPick?.cancel()
         withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : menuAnimation) {
             showsAllTracks = all
@@ -168,7 +279,8 @@ final class PlayerMenuModel: ObservableObject {
 
     /// Pick a track or speed; the check moves first, then the menu folds away.
     func select(_ entry: PlayerMenuPayload.Entry) {
-        guard let id = entry.id, var current = payload, current.session != closedSession else { return }
+        guard let id = entry.id, var current = activePayload,
+              entries.contains(where: { $0.id == id && $0.name == entry.name }) else { return }
         dismissAfterPick?.cancel()
         if tab == .sub, captions?.handle(id) == true { return }
         captions?.cancelSelection()
@@ -206,26 +318,81 @@ final class PlayerMenuModel: ObservableObject {
     }
 
     func setScale(_ scale: Double) {
-        guard let current = payload, current.session != closedSession, scale != current.scale, scale.isFinite else { return }
-        setProperty("sub-scale", String(format: "%.2f", scale))
+        guard let current = activePayload, tab == .sub, (0.5...2).contains(scale), scale != current.scale else { return }
+        dismissAfterPick?.cancel()
+        setProperty("sub-scale", String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), scale))
         payload?.scale = scale
     }
 
     func setBoxed(_ boxed: Bool) {
-        guard let current = payload, current.session != closedSession, boxed != current.boxed else { return }
+        guard let current = activePayload, tab == .sub, boxed != current.boxed else { return }
+        dismissAfterPick?.cancel()
         setProperty("sub-border-style", boxed ? "background-box" : "outline-and-shadow")
         if boxed {
             // A box needs a visible background; use the saved opacity if any.
-            let saved = Settings.shared.playback.subtitleStyle.backgroundOpacity
+            let saved = subtitleStyle.backgroundOpacity
             let alpha = Int((min(1, max(0.35, saved > 0.05 ? saved : 0.7)) * 255).rounded())
             setProperty("sub-back-color", String(format: "#%02X000000", alpha))
         }
         payload?.boxed = boxed
     }
 
+    private var subtitleStyle: SubtitleStyle {
+        let value = playback()
+        return payload?.usesASS == true ? value.effectiveASSStyle : value.subtitleStyle
+    }
+
+    var supportsOutline: Bool {
+        tab == .sub && menuProfile != nil && menuProfile == activeProfile()
+            && (payload?.usesASS != true || subtitleStyle.customizeASS)
+    }
+
+    var canEditOutline: Bool { activePayload != nil && supportsOutline }
+
+    var outlineEnabled: Bool { subtitleStyle.outlineEnabled }
+    var outlineWidth: Double { PlayerSubtitleOutline.width(subtitleStyle.outlineWidth) }
+
+    func setOutlineEnabled(_ enabled: Bool) { editOutline(enabled: enabled) }
+    func setOutlineWidth(_ value: Double) { editOutline(width: value) }
+
+    func nudgeOutlineWidth(_ delta: Double) {
+        guard delta.isFinite, delta != 0 else { return }
+        setOutlineWidth(outlineWidth + delta)
+    }
+
+    private func editOutline(width: Double? = nil, enabled: Bool? = nil) {
+        guard canEditOutline, let current = payload,
+              let updated = PlayerSubtitleOutline.applying(to: playback(), ass: current.usesASS,
+                                                           width: width, enabled: enabled) else { return }
+        dismissAfterPick?.cancel()
+        objectWillChange.send()
+        savePlayback(updated)
+        // ASS re-applies its entire profile immediately. Carry the live scale
+        // and timing even when a preceding edit has not reached the store.
+        if let player = desktop?.player {
+            var live = updated
+            if current.usesASS {
+                live.assSubtitleStyle?.fontSize = Int((min(2, max(0.5, current.scale)) * 100).rounded())
+                live.assSubtitleStyle?.delaySeconds = current.delay
+            }
+            player.scriptMessage("fastio-sub-profiles", SubtitleRendering.profiles(live))
+        }
+        let style = current.usesASS ? updated.effectiveASSStyle : updated.subtitleStyle
+        let shadow = SubtitleRendering.shadow(for: style)
+        let size = shadow?.outlineSize ?? (style.outlineEnabled ? style.outlineWidth : 0)
+        setProperty("sub-border-size", String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"),
+                                             PlayerSubtitleOutline.width(size)))
+        // A softened drop shadow uses a transparent guard when width is zero.
+        if let shadow {
+            setProperty("sub-border-color", shadow.outlineColor)
+            setProperty("sub-back-color", shadow.color)
+        }
+    }
+
     func setStereoDownmix(_ enabled: Bool) {
-        guard let current = payload, current.session != closedSession, tab == .audio,
+        guard let current = activePayload, tab == .audio,
               current.stereoDownmix != enabled else { return }
+        dismissAfterPick?.cancel()
         if enabled { previousChannels = current.audioChannels }
         let next = enabled ? FastioAudioLayout.stereo.allowedLayouts : previousChannels ?? "auto-safe"
         setProperty("audio-channels", next)
@@ -233,7 +400,8 @@ final class PlayerMenuModel: ObservableObject {
     }
 
     func nudgeDelay(_ step: Double) {
-        guard let current = payload, current.session != closedSession, step.isFinite, tab != .speed else { return }
+        guard let current = activePayload, step.isFinite, tab != .speed else { return }
+        dismissAfterPick?.cancel()
         if tab == .audio {
             let next = (max(-5, min(5, (current.audioDelay ?? 0) + step)) * 1000).rounded() / 1000
             guard next != (current.audioDelay ?? 0) else { return }
@@ -254,10 +422,11 @@ final class PlayerMenuModel: ObservableObject {
     }
 
     func setSecondaryPosition(_ percent: Double) {
-        guard let current = payload, current.session != closedSession, tab == .secondary,
+        guard let current = activePayload, tab == .secondary,
               current.secondaryPosition != nil, current.secondaryID != "no", percent.isFinite else { return }
         let next = min(100, max(0, percent)).rounded()
         guard next != current.secondaryPosition else { return }
+        dismissAfterPick?.cancel()
         setProperty("secondary-sub-pos", String(Int(next)))
         payload?.secondaryPosition = next
     }

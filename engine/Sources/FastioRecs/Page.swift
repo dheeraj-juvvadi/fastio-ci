@@ -88,6 +88,7 @@ extension Recommender {
         let future = presentation.filter { row in row.title.release.map { (0...115).contains(days($0, since: now)) } ?? false }
         let continueWatching = index.taste.items.values.filter {
             $0.started && $0.fraction > 0.04 && $0.fraction < 0.9 && !$0.rejected && !$0.snoozed &&
+                !snapshot.controls.mutes($0.title) &&
                 index.aversion($0.title) < FeatureIndex.aversionLimit
         }.sorted { ($0.activity ?? .distantPast, $0.title.id) > ($1.activity ?? .distantPast, $1.title.id) }
         var rows = [Page.Row]()
@@ -191,7 +192,7 @@ extension Recommender {
                         priority: 0.98 + min(0.18, affinity * 0.20), subject: credit.key)
             }
         }
-        if let last = index.taste.lastFinished {
+        if let last = index.taste.lastFinished, !snapshot.controls.mutes(last) {
             let adjacent = Set(snapshot.communities.filter { $0.anchor == last.id && ($0.observed.map { $0 <= now } ?? true) }.flatMap(\.titles))
             propose("after", "After \(last.name)", live.filter {
                 adjacent.contains($0.title.id) || contentSimilarity(last, $0.title) >= 0.38
@@ -205,6 +206,7 @@ extension Recommender {
         }
         for item in index.taste.items.values.sorted(by: { $0.title.id < $1.title.id }) where item.title.id.kind == .tv {
             guard let watched = item.season, let upcoming = item.title.nextSeason, watched < upcoming,
+                  !snapshot.controls.mutes(item.title), !item.rejected, !item.snoozed,
                   item.score > 0.2, item.comfort > 0.30, index.aversion(item.title) < FeatureIndex.aversionLimit,
                   item.title.nextEpisode.map({ abs(days(now, since: $0)) <= 90 }) == true else { continue }
             if rows.count < 3 {

@@ -66,30 +66,6 @@ private struct CrossGlyph: Shape {
     }
 }
 
-/// Press feedback: 0.96 on a stiff spring, back on release.
-private struct DeletePressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .contentShape(Rectangle())
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-            .animation(.interpolatingSpring(mass: 0.5, stiffness: 520, damping: 18), value: configuration.isPressed)
-    }
-}
-
-/// Timings from the original, on its curve cubic-bezier(0.32, 0.72, 0, 1).
-private enum DeleteTiming {
-    static func ease(_ duration: Double) -> Animation { .timingCurve(0.32, 0.72, 0, 1, duration: duration) }
-    static let width = ease(0.62)
-    static let walls = ease(0.56)
-    static let lid = Animation.timingCurve(0.34, 1.1, 0.64, 1, duration: 0.6)
-    static let panelIn = ease(0.44).delay(0.14)
-    static let panelOut = ease(0.3)
-    static let swap = ease(0.22)
-    static let settle = ease(0.45)
-}
-
 /// One round button in the confirm / keep tray.
 private struct TrayCircle<Glyph: Shape>: View {
     let label: String
@@ -107,9 +83,9 @@ private struct TrayCircle<Glyph: Shape>: View {
                 .frame(width: diameter, height: diameter)
                 .background(hovered ? Theme.ink.opacity(0.16) : Theme.fill2, in: Circle())
                 .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                .animation(.easeOut(duration: 0.15), value: hovered)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(DeletePressStyle())
+        .buttonStyle(FPressStyle())
         .onHover { hovered = $0 }
         .help(label)
         .accessibilityLabel(label)
@@ -117,8 +93,7 @@ private struct TrayCircle<Glyph: Shape>: View {
 }
 
 /// A bin that opens a small confirm / keep tray in place of a dialog. The lid
-/// lifts and the tray slides out beside it; confirming draws a check, keeping
-/// gives the bin a small nod. Escape keeps.
+/// lifts and the tray opens beside it. Confirming draws a check. Escape keeps.
 struct DeleteButton: View {
     /// What deleting does, for the tooltip and VoiceOver: "Delete Dune".
     let label: String
@@ -126,10 +101,9 @@ struct DeleteButton: View {
     let onConfirm: () -> Void
     var onCancel: () -> Void = {}
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
     @State private var open = false
     @State private var status: Status = .idle
-    @State private var settle: CGFloat = 1
     @State private var drawn: CGFloat = 0
     @State private var reset: Task<Void, Never>?
 
@@ -142,23 +116,19 @@ struct DeleteButton: View {
     private var icon: CGFloat { (size * 0.5).rounded() }
     private var stroke: StrokeStyle { StrokeStyle(lineWidth: size / 20, lineCap: .round, lineJoin: .round) }
 
-    private func timed(_ animation: Animation) -> Animation? { reduceMotion ? nil : animation }
-
     var body: some View {
         HStack(spacing: 0) {
             trigger
             if open {
-                trayView.transition(.asymmetric(
-                    insertion: .opacity.combined(with: .offset(x: -6)).animation(timed(DeleteTiming.panelIn)),
-                    removal: .opacity.combined(with: .offset(x: -6)).animation(timed(DeleteTiming.panelOut))
-                ))
+                trayView.transition(motion.allowsMotion ? .opacity : .identity)
             }
         }
         .frame(width: open ? size + tray : size, height: size, alignment: .leading)
         .clipShape(Capsule())
         .contentShape(Capsule())
         .fGlass(Capsule())   // same glass as the Droplets it sits beside
-        .animation(timed(DeleteTiming.width), value: open)
+        .animation(motion.movement(Motion.snap), value: open)
+        .onDisappear { reset?.cancel(); status = .idle; open = false }
         .onKeyPress(.escape) {
             guard open else { return .ignored }
             resolve(.kept)
@@ -169,7 +139,12 @@ struct DeleteButton: View {
 
     private var trigger: some View {
         Button {
-            if open { resolve(.kept) } else { status = .idle; open = true }
+            if open { resolve(.kept) }
+            else {
+                reset?.cancel()
+                status = .idle
+                open = true
+            }
         } label: {
             ZStack {
                 if status == .deleted {
@@ -177,30 +152,29 @@ struct DeleteButton: View {
                         .trim(from: 0, to: drawn)
                         .stroke(Theme.lamp, style: StrokeStyle(lineWidth: size / 16, lineCap: .round, lineJoin: .round))
                         .frame(width: icon, height: icon)
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        .transition(.opacity)
                         .onAppear {
                             drawn = 0
-                            withAnimation(timed(DeleteTiming.settle)) { drawn = 1 }
+                            withAnimation(motion.movement(Motion.snap)) { drawn = 1 }
                         }
                 } else {
                     ZStack {
-                        BinBody(wallTop: open ? 13.5 : 6)
+                        BinBody(wallTop: open && motion.allowsMotion ? 13.5 : 6)
                             .stroke(style: stroke)
-                            .animation(timed(DeleteTiming.walls), value: open)
                         BinLid()
                             .stroke(style: stroke)
-                            .rotationEffect(.degrees(open ? -35 : 0), anchor: UnitPoint(x: 3.0 / 24, y: 6.0 / 24))
-                            .animation(timed(DeleteTiming.lid), value: open)
+                            .rotationEffect(.degrees(open && motion.allowsMotion ? -35 : 0),
+                                            anchor: UnitPoint(x: 3.0 / 24, y: 6.0 / 24))
                     }
                     .frame(width: icon, height: icon)
-                    .scaleEffect(settle)
                     .transition(.opacity)
                 }
             }
             .frame(width: size, height: size)
-            .animation(timed(DeleteTiming.swap), value: status)
+            .contentShape(Rectangle())
+            .animation(motion.fade(0.09), value: status)
         }
-        .buttonStyle(DeletePressStyle())
+        .buttonStyle(FPressStyle())
         .foregroundStyle(Theme.ink2)
         .help(label)
         .accessibilityLabel(label)
@@ -217,7 +191,7 @@ struct DeleteButton: View {
             }
         }
         .frame(width: tray, height: size)
-        .background(Color.black.opacity(0.3), in: Capsule())
+        .background(motion.opaqueSurfaces ? Theme.surface : Color.black.opacity(0.3), in: Capsule())
     }
 
     private func resolve(_ next: Status) {
@@ -227,11 +201,6 @@ struct DeleteButton: View {
         if next == .deleted {
             onConfirm()
         } else {
-            if !reduceMotion {
-                withAnimation(DeleteTiming.ease(0.2)) { settle = 0.86 } completion: {
-                    withAnimation(DeleteTiming.ease(0.25)) { settle = 1 }
-                }
-            }
             onCancel()
         }
         reset = Task { @MainActor in

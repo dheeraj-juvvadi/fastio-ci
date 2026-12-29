@@ -143,7 +143,10 @@ struct HomeForYou: View {
     let playEpisode: (MediaItem, Video) -> Void
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 26) {
+        // The lead often sits just below the first viewport. Prepare it
+        // alongside Keep watching instead of mounting its artwork in the
+        // first few pixels of a wheel gesture. Long lists stay lazy.
+        VStack(alignment: .leading, spacing: 26) {
             VStack(alignment: .leading, spacing: 12) {
                 RowHeader(title: "For You", action: nil) { EmptyView() }
                     .padding(.horizontal, padding)
@@ -160,19 +163,25 @@ struct HomeForYou: View {
                     spotlightRow
                         .environment(\.horizontalBrowseMemory, positions[HomeSpotlightLayout.rowID])
                         .id(HomeSpotlightLayout.rowID)
+                        .background(HomeShelfMarker(id: HomeSpotlightLayout.rowID))
                 }
             }
-            ForEach(page.rows, id: \.id) { row in
-                HomeCatalogRowSection(title: row.label, items: row.cards.map(\.mediaItem),
-                                      sectionPadding: padding, onOpenDetails: open, onPlay: play,
-                                      rowFocus: focus, rowID: "for-you/" + row.id, recommendations: row.cards)
-                    .environment(\.horizontalBrowseMemory, positions[row.id])
-                    .id("for-you/" + row.id)
-            }
-            if let premium = page.premium {
-                PremiumHomePick(card: premium, open: open, play: play)
-                    .padding(.horizontal, padding)
-                    .id(premium.id)
+            if !page.rows.isEmpty || page.premium != nil {
+                VStack(alignment: .leading, spacing: 26) {
+                    ForEach(page.rows, id: \.id) { row in
+                        HomeCatalogRowSection(title: row.label, items: row.cards.map(\.mediaItem),
+                                              sectionPadding: padding, onOpenDetails: open, onPlay: play,
+                                              rowFocus: focus, rowID: "for-you/" + row.id, recommendations: row.cards)
+                            .environment(\.horizontalBrowseMemory, positions[row.id])
+                            .id("for-you/" + row.id)
+                            .background(HomeShelfMarker(id: "for-you/" + row.id))
+                    }
+                    if let premium = page.premium {
+                        PremiumHomePick(card: premium, open: open, play: play)
+                            .padding(.horizontal, padding)
+                            .id(premium.id)
+                    }
+                }
             }
         }
     }
@@ -253,7 +262,7 @@ private struct ForYouFeature: View {
             .onChange(of: active) { _, active in
                 interaction.activity(active, item: item, card: card, row: row, slot: 0)
             }
-            .onHover { if active { interaction.hover($0, item: item) } }
+            .onHomeHover { if active { interaction.hover($0, item: item) } }
             .focusable()
             .onKeyPress(.return) { select(item, action: open); return .handled }
             .onKeyPress(.space) { select(item, action: play); return .handled }
@@ -271,12 +280,13 @@ private struct ForYouFeature: View {
 
 struct ForYouFeedbackMenu: View {
     let feedback: (Feedback) -> Void
+    static let options: [(String, Feedback)] = [
+        ("More like this", .moreLikeThis), ("Not now", .notNow),
+        ("Not for me", .notForMe), ("Already seen", .alreadySeen)
+    ]
 
     var body: some View {
-        Button("More like this") { feedback(.moreLikeThis) }
-        Button("Not now") { feedback(.notNow) }
-        Button("Not for me") { feedback(.notForMe) }
-        Button("Already seen") { feedback(.alreadySeen) }
+        ForEach(Self.options, id: \.1) { label, value in Button(label) { feedback(value) } }
     }
 }
 

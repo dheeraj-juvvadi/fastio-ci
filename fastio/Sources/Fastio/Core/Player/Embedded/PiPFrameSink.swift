@@ -1,4 +1,5 @@
 import AVFoundation
+import CMPV
 import CoreMedia
 import CoreVideo
 import OpenGL
@@ -143,6 +144,17 @@ final class SampleBufferFrameSink: @unchecked Sendable {
     }
 
     let displayLayer = AVSampleBufferDisplayLayer()
+    // Set by the host before attaching the render context. PiP has no
+    // separate layer for subtitles and continues to use the GL compositor.
+    private(set) var windowSurface: WindowVideoSurface?
+
+    @MainActor func installWindowOverlay(in parent: CALayer) {
+        let surface = WindowVideoSurface()
+        surface.overlay.frame = parent.bounds
+        parent.addSublayer(surface.overlay)
+        windowSurface = surface
+    }
+
     private let lock = NSLock()
     private var state: State
     private var pool: Pool?
@@ -184,9 +196,10 @@ final class SampleBufferFrameSink: @unchecked Sendable {
 
     /// Busy is transient and always precedes drawing. A late failure can
     /// still follow a successful GL pass, so callers track whether draw ran.
-    func renderStatus(cgl: CGLContextObj, draw: (_ fbo: GLuint, _ width: Int, _ height: Int) -> Void) -> Result {
+    func renderStatus(cgl: CGLContextObj, windowContext: OpaquePointer? = nil,
+                      draw: (_ fbo: GLuint, _ width: Int, _ height: Int) -> Void) -> Result {
         guard let size = lock.withLock({ state.size }) else { return .unavailable }
-        let result = submit(cgl: cgl, size: size, draw: draw)
+        let result = submit(cgl: cgl, size: size, windowContext: windowContext, draw: draw)
         lock.withLock { state.record(result) }
         return result
     }
@@ -196,19 +209,38 @@ final class SampleBufferFrameSink: @unchecked Sendable {
         return ready ? nil : .busy
     }
 
-    private func submit(cgl: CGLContextObj, size: Size, draw: (GLuint, Int, Int) -> Void) -> Result {
+    private func submit(cgl: CGLContextObj, size: Size, windowContext: OpaquePointer?,
+                        draw: (GLuint, Int, Int) -> Void) -> Result {
         guard CGLGetCurrentContext() == cgl, cacheContext == nil || cacheContext == cgl else { return .unavailable }
         let renderer = displayLayer.sampleBufferRenderer
-        if let reason = Self.refusal(failed: renderer.status == .failed, ready: renderer.isReadyForMoreMediaData) {
+        // A native read waits on mpv's presentation clock without allocating
+        // a new surface. A frame notification can arrive before the previous
+        // frame leaves the display queue, especially at 60 fps. Check actual
+        // capacity at its deadline, not at the early notification.
+        let native = windowContext != nil && windowSurface?.isPresenting == true
+        if let reason = Self.refusal(failed: renderer.status == .failed, ready: native || renderer.isReadyForMoreMediaData) {
             if reason == .unavailable { renderer.flush() }
             return reason
         }
+        if let windowContext, let windowSurface,
+           let frame = windowSurface.read(windowContext, size: size),
+           let sample = makeSample(frame.pixelBuffer) {
+            defer { mpv_render_context_report_swap(windowContext) }
+            guard renderer.isReadyForMoreMediaData else { return .busy }
+            renderer.enqueue(sample)
+            guard renderer.status != .failed else { return .unavailable }
+            windowSurface.presented(frame)
+            if pool != nil { releasePool() }
+            return .enqueued
+        }
+        if native && !renderer.isReadyForMoreMediaData { return .busy }
         guard prepare(cgl: cgl, size: size), let pool, let cache else { return .unavailable }
         return pool.withBuffer { buffer in
             let rendered = renderBuffer(buffer, size: size, cache: cache, draw: draw)
             CVOpenGLTextureCacheFlush(cache, 0)
             guard rendered, let sample = makeSample(buffer) else { return .unavailable }
             renderer.enqueue(sample)
+            windowSurface?.clear()
             return renderer.status == .failed ? .unavailable : .enqueued
         }
     }
@@ -249,6 +281,7 @@ final class SampleBufferFrameSink: @unchecked Sendable {
     /// name in another context, even if a later renderer uses the same name.
     func teardown(cgl: CGLContextObj?) {
         guard lock.withLock({ state.retire() }) else { return }
+        windowSurface?.clear()
         if let cgl, cacheContext == cgl, CGLGetCurrentContext() == cgl {
             if fbo != 0 { glDeleteFramebuffers(1, &fbo) }
             if let cache { CVOpenGLTextureCacheFlush(cache, 0) }

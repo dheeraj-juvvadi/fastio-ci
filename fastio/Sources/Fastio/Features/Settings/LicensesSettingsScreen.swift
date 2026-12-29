@@ -11,7 +11,7 @@ struct LicensesSettingsScreen: View {
 
     private let entries: [(String, String)] = [
         ("Nuvio Engine", "GPL-3.0-or-later — torrent streaming; full engine and dependency notices are bundled in Resources/NuvioEngineLicenses."),
-        ("Nuvio", "GPL-3.0 — upstream Compose app this port follows"),
+        ("Nuvio Desktop 0.1.44-beta", "GPL-3.0. Nuvio Desktop contributors. SwiftUI adaptation by Fastio contributors, 21 December 2026. Controller feedback credits NuvioDeck."),
         ("mpv / libplacebo", "GPL-2.0+ / LGPL-2.1+ — playback and tone mapping"),
         ("FFmpeg", "LGPL-2.1+ — demuxing and software decode"),
         ("JetBrains Sans", "SIL Open Font License 1.1"),

@@ -138,6 +138,15 @@ extension DataPipeline {
 public struct SegmentClassification: Codable, Sendable {
     public let kind: SegmentKind
     public let confidence: Double
+
+    /// An exact tie is ambiguous. Dictionary iteration order must never
+    /// decide whether a skip teaches dislike of dialogue or of music.
+    static func strongest(_ scores: [Self]) -> Self? {
+        let valid = scores.filter { $0.confidence.isFinite && (0.6...1).contains($0.confidence) }
+        guard let best = valid.max(by: { $0.confidence < $1.confidence }),
+              !valid.contains(where: { $0.kind != best.kind && $0.confidence == best.confidence }) else { return nil }
+        return best
+    }
 }
 
 public struct AudioSegmentClassifier: Sendable {
@@ -192,7 +201,7 @@ private final class SoundObserver: NSObject, SNResultsObserving, Sendable {
             let scores = value.results.map { (kind, sample) in
                 SegmentClassification(kind: kind, confidence: sample.0 / Double(max(1, value.windows)))
             }
-            return scores.filter { $0.confidence >= 0.60 }.max { $0.confidence < $1.confidence }
+            return SegmentClassification.strongest(scores)
         }
     }
 }

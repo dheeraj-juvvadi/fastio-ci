@@ -8,13 +8,17 @@ import CoreImage
 struct VisibleArtworkRevision: DynamicProperty {
     @Environment(\.screenIsActive) private var active
     @Environment(\.artworkIsVisible) private var selected
+    @Environment(\.artworkPhase) private var phase
 
     init() {}
 
     @MainActor var wrappedValue: UInt64? {
         let visibility = ArtworkVisibility.shared
+        // Keep the request identity of a painted, temporarily covered pane.
+        // DirectArtworkRequest.isCurrent still suspends actual image work.
         guard ArtworkRetention.permitsView(tab: selected, screenActive: active,
-                                           suspended: visibility.suspended, offscreenHost: visibility.offscreenHost)
+                                           suspended: phase.map { $0 == .released } ?? visibility.suspended,
+                                           offscreenHost: visibility.offscreenHost)
         else { return nil }
         return visibility.profileRevision
     }
@@ -73,7 +77,7 @@ struct ArtBackdrop<Content: View>: View {
     @VisibleArtworkRevision private var revision
     @Environment(\.displayScale) private var displayScale
     @Environment(\.railWidth) private var railWidth
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
     @State private var shown: LoadedArt?
 
     struct LoadedArt: Identifiable {
@@ -100,22 +104,25 @@ struct ArtBackdrop<Content: View>: View {
             let request = DirectArtworkRequest(url, revision: revision, diskOnly: diskOnly)
             let visible = shown?.request.canDissolve(into: request) == true ? shown : nil
             ZStack(alignment: .topLeading) {
-                if showsArtwork, let shown = visible {
-                    ArtImage(image: shown.image, scale: displayScale,
-                             width: geometry.size.width + railWidth, height: heroHeight)
-                        .id(shown.id)
-                        .transition(.opacity)
-                        .mask {
-                            // Same gradient either way, so it eases with the panel.
-                            LinearGradient(stops: [
-                                .init(color: .black, location: 0), .init(color: .black, location: 0.74),
-                                .init(color: .black.opacity(trailingInset > 0 ? 0 : 1), location: 1)],
-                                startPoint: .leading, endPoint: .trailing)
-                        }
-                        // A transform, never a resize: the picture is not laid out again.
-                        .offset(x: -railWidth - trailingInset * 0.5)
-                        .animation(Motion.animation(.spring(response: 0.3, dampingFraction: 1), reduceMotion: reduceMotion),
-                                   value: trailingInset)
+                ZStack(alignment: .topLeading) {
+                    if showsArtwork, let shown = visible {
+                        ArtImage(image: shown.image, scale: displayScale,
+                                 width: geometry.size.width + railWidth, height: heroHeight)
+                            .id(shown.id)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(visible == nil ? nil : motion.fade(0.18), value: visible?.id)
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: .black, location: 0), .init(color: .black, location: 0.74),
+                        .init(color: .black.opacity(trailingInset > 0 ? 0 : 1), location: 1)],
+                        startPoint: .leading, endPoint: .trailing)
+                }
+                .offset(x: motion.backdropOffset(rail: railWidth, panel: trailingInset))
+                .animation(nil, value: trailingInset)
+                .allowsHitTesting(false)
+                if showsArtwork, visible != nil {
                     // The picture's own shade moves with it; the copy does not.
                     LinearGradient(stops: [.init(color: .black.opacity(0.62), location: 0), .init(color: .black.opacity(0.5), location: 0.55),
                                            .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing)
@@ -124,7 +131,7 @@ struct ArtBackdrop<Content: View>: View {
                                                startPoint: .top, endPoint: .bottom) }
                         .offset(x: -railWidth)
                         .opacity(trailingInset > 0 ? 1 : 0)
-                        .animation(Motion.animation(.easeOut(duration: 0.2), reduceMotion: reduceMotion), value: trailingInset > 0)
+                        .animation(motion.fade(0.12), value: trailingInset > 0)
                         .allowsHitTesting(false)
                 }
                 content
@@ -154,9 +161,7 @@ struct ArtBackdrop<Content: View>: View {
                 }
                 guard request.profileIsVisible else { return }
                 guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: reduceMotion ? 0.2 : (shown == nil ? 0.3 : 0.7))) {
-                    shown = box.map { LoadedArt(request: request, image: $0.image, ambient: ambient) }
-                }
+                shown = box.map { LoadedArt(request: request, image: $0.image, ambient: ambient) }
             }
         }
         .onDisappear(perform: release)
@@ -192,31 +197,30 @@ extension ArtBackdrop where Content == EmptyView {
     }
 }
 
-/// The artwork with the scrims the copy needs. It arrives very slightly large
-/// and settles, and drifts slower than the page while scrolling.
+/// The scroll transform follows the viewport directly. Static artwork has
+/// no entrance zoom or ongoing geometry work when motion is disabled.
 struct ArtImage: View {
     let image: CGImage
     let scale: CGFloat
     let width: CGFloat
     let height: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var settled = false
+    @Environment(\.motionPolicy) private var motion
 
     var body: some View {
-        let parallax = reduceMotion ? 0 : 0.18
+        let parallax = motion.allowsMotion
+        let strong = motion.opaqueSurfaces
         Image(decorative: image, scale: scale)
             .resizable()
             .scaledToFill()
             .frame(width: width, height: height, alignment: .top)
-            .scaleEffect(settled || reduceMotion ? 1 : 1.045, anchor: UnitPoint(x: 0.6, y: 0.3))
             .clipped()
             .overlay {
                 // Copy column: enough shade for text over the brightest art,
                 // gone by the middle so the picture keeps its colour.
                 LinearGradient(
-                    stops: [.init(color: .black.opacity(0.66), location: 0),
-                            .init(color: .black.opacity(0.54), location: 0.22),
-                            .init(color: .black.opacity(0.22), location: 0.46),
+                    stops: [.init(color: .black.opacity(strong ? 0.94 : 0.66), location: 0),
+                            .init(color: .black.opacity(strong ? 0.82 : 0.54), location: 0.22),
+                            .init(color: .black.opacity(strong ? 0.5 : 0.22), location: 0.46),
                             .init(color: .clear, location: 0.66)],
                     startPoint: .leading, endPoint: .trailing)
             }
@@ -238,12 +242,11 @@ struct ArtImage: View {
                     startPoint: .top, endPoint: .bottom)
             }
             .visualEffect { content, proxy in
-                let scrolled = max(0, -proxy.frame(in: .scrollView(axis: .vertical)).minY)
-                return content.offset(y: scrolled * parallax)
+                let scrolled = parallax ? max(0, -proxy.frame(in: .scrollView(axis: .vertical)).minY) : 0
+                return content.offset(y: scrolled * 0.18)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            .onAppear { withAnimation(.easeOut(duration: 1.6)) { settled = true } }
     }
 }
 
@@ -269,14 +272,12 @@ struct AmbientArtKey: PreferenceKey {
 
 struct PageWash: View {
     let art: AmbientArt?
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.motionPolicy) private var motion
 
     var body: some View {
         ZStack {
             Theme.canvas
-            if let art, !reduceTransparency, contrast != .increased {
+            if let art, !motion.opaqueSurfaces {
                 GeometryReader { proxy in
                     Image(decorative: art.image, scale: 1)
                         .resizable()
@@ -295,7 +296,7 @@ struct PageWash: View {
                                startPoint: .top, endPoint: .bottom)
             }
         }
-        .animation(.easeInOut(duration: reduceMotion ? 0.2 : 0.9), value: art)
+        .animation(motion.opaqueSurfaces || art == nil ? nil : motion.fade(0.18), value: art)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 public enum DockIconStyle: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -13,16 +14,51 @@ public enum DockIconStyle: String, CaseIterable, Codable, Identifiable, Sendable
         }
     }
     @MainActor func apply() {
-        if self == .standard {
-            NSApp.applicationIconImage = nil
+        // Reset to the bundled icon, even before Launch Services refreshes
+        // the icon it cached for an earlier installation.
+        if self == .standard, let url = Bundle.main.url(forResource: "Fastio", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url), icon.isValid {
+            NSApp.applicationIconImage = icon
             return
         }
+        if let image = raster(pixels: 1024) {
+            NSApp.applicationIconImage = NSImage(cgImage: image, size: NSSize(width: 512, height: 512))
+        }
+    }
+
+    /// Installed apps use Fastio.icns. The iconset exporter and unbundled builds
+    /// sample the original PNG once per size, never a previously scaled image.
+    @MainActor func raster(pixels: Int) -> CGImage? {
+        guard pixels > 0, pixels <= 1024 else { return nil }
+        let plate = RoundedRectangle(cornerRadius: 100, style: .continuous)
         let tile = ZStack {
-            RoundedRectangle(cornerRadius: 100, style: .continuous)
-                .fill(LinearGradient(colors: background, startPoint: .topLeading, endPoint: .bottomTrailing))
-                .padding(20)
-            FastioMark(size: 310)
+            if self == .standard, let artwork = Self.ember(pixels: pixels) {
+                // The master has slight transparency inside the tile. Finder
+                // otherwise scales it down and adds a second plate behind it.
+                Image(decorative: artwork, scale: 1)
+                    .resizable()
+                    .background(Color.black)
+                    .mask { plate.padding(20) }
+            } else {
+                plate.fill(LinearGradient(colors: background, startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .padding(20)
+                EmberGlyph()
+                    .fill(Theme.ink)
+                    .frame(width: 352, height: 352)
+            }
         }.frame(width: 512, height: 512)
-        NSApp.applicationIconImage = ImageRenderer(content: tile).nsImage
+        let renderer = ImageRenderer(content: tile)
+        renderer.scale = CGFloat(pixels) / 512
+        return renderer.cgImage
+    }
+
+    private static func ember(pixels: Int) -> CGImage? {
+        guard let url = Bundle.module.url(forResource: "fastio-ember", withExtension: "png"),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixels
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

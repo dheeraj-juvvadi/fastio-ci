@@ -8,6 +8,8 @@
 
 mod diag;
 mod cache;
+#[cfg(target_os = "macos")]
+mod media_pages;
 mod color;
 mod control;
 mod daemon;

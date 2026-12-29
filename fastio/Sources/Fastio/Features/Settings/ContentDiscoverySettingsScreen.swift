@@ -2,11 +2,6 @@ import SwiftUI
 
 // MARK: - Content & Discovery (source settings/ContentDiscoverySettingsPage.kt)
 //
-// Source sections: SEARCH (recent searches toggle), SOURCES (Addons, Media
-// Servers, Plugins). Addons is implemented; media servers and plugins have no
-// macOS counterpart in this build and are shown disabled rather than hidden,
-// so the list still matches the source shape.
-
 struct ContentDiscoverySettingsScreen: View {
     let onBack: () -> Void
     let onOpenAddons: () -> Void
@@ -35,11 +30,11 @@ struct ContentDiscoverySettingsScreen: View {
     }
 
     private var searchSection: some View {
-        SettingsSection(title: "Search") {
+        SettingsSection(title: Theme.isNuvio ? "SEARCH" : "Search") {
             SettingsGroup {
                 SettingsSwitchRow(
-                    title: "Recent searches",
-                    subtitle: "Keep the last \(SearchHistoryStore.maxRecentSearches) searches on this device.",
+                    title: Theme.isNuvio ? "Recent Searches" : "Recent searches",
+                    subtitle: Theme.isNuvio ? "Save recent searches and show them when the search bar is focused." : "Keep the last \(SearchHistoryStore.maxRecentSearches) searches on this device.",
                     isOn: Binding(
                         get: { searchHistory.enabled },
                         set: { searchHistory.enabled = $0 }

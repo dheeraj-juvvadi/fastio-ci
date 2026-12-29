@@ -14,6 +14,8 @@ struct DecodedArtworkCache {
     private struct Entry {
         let box: CGImageBox
         var touched: ContinuousClock.Instant
+        var older: String?
+        var newer: String?
     }
 
     private struct Pool {
@@ -21,29 +23,70 @@ struct DecodedArtworkCache {
         let entryLimit: Int
         var bytes = 0
         var entries: [String: Entry] = [:]
+        private var oldest: String?
+        private var newest: String?
+
+        init(byteLimit: Int, entryLimit: Int) {
+            self.byteLimit = byteLimit
+            self.entryLimit = entryLimit
+        }
 
         mutating func lookup(_ key: String, at now: ContinuousClock.Instant) -> CGImageBox? {
-            guard let box = entries[key]?.box else { return nil }
-            entries[key]?.touched = now
-            return box
+            guard let entry = entries[key] else { return nil }
+            if newest == key {
+                entries[key]?.touched = now
+            } else {
+                unlink(entry)
+                append(key, box: entry.box, at: now)
+            }
+            return entry.box
+        }
+
+        // Link by key, so touches and evictions stay constant-time without
+        // an object per node or a retain cycle between neighboring images.
+        private mutating func unlink(_ entry: Entry) {
+            if let older = entry.older { entries[older]?.newer = entry.newer }
+            else { oldest = entry.newer }
+            if let newer = entry.newer { entries[newer]?.older = entry.older }
+            else { newest = entry.older }
+        }
+
+        private mutating func append(_ key: String, box: CGImageBox, at now: ContinuousClock.Instant) {
+            if let newest { entries[newest]?.newer = key }
+            else { oldest = key }
+            entries[key] = Entry(box: box, touched: now, older: newest, newer: nil)
+            newest = key
         }
 
         mutating func remove(_ key: String) {
-            if let old = entries.removeValue(forKey: key) { bytes -= old.box.cost }
+            guard let old = entries.removeValue(forKey: key) else { return }
+            unlink(old)
+            bytes -= old.box.cost
+        }
+
+        func hasRoom(for box: CGImageBox) -> Bool {
+            entries.count < entryLimit && box.cost <= byteLimit - bytes
         }
 
         mutating func add(_ box: CGImageBox, key: String, at now: ContinuousClock.Instant) {
             guard box.cost <= byteLimit, entryLimit > 0 else { return }
             while entries.count >= entryLimit || bytes > byteLimit - box.cost {
-                guard let oldest = entries.min(by: { $0.value.touched < $1.value.touched }) else { break }
-                remove(oldest.key)
+                guard let oldest else { break }
+                remove(oldest)
             }
             bytes += box.cost
-            entries[key] = Entry(box: box, touched: now)
+            append(key, box: box, at: now)
         }
 
         mutating func expire(before cutoff: ContinuousClock.Instant) {
-            for key in entries.compactMap({ $0.value.touched <= cutoff ? $0.key : nil }) { remove(key) }
+            while let oldest, let entry = entries[oldest], entry.touched <= cutoff { remove(oldest) }
+        }
+
+        mutating func removeAll() {
+            entries.removeAll()
+            bytes = 0
+            oldest = nil
+            newest = nil
         }
     }
 
@@ -62,11 +105,22 @@ struct DecodedArtworkCache {
         Usage(posters: posters.bytes, backdrops: backdrops.bytes, count: posters.entries.count + backdrops.entries.count)
     }
 
+    func contains(_ key: String) -> Bool {
+        posters.entries[key] != nil || backdrops.entries[key] != nil
+    }
+
     mutating func value(for key: String, at time: ContinuousClock.Instant = .now) -> CGImageBox? {
         posters.lookup(key, at: time) ?? backdrops.lookup(key, at: time)
     }
 
-    mutating func insert(_ box: CGImageBox, for key: String, at time: ContinuousClock.Instant = .now) {
+    mutating func insert(_ box: CGImageBox, for key: String, at time: ContinuousClock.Instant = .now,
+                         prefetch: Bool = false) {
+        // A nearby row can retain its own frame without evicting a visible
+        // poster or the single decoded backdrop from the shared pool.
+        if prefetch {
+            let room = box.cost <= posterThreshold ? posters.hasRoom(for: box) : backdrops.hasRoom(for: box)
+            guard room, !contains(key) else { return }
+        }
         posters.remove(key)
         backdrops.remove(key)
         if box.cost <= posterThreshold { posters.add(box, key: key, at: time) }
@@ -79,9 +133,7 @@ struct DecodedArtworkCache {
     }
 
     mutating func removeAll() {
-        posters.entries.removeAll()
-        backdrops.entries.removeAll()
-        posters.bytes = 0
-        backdrops.bytes = 0
+        posters.removeAll()
+        backdrops.removeAll()
     }
 }

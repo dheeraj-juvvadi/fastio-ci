@@ -105,6 +105,49 @@ enum AppTab: String, CaseIterable, Identifiable {
     static func tab(forShortcut number: Int) -> AppTab? {
         allCases.first { $0.shortcutNumber == number }
     }
+
+    /// Repeating the search shortcut refocuses the field even on the current
+    /// tab. The generation also survives the first mount of SearchScreen.
+    @MainActor func activate(searchFocus: SearchFocusState, select: (AppTab) -> Void) {
+        Motion.immediately {
+            select(self)
+            if self == .search { searchFocus.request() }
+        }
+    }
+}
+
+/// Keep first mount and selection in the same update. Party can be entered
+/// from Downloads, whose own return destination must survive the round trip.
+struct ShellSelection: Equatable {
+    private(set) var tab = AppTab.home
+    private(set) var visited: Set<AppTab> = [.home]
+    private(set) var partyBackTab = AppTab.settings
+
+    mutating func display(_ destination: AppTab) {
+        guard destination != tab else { return }
+        if destination == .party { partyBackTab = tab }
+        visited.insert(destination)
+        tab = destination
+    }
+
+    func returnTab(in destinations: NuvioDestinations) -> AppTab {
+        tab == .party ? partyBackTab : destinations.returnTab
+    }
+}
+
+/// Resolve the chrome and its insets together, before an immersive page
+/// can publish its first preference.
+struct ShellChrome: Equatable {
+    let visible: Bool
+    let topBar: Bool
+    let leading: CGFloat
+
+    init(tab: AppTab, nuvio: Bool, destinations: NuvioDestinations, acceptsNavigation: Bool,
+         usesTopBar: Bool, sidebarWidth: CGFloat) {
+        visible = acceptsNavigation && !destinations.hidesNavigation(on: tab, nuvio: nuvio)
+        topBar = visible && usesTopBar
+        leading = visible && !usesTopBar ? sidebarWidth : 0
+    }
 }
 
 extension View {
@@ -129,6 +172,18 @@ private final class ShellProfile: ObservableObject {
     }
 
     @Published private var selected: Selection
+    @Published private(set) var destinations = NuvioDestinations()
+
+    func expand(_ expanded: Bool, on tab: AppTab) {
+        guard destinations.expanded.contains(tab) != expanded else { return }
+        destinations.setExpanded(expanded, on: tab)
+    }
+
+    func leaving(_ previous: AppTab, for next: AppTab) {
+        guard next.isNuvioUtility, !previous.isNuvioUtility, previous != destinations.returnTab else { return }
+        destinations.leaving(previous, for: next)
+    }
+
     @Published private var artTabs: [AppTab: Bool] = [:]
     var activeProfileID: UUID? { selected.id }
     var activeProfile: Profile? { selected.profile }
@@ -161,38 +216,40 @@ struct AppShell: View {
     var snapshotRecommendations: RecsPage? = nil
     @StateObject private var settings = ShellProfile()
     @ObservedObject private var appearance = AppearanceStore.shared
-    @ObservedObject private var player = PlayerBridge.shared
     @ObservedObject private var embeddedPlayer = EmbeddedPlayerPresenter.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
     @FocusState private var avatarFocused: Bool
-    @State private var tab: AppTab = .home
+    @State private var selection = ShellSelection()
+    private var tab: AppTab { selection.tab }
     @State private var showingAccount = false
     @State private var showingProfileSwitcher = false
     @State private var managingProfiles = false
     @State private var profileDestination: ProfileDestination?
     private enum ProfileDestination { case manage, account }
-    @State private var showingPlaybackError = false
-    private struct SourceRecovery: Identifiable {
-        let identity: PlaybackIdentity
-        let position: Double?
-        var id: String { identity.id }
+
+    @State private var desktopSize = CGSize(width: 1280, height: 820)
+    @State private var desktopScroll = NuvioNavigationScroll()
+
+    private var nuvio: Bool { appearance.settings.interfaceTheme == .nuvio }
+    private var navigation: NuvioNavigationMetrics {
+        NuvioNavigationMetrics(size: desktopSize, layout: appearance.settings.desktopNavigationLayout,
+                               style: appearance.settings.activeNavBarStyle)
     }
-    @State private var playbackRecovery: SourceRecovery?
-    /// Tabs become live on first visit and stay alive thereafter, so switching
-    /// back never rebuilds or refetches the screen (A5).
-    @State private var visitedTabs: Set<AppTab> = [.home]
-    /// Pauses hero/shimmer animation while the window is not key (A11).
-    @State private var windowIsKey = true
-
-    private var usesTopBar: Bool { appearance.settings.navBarStyle == NavBarStyle.topBar.rawValue }
-    private var railWidth: CGFloat { railIsVisible && !usesTopBar ? RailMetrics.width : 0 }
-
-    private var railIsVisible: Bool {
-        !showingProfileSwitcher && !managingProfiles && embeddedPlayer.overlay == nil
+    private var usesTopBar: Bool {
+        nuvio ? navigation.top : appearance.settings.navBarStyle == NavBarStyle.topBar.rawValue
+    }
+    private var acceptsNavigation: Bool {
+        !showingProfileSwitcher && !managingProfiles && !showingAccount && embeddedPlayer.overlay == nil
     }
 
-    /// Appearance › App language. There are no translated UI resources yet, so
-    /// this drives the locale used for dates, numbers and relative time.
+    private var chrome: ShellChrome {
+        ShellChrome(tab: tab, nuvio: nuvio, destinations: settings.destinations,
+                    acceptsNavigation: acceptsNavigation, usesTopBar: usesTopBar,
+                    sidebarWidth: nuvio ? navigation.leading : RailMetrics.width)
+    }
+
+    /// Formatting follows the selected app language. The Desktop static
+    /// labels and layout direction are supplied by NuvioLanguageHost.
     private var appLocale: Locale? {
         let code = appearance.settings.appLanguage
         guard code != "device", !code.isEmpty else { return nil }
@@ -229,27 +286,25 @@ struct AppShell: View {
     }
 
     var body: some View {
+        let chrome = self.chrome
         ZStack(alignment: .leading) {
             content
                 .shellViewport()
                 // A safe area rather than padding: pages lay out beside the
                 // rail while their art and wash continue underneath it.
-                .safeAreaPadding(.leading, railWidth)
+                .safeAreaPadding(.leading, chrome.leading)
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if railIsVisible && usesTopBar {
+                    if chrome.topBar && !nuvio {
                         HStack(spacing: 10) {
                             ScrollView(.horizontal) {
                                 HStack(spacing: 4) {
                                     ForEach(AppTab.allCases) { destination in
-                                        Button {
-                                            select(destination)
-                                            if destination == .search { SearchFocusState.shared.request() }
-                                        } label: {
+                                        Button { activate(destination) } label: {
                                             Label(destination.title, systemImage: destination.symbol)
                                                 .fixedSize().padding(.horizontal, 10).frame(height: 34)
                                                 .background(tab == destination ? Theme.fill2 : .clear, in: Capsule())
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(FPressStyle())
                                         .accessibilityAddTraits(tab == destination ? .isSelected : [])
                                         .help(destination.title)
                                     }
@@ -258,29 +313,50 @@ struct AppShell: View {
                             avatarButton
                         }
                         .padding(.leading, 80).padding(.trailing, 20).padding(.vertical, 6)
-                        .background(.bar)
+                        .background {
+                            if motion.opaqueSurfaces { Theme.surface }
+                            else { Rectangle().fill(.bar) }
+                        }
                         .accessibilityElement(children: .contain).accessibilityLabel("Navigation")
                     }
                 }
-                .environment(\.railWidth, railWidth)
+                .environment(\.railWidth, chrome.leading)
                 .environment(\.selectAppTab, settings.action)
-            if railIsVisible && !usesTopBar {
+                .environment(\.nuvioReturnTab, selection.returnTab(in: settings.destinations))
+            if chrome.visible && nuvio {
+                NuvioNavigation(tab: tab, metrics: navigation, profile: settings.activeProfile,
+                    glow: appearance.settings.activeNavBarGlow, select: displayTab,
+                    manage: { managingProfiles = true }, account: { showingAccount = true })
+                    .zIndex(20)
+            } else if chrome.visible && !chrome.topBar {
                 rail.background { WindowLayoutMarker(name: "rail") }.zIndex(20)
             }
         }
+        .environment(\.nuvioNavigationScroll, nuvio && chrome.topBar ? desktopScroll : nil)
+        .environment(\.nuvioTopNavigation, nuvio && chrome.topBar)
+        .environment(\.nuvioDesktopScale, nuvio ? navigation.scale : nil)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            if desktopSize != size && size.width > 0 && size.height > 0 { desktopSize = size }
+        }
         .background { WindowLayoutMarker(name: "shell") }
         .background { BrowseWindowAnchor().allowsHitTesting(false).accessibilityHidden(true) }
+        .background {
+            NuvioMembershipHost(enabled: nuvio && acceptsNavigation && tab != .settings && tab != .stats && tab != .party)
+        }
         .background(Theme.canvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ReleaseNotice {
                 AppNavigator.shared.requestedSettings = .advanced
                 select(.settings)
             }
-            .frame(height: railIsVisible && tab != .settings ? nil : 0)
+            .frame(height: chrome.visible && tab != .settings ? nil : 0)
             .clipped()
-            .accessibilityHidden(!railIsVisible || tab == .settings)
+            .allowsHitTesting(chrome.visible && tab != .settings)
+            .accessibilityHidden(!chrome.visible || tab == .settings)
         }
         .background(shortcutButtons)
+        .modifier(NuvioOptionsHost(enabled: nuvio && acceptsNavigation && tab != .party, profile: settings.activeProfileID,
+                                   tab: tab, scale: navigation.scale))
         // Draw under the transparent titlebar: the hero backdrop reaches y = 0
         // on every tab and the traffic lights float over the content.
         .ignoresSafeArea(edges: .top)
@@ -301,7 +377,7 @@ struct AppShell: View {
             select(requested)
         }
         .environment(\.locale, appLocale ?? Locale.autoupdatingCurrent)
-        .sheet(isPresented: $showingAccount) { AccountScreen() }
+        .sheet(isPresented: $showingAccount) { AnyView(AccountScreen()) }
         .sheet(isPresented: $showingProfileSwitcher, onDismiss: {
             let destination = profileDestination
             profileDestination = nil
@@ -311,32 +387,123 @@ struct AppShell: View {
             case nil: break
             }
         }) {
-            ProfileSwitcherSheet(onManage: { profileDestination = .manage },
-                                 onOpenAccount: { profileDestination = .account })
+            AnyView(ProfileSwitcherSheet(onManage: { profileDestination = .manage },
+                                         onOpenAccount: { profileDestination = .account }))
         }
         .sheet(isPresented: $managingProfiles) {
-            ProfilesScreen(onBack: { managingProfiles = false }, startsManaging: true)
+            AnyView(ProfilesScreen(onBack: { managingProfiles = false }, startsManaging: true)
                 .frame(minWidth: 720, minHeight: 620)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(.dark))
         }
+        .modifier(ShellPlaybackPresentations(profileID: settings.activeProfileID))
+    }
+
+    // MARK: Keyboard shortcuts
+
+    /// Zero-size buttons that exist only to register the shell's shortcuts.
+    private var shortcutButtons: some View {
+        ZStack {
+            ForEach(AppTab.allCases) { item in
+                if let number = item.shortcutNumber {
+                    Button("") { activate(item) }
+                        .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
+                }
+            }
+            Button("") { activate(.settings) }
+                .keyboardShortcut(",", modifiers: .command)
+            if tab.searchShortcutDestination == .search {
+                Button("") { activate(.search) }
+                    .keyboardShortcut("k", modifiers: .command)
+                if nuvio {
+                    Button("") {
+                        ControllerNavigation.navigationShortcut()
+                        activate(.search)
+                    }
+                    .keyboardShortcut("k", modifiers: .control)
+                }
+                Button("") { activate(.search) }
+                    .keyboardShortcut("f", modifiers: .command)
+            }
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .disabled(!acceptsNavigation)
+        .accessibilityHidden(true)
+    }
+
+    private func activate(_ destination: AppTab) {
+        destination.activate(searchFocus: .shared, select: displayTab)
+    }
+
+    private func select(_ destination: AppTab) {
+        Motion.immediately { displayTab(destination) }
+    }
+
+    /// Insert a first visit in the same update as the selection. Otherwise
+    /// the outgoing tab vanishes before the incoming one even exists.
+    private func displayTab(_ destination: AppTab) {
+        guard tab != destination else { return }
+        settings.leaving(tab, for: destination)
+        selection.display(destination)
+    }
+
+    // MARK: Content
+
+    private var content: some View {
+        let selected = tab
+        let visited = selection.visited
+        let keyboard = motion.active && acceptsNavigation && !ArtworkVisibility.shared.suspended
+        let still = motion.reduceMotion
+        let profile = settings
+        let snapshot = snapshotRecommendations
+        return ZStack {
+            ForEach(AppTab.allCases) { item in
+                if visited.contains(item) {
+                    ShellPane(screen: ShellScreen(item: item, liveTVSelected: item == .liveTV && selected == item,
+                                                  snapshotRecommendations: item == .home ? snapshot : nil),
+                              visibility: ShellPaneVisibility(selected: selected == item, keyboard: keyboard,
+                                                              reduceMotion: still),
+                              profile: profile).equatable()
+                }
+            }
+        }
+    }
+}
+
+/// Source repair and the next-episode picker follow the same playback
+/// session. Their updates do not need to re-evaluate the rail and every
+/// mounted tab on each change to the player's published state.
+private struct ShellPlaybackPresentations: ViewModifier {
+    let profileID: UUID?
+    @ObservedObject private var player = PlayerBridge.shared
+    @State private var showingPlaybackError = false
+    private struct SourceRecovery: Identifiable {
+        let identity: PlaybackIdentity
+        let position: Double?
+        var id: String { identity.id }
+    }
+    @State private var playbackRecovery: SourceRecovery?
+
+    func body(content: Content) -> some View {
+        content
         .sheet(item: $player.nextPicker) { plan in
-            StreamListView(item: plan.item, video: plan.video, onClose: { player.nextPicker = nil },
-                           initialStartFromBeginning: true, choosingReplacement: true)
+            AnyView(StreamListView(item: plan.item, video: plan.video, onClose: { player.nextPicker = nil },
+                           initialStartFromBeginning: true, choosingReplacement: true))
         }
         .sheet(item: $player.resumePicker) { attempt in
             let request = attempt.context
-            StreamListView(item: request.item, video: request.video, onClose: { player.resumePicker = nil },
+            AnyView(StreamListView(item: request.item, video: request.video, onClose: { player.resumePicker = nil },
                 initialStartFromBeginning: request.startOver, choosingReplacement: true,
-                replacementPosition: request.position, resumeRepair: attempt)
+                replacementPosition: request.position, resumeRepair: attempt))
         }
         .sheet(item: $playbackRecovery) { recovery in
             let identity = recovery.identity
-            StreamListView(item: MediaItem(id: identity.itemID, type: identity.mediaType,
+            AnyView(StreamListView(item: MediaItem(id: identity.itemID, type: identity.mediaType,
                 name: identity.title, poster: identity.poster),
                 video: identity.season.flatMap { season in
                     identity.episode.map { Video(id: "\(identity.itemID):\(season):\($0)", season: season, episode: $0) }
                 }, onClose: { playbackRecovery = nil }, initialStartFromBeginning: false, choosingReplacement: true, replacementPosition: recovery.position,
-                originalLanguage: identity.originalLanguage)
+                originalLanguage: identity.originalLanguage))
         }
         .alert("Playback unavailable", isPresented: $showingPlaybackError) {
             Button("Try another source") {
@@ -357,87 +524,8 @@ struct AppShell: View {
             player.stop()
             playbackRecovery = identity.map { SourceRecovery(identity: $0, position: sample?.ready == true ? sample?.position : nil) }
         }
-        .onChange(of: settings.activeProfileID) { _, _ in
+        .onChange(of: profileID) { _, _ in
             playbackRecovery = nil
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            if !windowIsKey { windowIsKey = true }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            if windowIsKey { windowIsKey = false }
-        }
-    }
-
-    // MARK: Keyboard shortcuts
-
-    /// Zero-size buttons that exist only to register the shell's shortcuts.
-    private var shortcutButtons: some View {
-        ZStack {
-            ForEach(AppTab.allCases) { item in
-                if let number = item.shortcutNumber {
-                    Button("") {
-                        select(item)
-                    }
-                    .keyboardShortcut(KeyEquivalent(Character(String(number))),
-                                      modifiers: .command)
-                }
-            }
-            Button("") {
-                select(.settings)
-            }
-            .keyboardShortcut(",", modifiers: .command)
-            if tab.searchShortcutDestination == .search {
-                Button("") {
-                    select(.search)
-                    SearchFocusState.shared.request()
-                }
-                .keyboardShortcut("k", modifiers: .command)
-                Button("") {
-                    select(.search)
-                    SearchFocusState.shared.request()
-                }
-                .keyboardShortcut("f", modifiers: .command)
-            }
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .disabled(!railIsVisible)
-        .accessibilityHidden(true)
-    }
-
-    private func select(_ destination: AppTab) {
-        withAnimation(Motion.animation(Motion.page, reduceMotion: reduceMotion)) {
-            displayTab(destination)
-        }
-    }
-
-    /// Insert a first visit in the same update as the selection. Otherwise
-    /// the outgoing tab vanishes before the incoming one even exists.
-    private func displayTab(_ destination: AppTab) {
-        guard tab != destination else { return }
-        if !visitedTabs.contains(destination) { visitedTabs.insert(destination) }
-        tab = destination
-    }
-
-    // MARK: Content
-
-    private var content: some View {
-        let selected = tab
-        let visited = visitedTabs
-        let keyboard = windowIsKey
-        let still = reduceMotion
-        let profile = settings
-        let snapshot = snapshotRecommendations
-        return ZStack {
-            ForEach(AppTab.allCases) { item in
-                if visited.contains(item) {
-                    ShellPane(screen: ShellScreen(item: item, liveTVSelected: item == .liveTV && selected == item,
-                                                  snapshotRecommendations: item == .home ? snapshot : nil),
-                              visibility: ShellPaneVisibility(selected: selected == item, keyboard: keyboard,
-                                                              reduceMotion: still),
-                              profile: profile).equatable()
-                }
-            }
         }
     }
 }
@@ -448,11 +536,20 @@ struct ShellPaneVisibility: Equatable {
     let selected: Bool
     let active: Bool
     let offset: CGFloat
+    private let reduceMotion: Bool
 
     init(selected: Bool, keyboard: Bool, reduceMotion: Bool) {
         self.selected = selected
+        self.reduceMotion = reduceMotion
         active = selected && keyboard
         offset = selected || reduceMotion ? 0 : 8
+    }
+
+    func apply(to transaction: inout Transaction) {
+        // Clear inherited page movement. Reduced controls may still opt into
+        // short fades. Hidden panes and continuous input suppress both.
+        if !active || transaction.isContinuous || reduceMotion { transaction.animation = nil }
+        if !active || transaction.isContinuous { transaction.disablesAnimations = true }
     }
 }
 
@@ -469,17 +566,26 @@ private struct ShellPane: View, Equatable {
         let selected = visibility.selected
         screen.equatable()
             .shellViewport()
+            .disabled(!selected)
+            .onPreferenceChange(NuvioDestinationKey.self) { [profile, item = screen.item] expanded in
+                profile.expand(expanded, on: item)
+            }
             .onPreferenceChange(ArtContextPreferenceKey.self) { [profile, item = screen.item] value in
                 profile.setArt(value, for: item)
             }
             .transformPreference(AmbientArtKey.self) { if !selected { $0 = nil } }
+            .transformPreference(NuvioControllerContextKey.self) { [visibility] value in
+                if !visibility.active { value = [] }
+            }
             .opacity(selected ? 1 : 0)
-            .offset(y: visibility.offset)
+            .offset(y: Theme.isNuvio ? 0 : visibility.offset)
             .allowsHitTesting(selected)
             .accessibilityHidden(!selected)
             .environment(\.artworkIsVisible, selected)
             .environment(\.screenIsActive, visibility.active)
             .modifier(BrowseContentLifetime(selected: selected))
+            .transaction { [visibility] transaction in visibility.apply(to: &transaction) }
+            .transition(.identity)
     }
 }
 
@@ -508,15 +614,8 @@ private struct ShellScreen: View, Equatable {
 
 // MARK: - Rail
 //
-// Floating discs over the art. A disc names itself by swelling in place: under
-// the pointer or the keyboard it becomes a captioned tile that still fits inside
-// the rail's own column. Labels used to grow sideways, which carried them across
-// the page and over the hero's Play button.
-//
-//   • Every item owns a fixed slot, so nothing shifts beneath the pointer.
-//   • The tile is never wider than the rail, so nothing is covered at any width.
-//   • Neighbours lean in a little, like the Dock. Reduce Motion drops the lean
-//     and the swell's spring; the caption and tile still appear.
+// The caption and plate fit inside a fixed slot. Each icon keeps its centre
+// and size when the pointer or keyboard focus crosses a neighbouring item.
 
 enum RailMetrics {
     static let width: CGFloat = 76
@@ -542,8 +641,7 @@ extension EnvironmentValues {
 struct Rail<Avatar: View>: View {
     @Binding var selection: AppTab
     let avatar: Avatar
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Each tab's centre in the rail, for the dot that hops to the active one.
+    /// Each tab's centre in the rail, for the current selection marker.
     @State private var centers: [AppTab: CGFloat] = [:]
     @State private var slot = RailMetrics.slot(forHeight: 680)
     @State private var pointed: AppTab?
@@ -558,8 +656,9 @@ struct Rail<Avatar: View>: View {
     private var raised: AppTab? { pointed ?? focused ?? forcedTab }
 
     var body: some View {
-        GlassEffectContainer(spacing: 10) { VStack(spacing: 0) {
-            FastioMark(size: 30)
+        GlassEffectContainer(spacing: 0) { VStack(spacing: 0) {
+            FastioMark(size: 20)
+                .frame(width: 30, height: 30)
                 .padding(.bottom, 16)
                 .accessibilityHidden(true)
             ForEach(AppTab.railOrder) { item($0) }
@@ -575,7 +674,6 @@ struct Rail<Avatar: View>: View {
                 BounceDot(y: y)
                     .offset(x: 8)
                     .opacity(raised == selection ? 0 : 1)
-                    .fMotion(Motion.snap, value: raised)
             }
         }
         .coordinateSpace(.named(RailCenter.space))
@@ -590,9 +688,8 @@ struct Rail<Avatar: View>: View {
 
     private func item(_ tab: AppTab) -> some View {
         RailItem(tab: tab, slot: slot, isActive: selection == tab, isRaised: raised == tab,
-                 isFocused: focused == tab, lean: lean(tab), focus: $focused) {
-            select(tab)
-            if tab == .search { SearchFocusState.shared.request() }
+                 isFocused: focused == tab, focus: $focused) {
+            tab.activate(searchFocus: .shared) { selection = $0 }
         }
         .onKeyPress(.upArrow) { moveRailFocus(from: tab, step: -1) }
         .onKeyPress(.downArrow) { moveRailFocus(from: tab, step: 1) }
@@ -609,20 +706,6 @@ struct Rail<Avatar: View>: View {
         }
         focused = tabs[current + step]
         return .handled
-    }
-
-    /// Direct neighbours of the raised tile grow slightly.
-    private func lean(_ tab: AppTab) -> CGFloat {
-        guard !reduceMotion, let raised, raised != tab,
-              let from = AppTab.railOrder.firstIndex(of: raised),
-              let to = AppTab.railOrder.firstIndex(of: tab), abs(from - to) == 1 else { return 1 }
-        return 1.08
-    }
-
-    private func select(_ destination: AppTab) {
-        withAnimation(Motion.animation(Motion.page, reduceMotion: reduceMotion)) {
-            selection = destination
-        }
     }
 }
 
@@ -645,49 +728,52 @@ private struct RailItem: View {
     let isActive: Bool
     let isRaised: Bool
     let isFocused: Bool
-    let lean: CGFloat
     let focus: FocusState<AppTab?>.Binding
     let action: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     /// One short word fits the tile; the tooltip and VoiceOver say it in full.
     private var caption: String { tab == .party ? "Party" : tab.title }
     private var foreground: Color {
-        isActive ? Theme.canvas : (isRaised ? Theme.ink : Theme.ink.opacity(0.82))
+        isActive ? Theme.canvas : (isRaised || contrast == .increased ? Theme.ink : Theme.ink.opacity(0.82))
     }
 
     var body: some View {
         Button(action: action) {
-            let size = isRaised ? CGSize(width: RailMetrics.tile.width, height: min(slot, RailMetrics.tile.height)) : CGSize(width: RailMetrics.disc, height: RailMetrics.disc)
+            let size = isRaised ? CGSize(width: RailMetrics.tile.width, height: min(slot, RailMetrics.tile.height))
+                                : CGSize(width: RailMetrics.disc, height: RailMetrics.disc)
             let shape = RoundedRectangle(cornerRadius: isRaised ? 18 : RailMetrics.disc / 2, style: .continuous)
-            VStack(spacing: isRaised ? 3 : 0) {
-                icon.frame(width: 24, height: 22)
-                if isRaised {
-                    Text(caption)
-                        .jbs(11, .semibold)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.8, anchor: .top)))
+            icon
+                .frame(width: 24, height: 22)
+                .frame(width: size.width, height: size.height)
+                .overlay(alignment: .bottom) {
+                    if isRaised {
+                        Text(caption)
+                            .jbs(slot < 49 ? 10 : 11, .semibold)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.bottom, max(0, (size.height - 48) / 2))
+                            .transition(.identity)
+                            .allowsHitTesting(false)
+                    }
                 }
-            }
-            .foregroundStyle(foreground)
-            .frame(width: size.width, height: size.height)
-            .modifier(RailPlate(shape: shape, isActive: isActive))
-            .overlay {
-                if isFocused { shape.strokeBorder(isActive ? Theme.canvas.opacity(0.5) : Theme.ink, lineWidth: 2) }
-            }
-            .scaleEffect(lean)
-            // The slot, not the disc, takes the pointer: no dead gaps between
-            // items, and the target never changes size while you aim at it.
-            .frame(width: RailMetrics.width, height: slot)
-            .contentShape(Rectangle())
+                .foregroundStyle(foreground)
+                .modifier(RailPlate(shape: shape, isActive: isActive))
+                .overlay {
+                    if isFocused {
+                        shape.strokeBorder(isActive ? Theme.canvas : Theme.ink, lineWidth: contrast == .increased ? 3 : 2)
+                            .allowsHitTesting(false)
+                    }
+                }
+                // The whole slot takes the pointer even while the plate changes.
+                .frame(width: RailMetrics.width, height: slot)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(RailPressStyle())
+        .buttonStyle(FPressStyle())
         .focused(focus, equals: tab)
         .onKeyPress(.return) { action(); return .handled }
         .focusEffectDisabled()
-        .animation(reduceMotion ? .easeOut(duration: 0.12) : Motion.lift, value: isRaised)
-        .animation(reduceMotion ? nil : Motion.lift, value: lean)
+        .animation(nil, value: isRaised)
         .zIndex(isRaised ? 1 : 0)
         .accessibilityLabel(tab.title)
         .accessibilityAddTraits(isActive ? .isSelected : [])
@@ -704,32 +790,25 @@ private struct RailItem: View {
     }
 }
 
-/// Ink when current; otherwise glass, which adapts to the art behind it and
-/// merges with a neighbour as it swells.
+/// Glass is passive. The shared press style owns the only scale change.
 private struct RailPlate: ViewModifier {
     let shape: RoundedRectangle
     let isActive: Bool
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.motionPolicy) private var motion
 
     func body(content: Content) -> some View {
         if isActive {
             content.background(Theme.ink, in: shape)
-        } else if reduceTransparency {
+        } else if motion.opaqueSurfaces {
             content.background(Theme.raised2, in: shape)
+                .overlay {
+                    if motion.increaseContrast {
+                        shape.strokeBorder(Theme.ink2, lineWidth: 1).allowsHitTesting(false)
+                    }
+                }
         } else {
-            content.glassEffect(.regular.interactive(), in: shape)
+            content.glassEffect(.regular, in: shape)
         }
-    }
-}
-
-private struct RailPressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
-            .opacity(configuration.isPressed && reduceMotion ? 0.8 : 1)
-            .fMotion(Motion.tap, value: configuration.isPressed)
     }
 }
 
@@ -755,8 +834,8 @@ struct QuietRowStyle: ButtonStyle {
                 .overlay {
                     if focused { shape.strokeBorder(Theme.ink, lineWidth: 2) }
                 }
-                .onHover { hovering = $0 }
-                .fMotion(Motion.tap, value: hovering)
+                .fPressFeedback(configuration.isPressed)
+                .onHover { if hovering != $0 { hovering = $0 } }
         }
     }
 }

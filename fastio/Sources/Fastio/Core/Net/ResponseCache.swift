@@ -1,5 +1,7 @@
 import Foundation
 import CryptoKit
+import Darwin
+import os
 
 // MARK: - Persistent response cache
 //
@@ -55,23 +57,85 @@ public struct CachedEntry: Sendable {
 public actor ResponseCache {
     public static let shared: ResponseCache = {
         let cache = ResponseCache()
-        Task.detached(priority: .utility) {
-            guard let directory = cache.directory else { return }
-            ResponseCache.trimDisk(directory: directory, cap: ResponseCache.diskCap)
+        if let directory = cache.directory {
+            Task.detached(priority: .utility) {
+                await cache.maintain(directory: directory, now: Date(), cap: ResponseCache.diskCap)
+            }
         }
         return cache
     }()
 
     private static let diskCap: Int64 = 200 * 1024 * 1024
 
-    private struct DiskEntry: Codable {
+    static let diskSchemaVersion = 1
+
+    // The original, untagged envelope is compatible with v1. A hard expiry
+    // is separate from freshness: addons can still serve stale data offline.
+    private struct DiskEntry<Bytes: Codable>: Codable {
+        let schemaVersion: Int?
+        let expiresAt: Date?
         let key: String
         let fetchedAt: Date
-        let data: Data
+        let data: Bytes
+
+        func disposition(at now: Date) -> Disposition {
+            let schema = schemaVersion ?? 1
+            let namespace = ResponseCache.namespaceVersion(key)
+            // A downgrade must leave data from the newer app alone.
+            if schema > ResponseCache.diskSchemaVersion || namespace > 1 { return .future }
+            if schema < ResponseCache.diskSchemaVersion || namespace < 1 { return .obsolete }
+            let expiry = expiresAt ?? ResponseCache.expiry(for: key, fetchedAt: fetchedAt)
+            return now >= expiry ? .obsolete : .current
+        }
     }
 
-    private var memory: [String: CachedEntry] = [:]
+    // The maintenance pass never base64-decodes the body of a response.
+    private struct SkipBody: Codable {
+        init(from decoder: Decoder) {}
+    }
+
+    private enum Disposition { case current, obsolete, future }
+
+    private static func namespaceVersion(_ key: String) -> Int {
+        // Only Fastio-owned key prefixes are versioned. An addon URL can
+        // legitimately contain "/v0/" or "tmdb:v0:" anywhere in it.
+        let prefixes: [(String, Character)] = [("tmdb:v", ":"), ("scene-v", "/"), ("timeline-v", "/")]
+        for (prefix, separator) in prefixes where key.hasPrefix(prefix) {
+            let suffix = key.dropFirst(prefix.count)
+            let digits = suffix.prefix { $0.isASCII && $0.isNumber }
+            guard !digits.isEmpty, suffix.dropFirst(digits.count).first == separator else { return 1 }
+            return Int(digits) ?? Int.max
+        }
+        return 1
+    }
+
+    private static func expiry(for key: String, fetchedAt: Date) -> Date {
+        let lifetime: TimeInterval
+        if key.hasPrefix("scene-v1/") || key.hasPrefix("timeline-v1/") { lifetime = 86_400 }
+        else if key.hasPrefix("torbox:cached:") { lifetime = CacheKind.checkCached.ttl }
+        else if key.hasPrefix("torbox:requestdl:") { lifetime = CacheKind.requestLink.ttl }
+        else if key.hasPrefix("title-ratings/") { lifetime = CacheKind.meta.ttl }
+        else if isStreamListing(key) { lifetime = CacheKind.streams.ttl }
+        // Catalogs, metadata and For You artwork are useful offline beyond
+        // their ordinary refresh interval. Keep a bounded fallback window.
+        else { lifetime = 30 * 86_400 }
+        return fetchedAt.addingTimeInterval(lifetime)
+    }
+
+    private static func isStreamListing(_ key: String) -> Bool {
+        guard key.contains("/stream/"), let url = URLComponents(string: key),
+              url.scheme == "https" || url.scheme == "http", url.host != nil else { return false }
+        let tail = url.percentEncodedPath.split(separator: "/").suffix(3)
+        guard tail.count == 3, tail.first == "stream", tail.last?.hasSuffix(".json") == true,
+              let type = tail.dropFirst().first else { return false }
+        return MediaType(rawValue: String(type)) != nil
+    }
+
+    private var memory: [String: DiskEntry<Data>] = [:]
     private var memoryOnly: Set<String> = []
+    // Includes disk-only reads made during the launch scan. Do not evict
+    // these to meet the size budget while the app is using them.
+    private var activeDuringTrim: Set<String>?
     private var negatives: [String: Date] = [:]
     private let maxMemoryEntries = 512
     private let maxMemoryBytes = 32 * 1024 * 1024
@@ -79,12 +143,17 @@ public actor ResponseCache {
     private var memoryBytesForTests: Int?
     private let negativeTTL: TimeInterval = 3 * 60
 
-    nonisolated private var directory: URL? {
-        Self.diskDirectory
-    }
+    private let fixedDirectory: URL?
+    init() { fixedDirectory = nil }
+    init(directory: URL) { fixedDirectory = directory }
+    nonisolated private var directory: URL? { fixedDirectory ?? Self.diskDirectory }
 
     /// On-disk tier path, shared by the size/clear rows in Advanced settings.
-    nonisolated(unsafe) static var diskDirectoryOverride: URL?
+    private static let overrideLock = OSAllocatedUnfairLock(initialState: Optional<URL>.none)
+    nonisolated static var diskDirectoryOverride: URL? {
+        get { overrideLock.withLock { $0 } }
+        set { overrideLock.withLock { $0 = newValue } }
+    }
     nonisolated static var diskDirectory: URL? {
         if let diskDirectoryOverride { return diskDirectoryOverride }
         return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
@@ -93,19 +162,26 @@ public actor ResponseCache {
     }
 
     public func lookup(_ key: String, retainInMemory: Bool = true) -> CachedEntry? {
-        if let entry = memory[key] { return entry }
-        guard let entry = readDisk(key) else { return nil }
-        if retainInMemory {
+        let resident = memory[key]
+        guard let entry = resident ?? readDisk(key), entry.disposition(at: Date()) == .current else {
+            if resident != nil { removeMemoryEntry(key) }
+            return nil
+        }
+        activeDuringTrim?.insert(key)
+        if resident == nil && retainInMemory {
             memory[key] = entry
             memoryBytes += entry.data.count
             trim()
         }
-        return entry
+        return CachedEntry(data: entry.data, fetchedAt: entry.fetchedAt)
     }
 
     public func store(_ key: String, data: Data, retainInMemory: Bool = true) {
-        let entry = CachedEntry(data: data, fetchedAt: Date())
-        let saved = writeDisk(key: key, entry: entry)
+        let now = Date()
+        let entry = DiskEntry(schemaVersion: Self.diskSchemaVersion, expiresAt: Self.expiry(for: key, fetchedAt: now),
+                              key: key, fetchedAt: now, data: data)
+        activeDuringTrim?.insert(key)
+        let saved = writeDisk(entry)
         removeMemoryEntry(key)
         if retainInMemory || !saved {
             memory[key] = entry
@@ -167,29 +243,31 @@ public actor ResponseCache {
     // MARK: Disk
 
     private func fileURL(_ key: String) -> URL? {
-        guard let directory else { return nil }
+        directory?.appendingPathComponent(Self.filename(for: key))
+    }
+
+    private static func filename(for key: String) -> String {
         let digest = SHA256.hash(data: Data(key.utf8))
-        let name = digest.map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent(name).appendingPathExtension("json")
+        return digest.map { String(format: "%02x", $0) }.joined() + ".json"
     }
 
-    private func readDisk(_ key: String) -> CachedEntry? {
-        guard let url = fileURL(key),
+    private func readDisk(_ key: String) -> DiskEntry<Data>? {
+        guard let url = fileURL(key), let stamp = Stamp(url), stamp.size <= Self.diskCap,
               let data = try? Data(contentsOf: url),
-              let disk = try? JSONDecoder().decode(DiskEntry.self, from: data),
+              let disk = try? JSONDecoder().decode(DiskEntry<Data>.self, from: data),
               disk.key == key else { return nil }
-        return CachedEntry(data: disk.data, fetchedAt: disk.fetchedAt)
+        return disk
     }
 
-    private func writeDisk(key: String, entry: CachedEntry) -> Bool {
-        guard let directory, let url = fileURL(key) else { return false }
+    private func writeDisk(_ entry: DiskEntry<Data>) -> Bool {
+        guard let directory, let url = fileURL(entry.key), entry.data.count <= Self.diskCap else { return false }
         do {
             try FileManager.default.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true
             )
-            let disk = DiskEntry(key: key, fetchedAt: entry.fetchedAt, data: entry.data)
-            let data = try JSONEncoder().encode(disk)
+            let data = try JSONEncoder().encode(entry)
+            guard data.count <= Self.diskCap else { return false }
             try data.write(to: url, options: .atomic)
             return true
         } catch {
@@ -224,35 +302,119 @@ public actor ResponseCache {
         memoryBytesForTests = nil
     }
 
-    // MARK: Disk cap
+    // MARK: Disk maintenance
 
-    /// Runs off the actor at launch: drops the oldest files by modification
-    /// date until the directory is back under `diskCap` (200 MB).
-    private static func trimDisk(directory: URL, cap: Int64) {
-        let fm = FileManager.default
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
-        guard let urls = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]
-        ) else { return }
+    /// Settings removes obsolete entries only. At launch we also enforce
+    /// the size budget, oldest first, excluding active responses.
+    @discardableResult
+    func pruneDisk(now: Date = Date(), cap: Int64? = nil) async -> Int {
+        guard let directory else { return 0 }
+        return await maintain(directory: directory, now: now, cap: cap)
+    }
 
-        var entries: [(url: URL, date: Date, size: Int64)] = []
-        var total: Int64 = 0
-        for url in urls {
-            guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                  let date = values.contentModificationDate else { continue }
-            let size = Int64(values.fileSize ?? 0)
-            entries.append((url, date, size))
-            total += size
+    private struct Stamp: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let modified: Int
+        let nanoseconds: Int
+        let size: Int64
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_flags & UInt32(SF_DATALESS) == 0, info.st_nlink == 1 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            modified = Int(info.st_mtimespec.tv_sec)
+            nanoseconds = Int(info.st_mtimespec.tv_nsec)
+            size = info.st_size
         }
-        guard total > cap else { return }
+    }
 
-        for entry in entries.sorted(by: { $0.date < $1.date }) {
-            guard total > cap else { break }
-            if (try? fm.removeItem(at: entry.url)) != nil {
-                total -= entry.size
+    private struct Candidate: Sendable {
+        let url: URL
+        let stamp: Stamp
+        let key: String
+        let fetchedAt: Date
+        let obsolete: Bool
+    }
+
+    private struct Scan: Sendable {
+        var candidates: [Candidate] = []
+        var excessBytes: Int64 = 0
+    }
+
+    private static func isDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+    }
+
+    private static func candidate(at url: URL, now: Date, decoder: JSONDecoder) -> Candidate? {
+        let name = url.lastPathComponent
+        guard name.utf8.count == 69, name.hasSuffix(".json"), name.prefix(64).allSatisfy(\.isHexDigit),
+              let stamp = Stamp(url), stamp.size > 0, stamp.size <= diskCap,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let header = try? decoder.decode(DiskEntry<SkipBody>.self, from: data),
+              filename(for: header.key) == name else { return nil }
+        let disposition = header.disposition(at: now)
+        guard disposition != .future else { return nil }
+        return Candidate(url: url, stamp: stamp, key: header.key, fetchedAt: header.fetchedAt,
+                         obsolete: disposition == .obsolete)
+    }
+
+    @concurrent private static func scan(_ directory: URL, now: Date, cap: Int64?) async -> Scan {
+        guard isDirectory(directory), let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else { return Scan() }
+        let decoder = JSONDecoder()
+        var scan = Scan(), current: [Candidate] = []
+        var total: Int64 = 0
+        for url in files {
+            if Task.isCancelled { return Scan() }
+            let entry = autoreleasepool { candidate(at: url, now: now, decoder: decoder) }
+            guard let entry else { continue }
+            if entry.obsolete { scan.candidates.append(entry) }
+            else if cap != nil {
+                total += entry.stamp.size
+                current.append(entry)
             }
         }
+        if let cap, total > max(0, cap) {
+            scan.excessBytes = total - max(0, cap)
+            current.sort {
+                ($0.stamp.modified, $0.stamp.nanoseconds) < ($1.stamp.modified, $1.stamp.nanoseconds)
+            }
+            scan.candidates.append(contentsOf: current)
+        }
+        return scan
+    }
+
+    @discardableResult
+    private func maintain(directory: URL, now: Date, cap: Int64?) async -> Int {
+        if cap != nil {
+            guard activeDuringTrim == nil else { return 0 }
+            activeDuringTrim = Set(memory.keys)
+        }
+        defer { if cap != nil { activeDuringTrim = nil } }
+        let scan = await Self.scan(directory, now: now, cap: cap)
+        var excess = scan.excessBytes
+        var count = 0
+        for (index, entry) in scan.candidates.enumerated() {
+            if index.isMultiple(of: 16) { await Task.yield() }
+            guard !Task.isCancelled, self.directory == directory else { break }
+            if !entry.obsolete {
+                guard excess > 0 else { break }
+                guard entry.fetchedAt < now, activeDuringTrim?.contains(entry.key) != true else { continue }
+            }
+            // Writes replace the file atomically. Recheck identity on the
+            // writer's actor with no suspension between checking and unlink.
+            guard Self.isDirectory(directory), Stamp(entry.url) == entry.stamp,
+                  !memoryOnly.contains(entry.key), Darwin.unlink(entry.url.path) == 0 else { continue }
+            if entry.obsolete {
+                if memory[entry.key]?.fetchedAt == entry.fetchedAt { removeMemoryEntry(entry.key) }
+            } else { excess -= entry.stamp.size }
+            count += 1
+        }
+        return count
     }
 }

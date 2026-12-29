@@ -12,7 +12,7 @@ struct MorphingPanel<Key: Hashable, Content: View>: View {
     let key: Key
     @ViewBuilder var content: () -> Content
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.motionPolicy) private var motion
     @State private var height: CGFloat?
     @State private var shownKey: Key?
     @State private var measured: [Key: CGFloat] = [:]
@@ -29,10 +29,7 @@ struct MorphingPanel<Key: Hashable, Content: View>: View {
                     if shownKey == nil || shownKey == key { resize(to: next) }
                 }
                 .id(key)
-                .transition(.asymmetric(
-                    insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .top)),
-                    removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))
-                ))
+                .transition(motion.allowsMotion ? .opacity.combined(with: .scale(scale: 0.96, anchor: .top)) : .identity)
         }
         .frame(height: height, alignment: .top)
         .frame(maxWidth: .infinity, alignment: .top)
@@ -47,7 +44,7 @@ struct MorphingPanel<Key: Hashable, Content: View>: View {
     }
 
     private var curve: Animation? {
-        reduceMotion ? nil : .timingCurve(0.26, 0.08, 0.25, 1, duration: pace)
+        motion.movement(.timingCurve(0.26, 0.08, 0.25, 1, duration: pace))
     }
 
     private func resize(to next: CGFloat) {

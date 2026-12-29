@@ -14,23 +14,39 @@ enum QuickStart {
     static func startSource(for pick: Stream, among streams: [Stream], automatic: Bool = true) -> Stream? {
         // A manual source choice is authoritative, including large files.
         guard automatic else { return nil }
-        guard isLinkStream(pick), let pickSize = pick.exactSizeBytes,
-              pickSize >= largePickBytes else { return nil }
-        let candidates = streams.filter { candidate in
-            guard candidate.availability.canStartAutomatically, candidate.url != pick.url, isLinkStream(candidate),
-                  let size = candidate.exactSizeBytes,
-                  (minStartBytes...maxStartBytes).contains(size),
-                  candidate.quality == "1080p" else { return false }
-            return !pick.isCached || candidate.isCached
+        guard let pickSize = pick.exactSizeBytes, pickSize >= largePickBytes,
+              let pickedURL = linkURL(pick) else { return nil }
+        let cachedOnly = pick.isCached
+        var best: Stream?
+        var bestSize: Int64 = 0
+        // Check the cheap size bound first. Smaller rows can't improve the
+        // answer and need neither URL parsing nor title tokenization.
+        for candidate in streams {
+            guard let size = candidate.exactSizeBytes, size > bestSize,
+                  (minStartBytes...maxStartBytes).contains(size) else { continue }
+            let availability = candidate.availability
+            guard availability.canStartAutomatically, !cachedOnly || availability == .cached,
+                  let url = linkURL(candidate), url != pickedURL,
+                  candidate.quality == "1080p" else { continue }
+            best = candidate
+            bestSize = size
+            if size == maxStartBytes { break }
         }
-        // Best picture within the decent-size band.
-        return candidates.max { ($0.exactSizeBytes ?? 0) < ($1.exactSizeBytes ?? 0) }
+        return best
     }
 
     static func isLinkStream(_ stream: Stream) -> Bool {
-        guard let url = stream.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !url.isEmpty, URL(string: url) != nil else { return false }
-        return (stream.behaviorHints?.proxyHeaders?.request ?? [:]).isEmpty
+        linkURL(stream) != nil
+    }
+
+    /// Only the transports nvp accepts. Never bypass a server lease, re-use
+    /// a header-protected link without its credentials, or warm a local file.
+    static func linkURL(_ stream: Stream) -> String? {
+        guard stream.siloSelection == nil, stream.behaviorHints?.proxyHeaders?.request?.isEmpty != false,
+              let raw = stream.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host?.isEmpty == false else { return nil }
+        return url.absoluteString
     }
 }
 

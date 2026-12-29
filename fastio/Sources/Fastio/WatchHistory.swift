@@ -186,18 +186,9 @@ public final class WatchHistory: ObservableObject {
     /// the previous profile's rows can never land in the new profile's file.
     private var savesSuspended = false
 
-    /// `startsTracking: false` gives tests a private store with no observers.
-    init(startsTracking: Bool = true) {
-        guard startsTracking, !IsolatedRun.isActive else { return }
-        // Bootstrap the tracking/sync stack without touching the frozen app
-        // shell: the first surface that reads Continue Watching is the first
-        // thing that needs progress sync, and it constructs this singleton.
-        // Deferred so `WatchHistory.shared` is assigned before the service
-        // reads it back.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            TrackingSyncService.shared.start()
-        }
-    }
+    /// InteractiveLaunchServices starts tracking once a route is mounted
+    /// and history is ready. Keep the existing private-store initializer.
+    init(startsTracking _: Bool = false) {}
 
     // MARK: Change stream (tracker write-through)
 

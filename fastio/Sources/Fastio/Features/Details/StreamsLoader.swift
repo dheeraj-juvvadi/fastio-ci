@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import os
 
 // MARK: - Streams loader
 //
@@ -44,14 +45,45 @@ final class StreamsLoader: ObservableObject {
     @Published private(set) var addonOutcomes: [AddonOutcome] = []
     @Published private(set) var completedAddons = 0
     @Published private(set) var totalAddons = 0
+    private var requestedAddons: [(UUID, String)] = []
+
+    /// Only display names are needed while waiting. Do not put configured
+    /// URLs or credentials into the loading view.
+    var pendingAddonNames: [String] {
+        guard isLoading, completedAddons < totalAddons else { return [] }
+        let finished = Set(addonOutcomes.map(\.id))
+        return requestedAddons.compactMap { finished.contains($0.0) ? nil : $0.1 }
+    }
+
+    /// A private capture must not fall through to live discovery, autoplay
+    /// or provider diagnostics, even for a deliberately empty source list.
+    func presentSnapshot(_ rows: [ScoredStream], target: DetailSourceTarget) {
+        guard SnapshotHarness.isActive, loadedKey != target else { return }
+        loadedKey = target
+        streams = rows
+        hasPlayableSource = rows.contains(where: \.canRecommendForPlayback)
+        if rows.isEmpty { emptyMessage = "No streams found for this title." }
+        settledTarget = target
+    }
 
     #if DEBUG
     /// Batches a performance test publishes instead of asking any addon.
     static var fixtureBatches: [[ScoredStream]]?
+    /// Ends a fixture load the way unreachable addons do.
+    static var fixtureFailure: String?
     #endif
 
     private var loadedKey: DetailSourceTarget?
     private var generation = UUID()
+    private var running: LoadToken?
+
+    /// Whether the request that owns `loadedKey` was cancelled but has not
+    /// finished unwinding.
+    private final class LoadToken: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: false)
+        var cancelled: Bool { state.withLock { $0 } }
+        func cancel() { state.withLock { $0 = true } }
+    }
     private var publication: Task<Void, Never>?
 
     func cancelPending() {
@@ -65,6 +97,19 @@ final class StreamsLoader: ObservableObject {
 
     func load(item: MediaItem, video: Video?, settings: Settings, forceRefresh: Bool = false, autoplayOnly: Bool = false) async {
         guard !Task.isCancelled else { return }
+        // Leaving and returning at once: the old request still holds this key
+        // and is about to clear it, so nobody would ask again.
+        if running?.cancelled == true { cancelPending() }
+        guard loadedKey != Self.key(item: item, video: video, settings: settings) else { return }
+        let token = LoadToken()
+        running = token
+        await withTaskCancellationHandler {
+            await fetch(item: item, video: video, settings: settings, forceRefresh: forceRefresh, autoplayOnly: autoplayOnly)
+        } onCancel: { token.cancel() }
+        if running === token { running = nil }
+    }
+
+    private func fetch(item: MediaItem, video: Video?, settings: Settings, forceRefresh: Bool, autoplayOnly: Bool) async {
         let type = item.type.rawValue
         let requestID = video?.id ?? item.id
         let key = Self.key(item: item, video: video, settings: settings)
@@ -109,6 +154,7 @@ final class StreamsLoader: ObservableObject {
             }
             await publication?.value
             guard generation == requestGeneration, !Task.isCancelled else { return }
+            if let failure = Self.fixtureFailure { errorMessage = failure }
             if streams.isEmpty { emptyMessage = "No streams found for this title." }
             isLoading = false
             return
@@ -125,6 +171,7 @@ final class StreamsLoader: ObservableObject {
             !selection.excludedAddonIDs.contains(addon.id) && (!autoplayOnly || (selection.sourceScope != .plugins
                 && selection.autoplayAddonIDs?.contains(addon.id) != false))
         }
+        requestedAddons = candidates.map { ($0.id, $0.name) }
         if totalAddons != candidates.count { totalAddons = candidates.count }
         let pluginCount = includePlugins ? PluginStore.shared.sources(type: type).filter { allowedPlugins?.contains($0.repository.id) != false }.count : 0
         let hasPlugins = pluginCount > 0
@@ -144,29 +191,35 @@ final class StreamsLoader: ObservableObject {
         // a slow scraper no longer holds the sheet open.
         let pluginTask: Task<[String], Never>? = hasPlugins ? Task { [weak self] in
             await PluginStreamSources.load(item: item, video: video, allowedRepositories: allowedPlugins) { [weak self] pluginStreams in
-                guard let self, self.generation == requestGeneration, !Task.isCancelled else { return }
+                guard let self, self.generation == requestGeneration, settings.activeProfileID == key.profile,
+                      !Task.isCancelled else { return }
                 collected.append(contentsOf: pluginStreams)
                 self.publish(collected)
             } onPluginFinished: { [weak self] in
-                guard let self, self.generation == requestGeneration, self.pendingPlugins > 0 else { return }
+                guard let self, self.generation == requestGeneration, settings.activeProfileID == key.profile,
+                      !Task.isCancelled, self.pendingPlugins > 0 else { return }
                 self.pendingPlugins -= 1
             }
         } : nil
         defer { pluginTask?.cancel() }
 
-        // Cap fan-out at 4 concurrent addon requests; publish as each lands.
-        await withTaskGroup(of: FetchResult.self) { group in
-            var iterator = candidates.makeIterator()
-            var launched = 0
-            while launched < StreamsLoader.maxConcurrent, let addon = iterator.next() {
-                launched += 1
-                group.addTask { await StreamsLoader.fetch(addon, type: type, id: requestID, forceRefresh: forceRefresh) }
-            }
-            for await result in group {
-                guard generation == requestGeneration, !Task.isCancelled else {
-                    group.cancelAll()
-                    break
+        let servers: ServerLookup?
+        if hasServers {
+            servers = { await MediaServerStreamSources.load(item: item, video: video) }
+        } else { servers = nil }
+        await Self.discover(addons: candidates, servers: servers, fetchAddon: { addon in
+            await Self.fetch(addon, type: type, id: requestID, forceRefresh: forceRefresh)
+        }) { batch in
+            guard generation == requestGeneration, settings.activeProfileID == key.profile,
+                  !Task.isCancelled else { return false }
+            switch batch {
+            case .servers(let rows, let failures):
+                collected.append(contentsOf: rows)
+                if !failures.isEmpty {
+                    failedAddons.append(contentsOf: failures)
+                    failed = true
                 }
+            case .addon(let result):
                 completedAddons += 1
                 addonOutcomes.append(AddonOutcome(id: result.addonID, name: result.name,
                                                   count: result.failed ? nil : result.streams.count))
@@ -180,40 +233,30 @@ final class StreamsLoader: ObservableObject {
                                  addonBase: result.addonBase, addonID: result.addonID,
                                  sourceOrder: addonIndex * 100_000 + index)
                 })
-                publish(collected)
-                if let addon = iterator.next() {
-                    group.addTask { await StreamsLoader.fetch(addon, type: type, id: requestID, forceRefresh: forceRefresh) }
-                }
             }
+            publish(collected)
+            return true
         }
 
-        guard generation == requestGeneration, !Task.isCancelled else { return }
-        if hasServers {
-            let result = await MediaServerStreamSources.load(item: item, video: video)
-            guard generation == requestGeneration, !Task.isCancelled else { return }
-            collected += result.streams
-            if !result.failures.isEmpty { failedAddons += result.failures }
-            failed = failed || !result.failures.isEmpty
-            publish(collected)
-        }
+        guard generation == requestGeneration, settings.activeProfileID == key.profile, !Task.isCancelled else { return }
 
         // Addons (and media servers) are done: stop the main spinner and let
         // plugins trickle in behind a small "still loading" row.
         isLoading = false
         if let pluginTask {
             let pluginFailures = await withTaskCancellationHandler { await pluginTask.value } onCancel: { pluginTask.cancel() }
-            guard generation == requestGeneration, !Task.isCancelled else { return }
+            guard generation == requestGeneration, settings.activeProfileID == key.profile, !Task.isCancelled else { return }
             if !pluginFailures.isEmpty { failedAddons += pluginFailures }
             failed = failed || !pluginFailures.isEmpty
         }
         let proof = await Self.enrichCachedFacts(collected, settings: settings)
         let observedAt = Date()
-        guard generation == requestGeneration, !Task.isCancelled else { return }
+        guard generation == requestGeneration, settings.activeProfileID == key.profile, !Task.isCancelled else { return }
         collected = proof.rows
         if pendingPlugins != 0 { pendingPlugins = 0 }
         publish(collected)
         await publication?.value
-        guard generation == requestGeneration, !Task.isCancelled else { return }
+        guard generation == requestGeneration, settings.activeProfileID == key.profile, !Task.isCancelled else { return }
         if key == Self.key(item: item, video: video, settings: settings) {
             if !autoplayOnly, settings.debrid.providerID == "torbox" {
                 IntegrationsDebridDiagnostics.shared.checked(proof.verified,
@@ -237,6 +280,43 @@ final class StreamsLoader: ObservableObject {
 
     private static let maxConcurrent = 4
 
+    typealias ServerLookup = @MainActor @Sendable () async -> (streams: [ScoredStream], failures: [String])
+    enum DiscoveryBatch: Sendable {
+        case addon(FetchResult)
+        case servers([ScoredStream], [String])
+    }
+
+    /// The server lookup runs beside all four addon slots. Only an addon
+    /// completion frees an addon slot. Both task types inherit cancellation
+    /// and publish through the same generation check on the main actor.
+    static func discover(addons: [InstalledAddon], servers: ServerLookup?,
+                         fetchAddon: @escaping @Sendable (InstalledAddon) async -> FetchResult,
+                         receive: @MainActor (DiscoveryBatch) -> Bool) async {
+        guard !Task.isCancelled else { return }
+        await withTaskGroup(of: DiscoveryBatch.self) { group in
+            var iterator = addons.makeIterator()
+            for _ in 0..<maxConcurrent {
+                guard let addon = iterator.next() else { break }
+                group.addTask { .addon(await fetchAddon(addon)) }
+            }
+            if let servers {
+                group.addTask {
+                    let result = await servers()
+                    return .servers(result.streams, result.failures)
+                }
+            }
+            for await batch in group {
+                guard !Task.isCancelled, receive(batch) else {
+                    group.cancelAll()
+                    break
+                }
+                if case .addon = batch, let addon = iterator.next() {
+                    group.addTask { .addon(await fetchAddon(addon)) }
+                }
+            }
+        }
+    }
+
     private func publish(_ rows: [ScoredStream]) {
         publication?.cancel()
         let request = generation
@@ -255,7 +335,8 @@ final class StreamsLoader: ObservableObject {
             } onCancel: {
                 ordering.cancel()
             }
-            guard let self, let next, !Task.isCancelled, self.generation == request else { return }
+            guard let self, let next, !Task.isCancelled, self.generation == request,
+                  self.loadedKey?.profile == Settings.shared.activeProfileID else { return }
             self.hasPlayableSource = next.hasPlayableSource
             self.streams = next.rows
         }
@@ -301,6 +382,7 @@ final class StreamsLoader: ObservableObject {
             return FetchResult(addonID: addon.id, name: name, logo: logo, addonBase: nil, streams: [], failed: true)
         }
         let base = client.baseURL.absoluteString
+        if forceRefresh, let host = client.baseURL.host { await RateLimiter.shared.allowManualRetry(host: host) }
         do {
             let response = try await client.streams(type: type, id: id, forceRefresh: forceRefresh)
             return FetchResult(addonID: addon.id, name: name, logo: logo, addonBase: base, streams: response.streams ?? [], failed: false)
@@ -322,7 +404,7 @@ final class StreamsLoader: ObservableObject {
         await load(item: item, video: video, settings: settings, forceRefresh: true)
     }
 
-    private struct FetchResult: Sendable {
+    struct FetchResult: Sendable {
         let addonID: UUID
         let name: String
         let logo: String?

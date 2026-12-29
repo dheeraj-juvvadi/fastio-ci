@@ -227,7 +227,7 @@ final class CloudV2WireTests: XCTestCase {
               {"id":3,"type":"torrent","hash":"media-9","file_id":0,"status":"completed","integration":"gofile","download_url":"https://gofile.io.invalid/fake"},
               {"id":4,"type":"webdownload","hash":"media-9","file_id":0,"status":"completed","integration":"gofile","download_url":"file:///tmp/example"},
               {"id":5,"type":"torrent","hash":"media-9","file_id":0,"status":"failed","integration":"gofile","download_url":"https://gofile.io/d/failed"},
-              {"id":6,"type":"torrent","hash":"media-9","file_id":0,"status":"completed","integration":"gofile","download_url":"https://\("fixture"):\("invalid")@gofile.io/d/not-allowed"},
+              {"id":6,"type":"torrent","hash":"media-9","file_id":0,"status":"completed","integration":"gofile","download_url":"https://name:pass@gofile.io/d/not-allowed"},
               {"id":7,"type":"torrent","hash":"media-9","file_id":0,"status":"completed","integration":"gofile","zip":true,"download_url":"https://gofile.io/d/zip"}
             ]}
             """)

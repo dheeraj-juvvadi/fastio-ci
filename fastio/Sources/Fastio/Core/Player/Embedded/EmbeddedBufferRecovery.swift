@@ -28,6 +28,7 @@ struct EmbeddedBufferRecovery {
     private var previousBytes: Int64?
     private var idleSince: TimeInterval?
     private var receivedAt: TimeInterval?
+    private var lowSupplySince: TimeInterval?
     private var automaticRetryUsed = false
     private var lastRetry: TimeInterval?
     private(set) var status = Status.clear
@@ -39,6 +40,7 @@ struct EmbeddedBufferRecovery {
         previousBytes = nil
         idleSince = nil
         receivedAt = nil
+        lowSupplySince = nil
         status = .clear
     }
 
@@ -48,6 +50,8 @@ struct EmbeddedBufferRecovery {
                          health: NvpOriginHealth?, playerIsReceiving: Bool = false) -> Bool {
         if let lastSample, now < lastSample || now - lastSample > 8 { reset() }
         if let anchor, abs(position - anchor) >= 0.25 { reset() }
+        let sampleTime = lastSample
+        let sampleBytes = previousBytes
         lastSample = now
         if start == nil { start = now; anchor = position }
         let elapsed = now - (start ?? now)
@@ -64,6 +68,18 @@ struct EmbeddedBufferRecovery {
         if !noActiveReader { idleSince = nil }
         else if idleSince == nil { idleSince = now }
 
+        // A few packets per second keep the socket alive, but they do not
+        // necessarily refill the decoder. Leave the current video untouched
+        // and expose the existing retry and change-source buttons if stuck.
+        if !seeking, wait == 0, health?.down == false, health?.budgetWaitSeconds == 0,
+           health?.throttleSeconds == 0, let ahead = health?.aheadSeconds, ahead < 0.5,
+           let rate = health?.bitrateBps, rate > 0, let sampleTime, now > sampleTime,
+           let sampleBytes, let bytes, bytes >= sampleBytes,
+           Double(bytes - sampleBytes) * 8 < (now - sampleTime) * rate * 0.75 {
+            if lowSupplySince == nil { lowSupplySince = sampleTime }
+        } else {
+            lowSupplySince = nil
+        }
         guard elapsed >= 5 else { status = .clear; return false }
         if wait > 0 {
             let seconds = Int(min(86_400, ceil(wait)))
@@ -71,9 +87,12 @@ struct EmbeddedBufferRecovery {
             return false
         }
         if seeking { status = .finding; return false }
-        if receiving { status = .receiving; return false }
         if health?.down == true { status = .reconnecting; return false }
         if let lastRetry, now - lastRetry < 45 { status = .waiting; return false }
+        if receiving {
+            status = lowSupplySince.map { now - $0 >= 12 } == true ? .choices : .receiving
+            return false
+        }
         // The helper owns connection backoff. Require two observed zero wait
         // fields and a quiet transport for 30 s. Older helpers stay passive.
         if !automaticRetryUsed, let idleSince, now - idleSince >= 30 {

@@ -355,7 +355,8 @@ private struct SearchPosterTile: View {
                     .customPoster(for: item, size: geometry.size)
             }
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
-            .posterPreview(item: item, hovered: hovering, preferences: posters.previews, profile: profile)
+            .posterPreview(item: item, hovered: hovering, preferences: posters.previews, profile: profile,
+                           onOpen: { onOpenDetails?(item) })
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(alignment: .topTrailing) {
                 if let badgeText {

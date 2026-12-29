@@ -4,7 +4,7 @@
 
 This repository contains reviewed source snapshots for testing the Fastio macOS app, the playback helper and the recommendation engine. It starts with a fresh history. It does not distribute an application.
 
-The workflow runs on a standard macOS runner when changes reach main or a maintainer starts it manually. It skips private copies and forks. The job has read-only access to source, generates its own media fixture and uploads no caches or artifacts.
+The workflow runs on a standard macOS runner when changes reach main or a maintainer starts it manually. It skips private copies and forks. The jobs have read-only access to source and upload no caches. The app job generates its own media fixture and uploads only the `nvp-macos-arm64` playback helper for headless benchmarking. GitHub retains the artifact for one day.
 
 ## Scope
 

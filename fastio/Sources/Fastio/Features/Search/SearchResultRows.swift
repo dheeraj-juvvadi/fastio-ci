@@ -45,7 +45,7 @@ struct SearchResultRow: View {
     let select: () -> Void
     let open: () -> Void
     let play: () -> Void
-    @Environment(\.screenIsActive) private var active
+    @Environment(\.artworkPhase) private var artwork
     @State private var hovered = false
 
     var body: some View {
@@ -119,7 +119,7 @@ struct SearchResultRow: View {
         return Theme.raised2
             .frame(width: size.width, height: size.height)
             .overlay {
-                if active {
+                if artwork != .released {
                     posterArt(size: size).customPoster(for: state.item, on: .search, size: size)
                 }
             }
@@ -179,13 +179,13 @@ struct SearchPersonRow: View {
 struct SearchPortrait: View {
     let person: SearchPerson
     let size: CGFloat
-    @Environment(\.screenIsActive) private var active
+    @Environment(\.artworkPhase) private var artwork
 
     var body: some View {
         Circle().fill(Theme.raised2)
             .frame(width: size, height: size)
             .overlay {
-                if active {
+                if artwork != .released {
                     CachedImage(url: person.photo, targetSize: CGSize(width: size, height: size),
                                 diskOnly: true, placeholder: { initials }, failure: { initials })
                 }

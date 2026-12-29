@@ -1,4 +1,5 @@
 import FastioRecsBridge
+import Foundation
 import SwiftUI
 import Combine
 import OSLog
@@ -104,22 +105,44 @@ func homeHeroLayout(width: CGFloat) -> HomeHeroLayout {
 // addons offer: Cinemeta first, then featured/trending-style catalogs.
 
 enum HomeHeroSourcePlan {
+    static let fallbackLimit = 3
+
     /// Enabled catalogs not already used as hero sources, in saved shelf order.
     static func fallbackIDs(after primary: [String], from all: [String]) -> [String] {
-        let used = Set(primary)
-        return all.filter { !used.contains($0) }
+        var used = Set(primary)
+        return all.filter { used.insert($0).inserted }
     }
 }
 
 /// A hero item together with where it came from. The kicker needs the source
 /// catalog's name and the item's real position in that catalog; the pager
 /// index is meaningless once several sources are interleaved.
-struct HomeHeroEntry: Identifiable, Equatable {
+struct HomeHeroEntry: Identifiable, Equatable, Sendable {
+    let id: String
     let item: MediaItem
     let catalogName: String
     let rank: Int?
 
-    var id: String { "\(item.type.rawValue)/\(item.id)" }
+    init(item: MediaItem, catalogName: String, rank: Int?) {
+        id = Self.id(for: item)
+        self.item = item
+        self.catalogName = catalogName
+        self.rank = rank
+    }
+
+    static func id(for item: MediaItem) -> String { "\(item.type.rawValue)/\(item.id)" }
+
+    var artworkURL: URL? { Self.artworkURL(for: item) }
+
+    static func artworkURL(for item: MediaItem) -> URL? {
+        for value in [item.background, item.poster] {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty,
+                  let url = URL(string: value) else { continue }
+            let scheme = url.scheme?.lowercased()
+            if url.isFileURL || ((scheme == "http" || scheme == "https") && url.host?.isEmpty == false) { return url }
+        }
+        return nil
+    }
 
     /// Round-robin the sources so one large catalog cannot hide another, and
     /// keep each item's own catalog rank (never its position in the merger).
@@ -128,15 +151,17 @@ struct HomeHeroEntry: Identifiable, Equatable {
         limit: Int = 6,
         include: (MediaItem) -> Bool = { _ in true }
     ) -> [HomeHeroEntry] {
+        guard limit > 0 else { return [] }
         var seen = Set<String>()
         var result: [HomeHeroEntry] = []
         let depth = sources.map(\.items.count).max() ?? 0
         outer: for index in 0..<depth {
             for source in sources where index < source.items.count {
                 let item = source.items[index]
-                guard include(item),
-                      seen.insert("\(item.type.rawValue)/\(item.id)").inserted else { continue }
-                result.append(HomeHeroEntry(item: item, catalogName: source.name, rank: index + 1))
+                guard include(item) else { continue }
+                let entry = HomeHeroEntry(item: item, catalogName: source.name, rank: index + 1)
+                guard seen.insert(entry.id).inserted else { continue }
+                result.append(entry)
                 if result.count == limit { break outer }
             }
         }
@@ -146,97 +171,130 @@ struct HomeHeroEntry: Identifiable, Equatable {
 
 @MainActor
 final class HomeHeroLoader: ObservableObject {
+    /// Canonical source order, independent of the order the providers finish.
     @Published private(set) var entries: [HomeHeroEntry]?
-    private var loadedKey: String?
-    private var generation = 0
+    private(set) var activeKey: String?
+    private(set) var finishedKey: String?
+    private var generation: UInt64 = 0
+    let selection = HomeHeroSelection()
+    private var presentation: [HomeHeroEntry]?
+    private typealias Source = (name: String, items: [MediaItem])
+    private static let limit = 8
 
-    typealias ClientFactory = @Sendable (InstalledAddon) -> HomeCatalogClient?
+    /// Both presentations use the same result. Keep the current title even
+    /// when switching from an eight-title desktop to a six-title carousel.
+    func visibleEntries(desktop: Bool) -> [HomeHeroEntry]? {
+        guard !desktop, let presentation, presentation.count > 6 else { return presentation }
+        var visible = Array(presentation.prefix(6))
+        if let id = selection.id, let selected = presentation.dropFirst(6).first(where: { $0.id == id }) {
+            visible[5] = selected
+        }
+        return visible
+    }
+
+    typealias ClientFactory = @Sendable (InstalledAddon) -> (any HomeCatalogClient)?
     private let clientFactory: ClientFactory
 
-    init(clientFactory: @escaping ClientFactory = { $0.makeClient() as HomeCatalogClient? }) {
+    init(clientFactory: @escaping ClientFactory = { $0.makeClient() }) {
         self.clientFactory = clientFactory
     }
 
     func load(sections: [HomeCatalogSection], fallback: [HomeCatalogSection] = [],
-              key: String) async {
-        // Only a completed load for this key short-circuits. An in-flight load
-        // left `entries` nil, so a replacement task must start its own fetch.
-        guard loadedKey == key, entries != nil else {
-            await startLoad(sections: sections, fallback: fallback, key: key)
-            return
-        }
-    }
-
-    private func startLoad(sections: [HomeCatalogSection], fallback: [HomeCatalogSection],
-                           key: String) async {
-        generation += 1
+              key: String, pages: HomeCatalogPages? = nil, preferences: HomePreferences? = nil) async {
+        // A cancelled load can leave a perfectly good first frame. Keep that
+        // frame on reappearance, but only a completed merge can skip the work.
+        guard !Task.isCancelled, finishedKey != key else { return }
+        generation &+= 1
         let token = generation
-        loadedKey = key
-        entries = nil
-        let preferences = Settings.shared.home
-
-        // Every selected hero source is raced; the six-item cap is applied to
-        // the merged, interleaved result below.
-        var result = await mergedEntries(from: sections, preferences: preferences)
-
-        // If every chosen hero source failed (or returned nothing playable),
-        // walk the remaining enabled catalogs until one produces a hero.
-        if result.isEmpty {
-            let allowed = Set(HomeHeroSourcePlan.fallbackIDs(after: sections.map(\.id),
-                                                             from: fallback.map(\.id)))
-            let candidates = fallback.filter { allowed.contains($0.id) }
-            for section in candidates {
-                if Task.isCancelled || token != generation { break }
-                result = await mergedEntries(from: [section], preferences: preferences)
+        if activeKey != key {
+            activeKey = key
+            finishedKey = nil
+            selection.id = nil
+            presentation = nil
+            if entries != nil { entries = nil }
+        }
+        let preferences = preferences ?? Settings.shared.home
+        let now = Date()
+        let eligible: @Sendable (MediaItem) -> Bool = { item in
+            preferences.permits(item, now: now) && HomeHeroEntry.artworkURL(for: item) != nil
+        }
+        var sources = await batches(from: sections, pages: pages, token: token, eligible: eligible)
+        var result = HomeHeroEntry.interleave(sources, limit: Self.limit, include: eligible)
+        if result.isEmpty, token == generation, !Task.isCancelled {
+            // No speculative fan-out across an entire library. Try only a
+            // few distinct, enabled alternatives and stop at the first hit.
+            let ids = HomeHeroSourcePlan.fallbackIDs(after: sections.map(\.id), from: fallback.map(\.id))
+            for id in ids.prefix(HomeHeroSourcePlan.fallbackLimit) {
+                guard token == generation, !Task.isCancelled else { return }
+                guard let section = fallback.first(where: { $0.id == id }) else { continue }
+                sources = await batches(from: [section], pages: pages, token: token, eligible: eligible)
+                result = HomeHeroEntry.interleave(sources, limit: Self.limit, include: eligible)
                 if !result.isEmpty { break }
             }
         }
-
-        // A stale task never writes state. The current task clears the key on
-        // cancellation so the next `.task` runs a fresh load.
-        guard token == generation else { return }
-        guard !Task.isCancelled else {
-            loadedKey = nil
-            return
+        guard token == generation, !Task.isCancelled else { return }
+        finishedKey = key
+        publish(result) { id in
+            // Only a deeply paged selection needs this check. A same-key
+            // retry may legitimately have removed or filtered the old title.
+            result.count == Self.limit && sources.contains { source in
+                source.items.contains { HomeHeroEntry.id(for: $0) == id && eligible($0) }
+            }
         }
+    }
+
+    private func publish(_ result: [HomeHeroEntry], eligibleBeyondLimit: (String) -> Bool = { _ in false }) {
+        guard entries != result else { return }
+        var visible = result
+        // Read selection at publication, after any manual or automatic turns.
+        // Leave the selected tile in its painted slot, including its original
+        // artwork if a higher-ranked duplicate came from a different provider.
+        if let id = selection.id, let previous = presentation,
+           let slot = previous.firstIndex(where: { $0.id == id }),
+           visible.contains(where: { $0.id == id }) || eligibleBeyondLimit(id) {
+            visible.removeAll { $0.id == id }
+            visible.insert(previous[slot], at: min(slot, visible.count))
+            if visible.count > Self.limit { visible.removeLast() }
+        } else {
+            selection.id = visible.first?.id
+        }
+        presentation = visible
         entries = result
     }
 
-    /// Race the candidate catalogs instead of fetching them serially (A4) and
-    /// interleave their results so one large catalog cannot hide another.
-    private func mergedEntries(from candidates: [HomeCatalogSection],
-                               preferences: HomePreferences) async -> [HomeHeroEntry] {
+    private func batches(from candidates: [HomeCatalogSection], pages: HomeCatalogPages?,
+                         token: UInt64, eligible: @Sendable (MediaItem) -> Bool) async -> [Source] {
         let factory = clientFactory
-        let batches = await withTaskGroup(of: (Int, [MediaItem]).self) { group in
+        return await withTaskGroup(of: (Int, [MediaItem]).self) { group in
             for (position, section) in candidates.enumerated() {
                 group.addTask {
-                    guard section.catalog.canDiscover, let client = factory(section.addon) else { return (position, []) }
-                    // No `limit` extra: Cinemeta (and shelves generally) treat an
-                    // unrecognised extra as an error. Trim to 12 after the fact.
+                    guard !Task.isCancelled, section.catalog.canDiscover,
+                          let client = factory(section.addon) else { return (position, []) }
                     do {
-                        let response = try await client.catalog(
-                            type: section.catalog.type,
-                            id: section.requestCatalogID,
-                            skip: nil,
-                            limit: nil
-                        )
-                        return (position, Array(response.metas.prefix(12)))
+                        let page = try await client.homePageOne(section, sharing: pages)
+                        return (position, Array(page.prefix(12)))
                     } catch {
-                        HomeHeroLog.catalogFailed(type: section.catalog.type,
-                                                  id: section.catalog.id,
-                                                  error: error)
+                        if !Task.isCancelled {
+                            HomeHeroLog.catalogFailed(type: section.catalog.type, id: section.catalog.id, error: error)
+                        }
                         return (position, [])
                     }
                 }
             }
-            var collected: [(Int, [MediaItem])] = []
-            for await batch in group { collected.append(batch) }
-            return collected.sorted { $0.0 < $1.0 }
-        }
-
-        let sources = batches.map { (name: candidates[$0.0].title, items: $0.1) }
-        return HomeHeroEntry.interleave(sources) { item in
-            preferences.permits(item) && (item.background != nil || item.poster != nil)
+            var sources = candidates.map { (name: $0.title, items: [MediaItem]()) }
+            for await (position, items) in group {
+                guard token == generation, !Task.isCancelled else {
+                    group.cancelAll()
+                    return []
+                }
+                sources[position].items = items
+                if entries == nil, !items.isEmpty {
+                    let first = HomeHeroEntry.interleave([sources[position]], limit: Self.limit, include: eligible)
+                    if !first.isEmpty { publish(first) }
+                }
+            }
+            guard token == generation, !Task.isCancelled else { return [] }
+            return sources
         }
     }
 
@@ -297,7 +355,7 @@ struct HomeHeroSkeletonView: View {
                 Color.clear.preference(key: HeroWidthKey.self, value: geo.size.width)
             }
         )
-        .onPreferenceChange(HeroWidthKey.self) { width = $0 }
+        .onPreferenceChange(HeroWidthKey.self) { if width != $0 { width = $0 } }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -307,6 +365,32 @@ private extension HeroMetrics {
     static func columnWidth(in width: CGFloat) -> CGFloat {
         guard width > 0 else { return 0 }
         return min(max(width - 96, 0), copyWidth)
+    }
+}
+
+/// Selection changes synchronously. Only the pager and the decoded image
+/// animate, so the button targets and title never wait for the carousel.
+enum HomeHeroTransition: Equatable, Sendable {
+    case immediate, manual, automatic
+
+    init(automatic: Bool, reduceMotion: Bool) {
+        self = reduceMotion ? .immediate : (automatic ? .automatic : .manual)
+    }
+
+    func duration(desktop: Bool) -> TimeInterval {
+        switch self {
+        case .immediate: 0
+        case .manual: 0.18
+        case .automatic: desktop ? 0.4 : 0.5
+        }
+    }
+
+    func animation(desktop: Bool) -> Animation? {
+        switch self {
+        case .immediate: nil
+        case .manual: .easeOut(duration: duration(desktop: desktop))
+        case .automatic: desktop ? NuvioDesktop.standard(400) : .easeInOut(duration: duration(desktop: false))
+        }
     }
 }
 
@@ -322,16 +406,17 @@ struct HomeHeroSection: View {
     var recommendation = false
     /// Shared with the Gallery style so switching keeps the selected title.
     var selection: HomeHeroSelection? = nil
+    var desktopLayout: NuvioHeroLayout? = nil
+    var desktopBackground: MetaBackgroundMode = .normal
     @State private var onscreen = false
     @State private var movieActive = false
     @State private var explicitTrailer: String?
     @State private var finishedTrailer: String?
     @State private var unavailableTrailer: String?
     @State private var resolvedTrailer: (owner: String, key: String)?
-    @State private var index = 0
-    /// False until `index` has taken the shared selection, so the first frame
-    /// already shows the remembered title instead of flashing the first one.
-    @State private var adoptedSelection = false
+    @State private var selectedID: String?
+    @State private var nextAutomaticID: String?
+    @State private var automaticChange = false
     @State private var hovering = false
     @State private var width: CGFloat = 0
     @State private var visible = true
@@ -342,6 +427,7 @@ struct HomeHeroSection: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.screenIsActive) private var screenIsActive
     @Environment(\.mountsBrowseContent) private var mounted
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.railWidth) private var railWidth
@@ -349,19 +435,26 @@ struct HomeHeroSection: View {
     @ObservedObject private var library = LibraryStore.shared
 
     @ObservedObject private var posterPreview = PosterHoverSession.shared
+    @Environment(\.homeScrollActivity) private var homeScroll
 
     private let autoAdvance: TimeInterval = 8
+    private var transition: HomeHeroTransition {
+        HomeHeroTransition(automatic: automaticChange, reduceMotion: reduceMotion)
+    }
 
     private var currentIndex: Int {
-        guard !entries.isEmpty else { return 0 }
-        if !adoptedSelection, let remembered = selection?.index(in: entries.map(\.id)) { return remembered }
-        return index % entries.count
+        guard let id = selectedID ?? selection?.id else { return 0 }
+        return entries.firstIndex(where: { $0.id == id }) ?? 0
     }
     private var currentEntry: HomeHeroEntry? { entries.isEmpty ? nil : entries[currentIndex] }
+    private var nextEntry: HomeHeroEntry? {
+        entries.count > 1 ? entries[(currentIndex + 1) % entries.count] : nil
+    }
 
     /// The carousel moves on its own only when nobody is using it.
     private var autoplaying: Bool {
-        mounted && !reduceMotion && scenePhase == .active && screenIsActive && visible && !hovering
+        mounted && onscreen && !reduceMotion && scenePhase == .active && screenIsActive && visible
+            && trailerRouteActive && !movieActive && homeScroll?.moving != true && (desktopLayout != nil || !hovering)
             && playPendingItemID == nil && trailerRequest == nil && entries.count > 1
     }
 
@@ -369,7 +462,7 @@ struct HomeHeroSection: View {
         guard mounted, !recommendation, !posterPreview.reservesTrailer, let id = currentEntry?.id, id != finishedTrailer, playPendingItemID == nil else { return nil }
         return HomeBannerTrailer.shouldRequest(active: visible && trailerRouteActive && screenIsActive && scenePhase == .active,
             visible: onscreen, movieActive: movieActive, explicit: explicitTrailer == id,
-            automatic: trailerAutoplay, reduceMotion: reduceMotion) ? id : nil
+            automatic: trailerAutoplay, reduceMotion: reduceMotion, scrolling: homeScroll?.moving == true) ? id : nil
     }
 
     private func recordPreview() {
@@ -385,7 +478,7 @@ struct HomeHeroSection: View {
         resolvedTrailer = nil
     }
 
-    private struct Tick: Hashable { let index: Int; let running: Bool; let count: Int }
+    private struct Tick: Equatable { let id: String?; let running: Bool }
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -403,39 +496,22 @@ struct HomeHeroSection: View {
         ZStack(alignment: .bottomLeading) {
             if entries.isEmpty {
                 Theme.raised
-            } else if let trailer = resolvedTrailer, trailer.owner == trailerRequest {
-                VStack(spacing: 0) {
-                    HomeTrailerPlayer(videoID: trailer.key, onCompleted: recordPreview, onFinish: { endTrailer(trailer.owner) })
-                        .id(trailer.owner)
-                        .accessibilityLabel("Trailer for " + (currentEntry?.item.name ?? "selected title"))
-                    HStack {
-                        Text(currentEntry?.item.name ?? "").font(FFont.body.weight(.semibold)).lineLimit(1)
-                        Spacer()
-                        if entries.count > 1 {
-                            Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Previous featured title") {
-                                advance(to: (currentIndex + entries.count - 1) % entries.count)
-                            }
-                            Droplet(icon: "chevron.right", size: 32, accessibilityTitle: "Next featured title") {
-                                advance(to: (currentIndex + 1) % entries.count)
-                            }
-                        }
-                        PillButton(title: "Close preview", icon: "xmark", height: 32) { endTrailer(trailer.owner) }
-                    }
-                    .padding(.horizontal, 32).padding(.vertical, 8)
-                    .background(Theme.canvas)
+            } else if let desktopLayout, let currentEntry {
+                if mounted || voiceOver {
+                    NuvioDesktopHero(
+                        entry: currentEntry, entries: entries, index: currentIndex,
+                        layout: desktopLayout, mode: desktopBackground,
+                        trailerID: resolvedTrailer?.owner == trailerRequest ? resolvedTrailer?.key : nil,
+                        completed: recordPreview, finish: { endTrailer(currentEntry.id) },
+                        open: { onOpenDetails?(currentEntry.item) }, advance: { advance(to: $0) },
+                        transition: transition
+                    )
                 }
             } else {
-                backdrop
-                if !recommendation, let item = currentEntry?.item {
-                    HomeHeroBadges(item: item)
-                        .id(item.id)
-                        .transition(.opacity)
-                }
-                heroContent
-                    .id(currentEntry?.item.id)
-                    .transition(.asymmetric(insertion: .identity,
-                                            removal: .opacity.animation(.easeOut(duration: 0.18))))
-                if !recommendation { tray }
+                // A trailer covers the same mounted artwork. Closing it or
+                // paging during playback must not start another cold decode.
+                if mounted || voiceOver { backdrop }
+                classicForeground
             }
         }
         .frame(maxWidth: .infinity)
@@ -446,10 +522,10 @@ struct HomeHeroSection: View {
                 Color.clear.preference(key: HeroWidthKey.self, value: geo.size.width)
             }
         )
-        .onPreferenceChange(HeroWidthKey.self) { width = $0 }
-        .onScrollVisibilityChange(threshold: 0.65) {
+        .onPreferenceChange(HeroWidthKey.self) { if width != $0 { width = $0 } }
+        .background(HomeShelfMarker(id: "home-hero", threshold: 0.65) {
             if !recommendation, onscreen != $0 { onscreen = $0 }
-        }
+        })
         .onReceive(PlayerBridge.shared.$state.map(\.isActive).removeDuplicates()) {
             if !recommendation, movieActive != $0 { movieActive = $0 }
         }
@@ -457,14 +533,15 @@ struct HomeHeroSection: View {
             resolvedTrailer = nil
             guard let owner = trailerRequest, let item = currentEntry?.item else { return }
             if explicitTrailer != owner { try? await Task.sleep(for: .milliseconds(800)) }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, owner == trailerRequest else { return }
             let key = await HomeBannerTrailer.resolve(item)
             guard !Task.isCancelled, owner == trailerRequest else { return }
             if let key { resolvedTrailer = (owner, key) }
             else { endTrailer(owner, unavailable: true) }
         }
         .onChange(of: currentEntry?.id) { _, id in
-            if let selection, let id { selection.id = id }
+            if selectedID != id { selectedID = id }
+            if let selection, let id, selection.id != id { selection.id = id }
             explicitTrailer = nil
             finishedTrailer = nil
             unavailableTrailer = nil
@@ -473,64 +550,99 @@ struct HomeHeroSection: View {
         .onChange(of: mounted && onscreen && trailerRouteActive && screenIsActive && scenePhase == .active && !movieActive) { _, active in
             if !active { explicitTrailer = nil; resolvedTrailer = nil }
         }
-        .onHover { hovering = $0 }
+        .onHover { if desktopLayout == nil && hovering != $0 { hovering = $0 } }
         .onAppear {
-            visible = true
-            if let selection, let remembered = selection.index(in: entries.map(\.id)) {
-                if remembered != index { index = remembered }
-            } else if let selection, selection.id == nil {
-                selection.id = currentEntry?.id
-            }
-            if !adoptedSelection { adoptedSelection = true }
+            if !visible { visible = true }
+            let id = currentEntry?.id
+            if selectedID != id { selectedID = id }
+            if selection?.id != id { selection?.id = id }
         }
         .onDisappear {
             guard !recommendation else { return }
             if visible { visible = false }
             if playPendingItemID != nil { playPendingItemID = nil }
         }
-        .task(id: Tick(index: index, running: autoplaying, count: entries.count)) {
-            guard autoplaying else { return }
+        // A late catalog can change the next slide without changing this
+        // one. Keep the eight-second clock in sync with the painted pager.
+        .onChange(of: nextEntry?.id, initial: true) { _, next in nextAutomaticID = next }
+        .task(id: Tick(id: currentEntry?.id, running: autoplaying)) {
+            guard autoplaying, let origin = currentEntry?.id else { return }
             try? await Task.sleep(for: .seconds(autoAdvance))
-            guard !Task.isCancelled else { return }
-            advance(to: (index + 1) % entries.count)
+            guard !Task.isCancelled, autoplaying, currentEntry?.id == origin, let nextAutomaticID else { return }
+            select(nextAutomaticID, automatic: true)
         }
         .task(id: upcomingArt, priority: .utility) {
             guard let plan = upcomingArt else { return }
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            await ImagePipeline.shared.prefetch(urls: plan.urls, targetSize: plan.size, scale: plan.scale)
+            guard !Task.isCancelled, homeScroll?.moving != true else { return }
+            await ImagePipeline.shared.prefetch(urls: [plan.url], targetSize: plan.size, scale: plan.scale)
         }
-        .onChange(of: entries.count) { _, count in
-            if index >= count { index = 0 }
+    }
+
+    @ViewBuilder private var classicForeground: some View {
+        if let trailer = resolvedTrailer, trailer.owner == trailerRequest {
+            VStack(spacing: 0) {
+                HomeTrailerPlayer(videoID: trailer.key, onCompleted: recordPreview, onFinish: { endTrailer(trailer.owner) })
+                    .id(trailer.owner)
+                    .accessibilityLabel("Trailer for " + (currentEntry?.item.name ?? "selected title"))
+                HStack {
+                    Text(currentEntry?.item.name ?? "").font(FFont.body.weight(.semibold)).lineLimit(1)
+                    Spacer()
+                    if entries.count > 1 {
+                        Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Previous featured title") {
+                            advance(to: (currentIndex + entries.count - 1) % entries.count)
+                        }
+                        Droplet(icon: "chevron.right", size: 32, accessibilityTitle: "Next featured title") {
+                            advance(to: (currentIndex + 1) % entries.count)
+                        }
+                    }
+                    PillButton(title: "Close preview", icon: "xmark", height: 32) { endTrailer(trailer.owner) }
+                }
+                .padding(.horizontal, 32).padding(.vertical, 8)
+                .background(Theme.canvas)
+            }
+        } else {
+            if !recommendation, let entry = currentEntry {
+                HomeHeroBadges(item: entry.item).id(entry.id)
+            }
+            if mounted || voiceOver {
+                heroContent
+                if !recommendation { tray }
+            }
         }
     }
 
     private func advance(to next: Int) {
-        withAnimation(.easeInOut(duration: reduceMotion ? 0.15 : 0.5)) {
-            index = next
-        }
+        guard entries.indices.contains(next), next != currentIndex else { return }
+        select(entries[next].id, automatic: false)
+    }
+
+    private func select(_ id: String, automatic: Bool) {
+        automaticChange = automatic
+        selectedID = id
+        selection?.id = id
     }
 
     private struct ArtworkPlan: Equatable {
-        let urls: [URL]
+        let url: URL
         let size: CGSize
         let scale: CGFloat
     }
 
     private var upcomingArt: ArtworkPlan? {
-        guard mounted, entries.count > 2, visible, onscreen, width > 0, screenIsActive, scenePhase == .active,
-              trailerRouteActive, !movieActive else { return nil }
-        let urls = (1...min(3, entries.count - 1)).compactMap { step -> URL? in
-            let item = entries[(currentIndex + step) % entries.count].item
-            return (item.background ?? item.poster).flatMap { URL(string: $0) }
-        }
-        return ArtworkPlan(urls: urls, size: CGSize(width: width, height: height), scale: displayScale)
+        guard !recommendation, autoplaying, width > 0,
+              let url = nextEntry?.artworkURL,
+              url != currentEntry?.artworkURL else { return nil }
+        let size = desktopLayout?.imageSize(rail: railWidth) ??
+            HomeClassicBackdrop.imageSize(width: width + railWidth, height: height)
+        return ArtworkPlan(url: url, size: size, scale: displayScale)
     }
 
     // MARK: Layers
 
     private var backdrop: some View {
-        ArtBackdrop(url: (currentEntry?.item.background ?? currentEntry?.item.poster).flatMap(URL.init(string:)),
-                    height: height, diskOnly: recommendation)
+        HomeClassicBackdrop(url: currentEntry?.artworkURL, height: height, diskOnly: recommendation,
+                            transition: transition)
         .contentShape(Rectangle())
         .onTapGesture { if let item = currentEntry?.item { onOpenDetails?(item) } }
         .mask(alignment: .bottomTrailing) {
@@ -555,15 +667,12 @@ struct HomeHeroSection: View {
             VStack(alignment: .leading, spacing: 0) {
                 TitleLogo(title: item.name, logo: item.logo, box: HeroMetrics.logo(width: width, height: height),
                           diskOnly: recommendation)
-                    .riseOnAppear(0)
                 if !recommendation {
                     HeroFacts(item: item)
                         .padding(.top, 18)
-                        .riseOnAppear(1)
                     if let overview = item.description, !overview.isEmpty {
                         HeroOverview(text: overview, lines: height < 520 ? 2 : 3)
                             .padding(.top, 12)
-                            .riseOnAppear(2)
                     }
                     actionRow(for: item)
                         .padding(.top, 22)
@@ -652,7 +761,7 @@ struct HomeHeroSection: View {
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
-        .animation(reduceMotion ? nil : Motion.sheet, value: currentIndex)
+        .animation(transition.animation(desktop: false), value: currentIndex)
         .padding(.trailing, width < 1200 ? 27 : 43)
         .padding(.bottom, HeroMetrics.bottom + 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)

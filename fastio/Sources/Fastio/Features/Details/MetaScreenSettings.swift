@@ -57,6 +57,7 @@ enum MetaSectionKey: String, Codable, CaseIterable, Identifiable, Sendable {
 struct MetaSectionSetting: Codable, Hashable, Identifiable, Sendable {
     var key: MetaSectionKey
     var enabled: Bool
+    var tabGroup: Int?
     var id: String { key.rawValue }
 
     init(_ key: MetaSectionKey, enabled: Bool = true) {
@@ -65,9 +66,38 @@ struct MetaSectionSetting: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+enum NuvioEpisodeRatings: String, CaseIterable, Identifiable, Sendable {
+    case show, hide, hideUnwatched
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .show: "Show"
+        case .hide: "Hide"
+        case .hideUnwatched: "Hide Unwatched"
+        }
+    }
+
+    func shows(watched: Bool) -> Bool { self == .show || (self == .hideUnwatched && watched) }
+}
+
 struct MetaScreenSettings: Codable, Hashable, Sendable {
+    // MetaScreenSettingsRepository.kt. Older profile documents keep all
+    // explicit choices, while a new profile starts in the desktop order.
+    static let nuvioDefaults = Self(
+        sections: [MetaSectionKey.actions, .overview, .episodes, .production, .cast, .comments, .trailers,
+                   .details, .collection, .moreLikeThis].map { MetaSectionSetting($0) },
+        backgroundMode: .dominantColor, episodeStyle: .horizontal, blurUnwatched: false,
+        posterTransition: false, showOverallRatings: true, episodeRatingsVisible: true)
     var sections: [MetaSectionSetting]
     var usesTabs: Bool
+    var desktopTabGrouping: Bool?
+    var shuffleAvailable = false
+    var shuffleShows: [String: NuvioShowShuffle] = [:]
+
+    func shuffle(for id: String, type: MediaType) -> NuvioShowShuffle {
+        guard shuffleAvailable, type == .series || type == .tv else { return NuvioShowShuffle() }
+        return shuffleShows[id] ?? NuvioShowShuffle()
+    }
     var backgroundMode: MetaBackgroundMode
     var episodeStyle: EpisodeCardStyle
     var blurUnwatched: Bool
@@ -76,6 +106,14 @@ struct MetaScreenSettings: Codable, Hashable, Sendable {
     var externalRatingSources: Set<RatingProvider>?
     var showOverallRatings: Bool
     var episodeRatingsVisible: Bool
+    var hideUnwatchedEpisodeRatings: Bool?
+    var episodeRatings: NuvioEpisodeRatings {
+        get { episodeRatingsVisible ? (hideUnwatchedEpisodeRatings == true ? .hideUnwatched : .show) : .hide }
+        set {
+            episodeRatingsVisible = newValue != .hide
+            hideUnwatchedEpisodeRatings = newValue == .hideUnwatched
+        }
+    }
     var heroTrailer: Bool
 
     init(
@@ -101,9 +139,10 @@ struct MetaScreenSettings: Codable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case sections, usesTabs, backgroundMode, episodeStyle, blurUnwatched
+        case shuffleAvailable, shuffleShows
+        case sections, usesTabs, desktopTabGrouping, backgroundMode, episodeStyle, blurUnwatched
         case externalRatingsEnabled, externalRatingSources
-        case posterTransition, showOverallRatings, episodeRatingsVisible, heroTrailer
+        case posterTransition, showOverallRatings, episodeRatingsVisible, hideUnwatchedEpisodeRatings, heroTrailer
     }
 
     init(from decoder: Decoder) throws {
@@ -111,6 +150,9 @@ struct MetaScreenSettings: Codable, Hashable, Sendable {
         let saved = (try? c.decodeIfPresent([MetaSectionSetting].self, forKey: .sections)) ?? []
         sections = MetaScreenSettings.normalised(saved)
         usesTabs = (try? c.decodeIfPresent(Bool.self, forKey: .usesTabs)) ?? false
+        desktopTabGrouping = try? c.decodeIfPresent(Bool.self, forKey: .desktopTabGrouping)
+        shuffleAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .shuffleAvailable)) ?? false
+        shuffleShows = (try? c.decodeIfPresent([String: NuvioShowShuffle].self, forKey: .shuffleShows)) ?? [:]
         backgroundMode = (try? c.decodeIfPresent(MetaBackgroundMode.self, forKey: .backgroundMode)) ?? .normal
         episodeStyle = (try? c.decodeIfPresent(EpisodeCardStyle.self, forKey: .episodeStyle)) ?? .horizontal
         blurUnwatched = (try? c.decodeIfPresent(Bool.self, forKey: .blurUnwatched)) ?? true
@@ -119,6 +161,7 @@ struct MetaScreenSettings: Codable, Hashable, Sendable {
         externalRatingSources = try? c.decodeIfPresent(Set<RatingProvider>.self, forKey: .externalRatingSources)
         showOverallRatings = (try? c.decodeIfPresent(Bool.self, forKey: .showOverallRatings)) ?? true
         episodeRatingsVisible = (try? c.decodeIfPresent(Bool.self, forKey: .episodeRatingsVisible)) ?? false
+        hideUnwatchedEpisodeRatings = try? c.decodeIfPresent(Bool.self, forKey: .hideUnwatchedEpisodeRatings)
         heroTrailer = (try? c.decodeIfPresent(Bool.self, forKey: .heroTrailer)) ?? false
     }
 
@@ -169,10 +212,11 @@ struct MetaScreenSettings: Codable, Hashable, Sendable {
 
 extension Settings {
     var metaScreen: MetaScreenSettings {
-        get { activeProfileData.meta ?? MetaScreenSettings() }
+        get { activeProfileData.meta ?? (appearance.interfaceTheme == .nuvio ? .nuvioDefaults : MetaScreenSettings()) }
         set {
             guard let profileID = activeProfileID else { return }
             var profile = activeProfileData
+            guard profile.meta != newValue else { return }
             profile.meta = newValue
             perProfile[profileID.uuidString] = profile
         }
@@ -189,5 +233,81 @@ extension MetaScreenSettings {
         if let externalRatingSources { return externalRatingSources }
         if legacy.mdblistEnabled { return Set(legacy.ratingSources.compactMap(RatingProvider.init(wire:))) }
         return Set(RatingProvider.allCases)
+    }
+}
+
+
+/// Desktop MetaScreenSettingsRepository.kt supports three independent tab
+/// groups, each with up to three sections. List episodes stay outside a group
+/// without losing the saved choice when switching back to horizontal cards.
+extension MetaScreenSettings {
+    struct Group: Identifiable, Equatable {
+        let id: String
+        var sections: [MetaSectionKey]
+    }
+
+    /// Desktop owns the overview and main actions in its always-present
+    /// hero. They cannot be disabled, moved or assigned to another tab.
+    var desktopSections: [MetaSectionSetting] { sections.filter { !$0.key.isPinned } }
+
+    /// The upstream Shuffle repository and external rating providers have
+    /// separate lifecycles. Resetting the detail layout leaves both intact.
+    mutating func resetDesktopLayout() {
+        var defaults = Self.nuvioDefaults
+        defaults.shuffleAvailable = shuffleAvailable
+        defaults.shuffleShows = shuffleShows
+        defaults.externalRatingsEnabled = externalRatingsEnabled
+        defaults.externalRatingSources = externalRatingSources
+        self = defaults
+    }
+
+    @discardableResult
+    mutating func moveDesktop(_ key: MetaSectionKey, to target: MetaSectionKey) -> Bool {
+        let rows = desktopSections
+        guard key != target, let source = rows.firstIndex(where: { $0.key == key }),
+              let destination = rows.firstIndex(where: { $0.key == target }) else { return false }
+        move(from: IndexSet(integer: source), to: destination > source ? destination + 1 : destination)
+        return true
+    }
+
+    func canGroup(_ section: MetaSectionKey, in group: Int?) -> Bool {
+        guard section.isTabbable else { return false }
+        guard let group else { return true }
+        return (1...3).contains(group) && sections.filter { $0.key != section && $0.tabGroup == group }.count < 3
+    }
+
+    mutating func assign(_ key: MetaSectionKey, to group: Int?) {
+        guard canGroup(key, in: group), let index = sections.firstIndex(where: { $0.key == key }) else { return }
+        desktopTabGrouping = true
+        sections[index].tabGroup = group
+    }
+
+    func desktopGroups(available: [MetaSectionKey]) -> [Group] {
+        let visible = Set(available)
+        let enabled = sections.filter { $0.enabled && !$0.key.isPinned }
+        if usesTabs && desktopTabGrouping == nil && !enabled.contains(where: { $0.tabGroup != nil }) {
+            // A profile saved by the original Fastio all-in-one tab setting.
+            let keys = enabled.map(\.key).filter { visible.contains($0) }
+            return keys.isEmpty ? [] : [Group(id: "legacy", sections: keys)]
+        }
+        var groups = [Group]()
+        var byID = [Int: Int]()
+        for item in enabled {
+            if usesTabs, let id = item.tabGroup, (1...3).contains(id),
+               item.key != .episodes || episodeStyle == .horizontal {
+                let index = byID[id] ?? groups.count
+                if byID[id] == nil {
+                    byID[id] = index
+                    groups.append(Group(id: "group-\(id)", sections: []))
+                }
+                if !visible.contains(item.key) { continue }
+                if groups[index].sections.count < 3 {
+                    groups[index].sections.append(item.key)
+                    continue
+                }
+            }
+            if visible.contains(item.key) { groups.append(Group(id: item.id, sections: [item.key])) }
+        }
+        return groups.filter { !$0.sections.isEmpty }
     }
 }

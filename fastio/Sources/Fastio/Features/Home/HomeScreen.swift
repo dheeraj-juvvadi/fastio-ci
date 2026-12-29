@@ -1,4 +1,5 @@
 import FastioRecsBridge
+import Foundation
 import SwiftUI
 
 // MARK: - Home tab
@@ -24,6 +25,68 @@ private struct HomePlayRequest: Hashable {
     let item: MediaItem
 }
 
+/// Used only in the key and focus handlers. Attaching a lazy shelf must not
+/// invalidate the hero or the rest of the catalog.
+private final class HomeKeyboardRows {
+    var items: [String: [String]] = [:]
+}
+
+/// Snapshot only the inputs that affect Home's source and shelf order. Width,
+/// scroll, watch history, artwork arrivals and hero style don't rebuild it.
+struct HomeSectionPlan {
+    struct Revision: Equatable {
+        let profile: UUID?
+        let addons: [InstalledAddon]
+        let shelves: [HomeShelfPreference]
+        let followAddons: Bool
+        let hideUnreleased: Bool
+        let collections: [UserCollection]
+
+        init(profile: UUID?, addons: [InstalledAddon], home: HomePreferences, collections: [UserCollection]) {
+            self.profile = profile
+            self.addons = addons
+            shelves = home.shelves
+            followAddons = home.followAddonsOrder
+            hideUnreleased = home.hideUnreleased
+            self.collections = collections
+        }
+    }
+
+    let revision: Revision
+    let pages: HomeCatalogPages
+    private let available: [HomeCatalogSection]
+    let layout: HomeShelfLayout
+    let hero: [HomeCatalogSection]
+    let fallback: [HomeCatalogSection]
+    let heroKey: String?
+
+    init(_ revision: Revision, reusing previous: HomeSectionPlan? = nil) {
+        self.revision = revision
+        if let previous, previous.revision.profile == revision.profile, previous.revision.addons == revision.addons {
+            pages = previous.pages
+            available = previous.available
+        } else {
+            pages = HomeCatalogPages(profile: revision.profile)
+            available = HomeCatalogSection.sections(addons: revision.addons.filter(\.enabled))
+        }
+        let preferences = HomePreferences(followAddons: revision.followAddons, hideUnreleased: revision.hideUnreleased,
+                                          shelves: revision.shelves)
+        // CollectionStore's pinned group already preserves insertion order.
+        let layout = HomeShelfLayout(preferences, available: available, pinned: revision.collections.filter(\.pinToTop))
+        self.layout = layout
+        fallback = layout.ids.compactMap { layout.catalogs[$0] }
+        hero = preferences.ordered(fallback, heroOnly: true)
+        if hero.isEmpty {
+            heroKey = nil
+        } else if let previous, previous.pages === pages, previous.revision.hideUnreleased == revision.hideUnreleased,
+                  previous.hero == hero, previous.fallback == fallback {
+            heroKey = previous.heroKey
+        } else {
+            heroKey = UUID().uuidString
+        }
+    }
+}
+
 struct HomeScreen: View {
     /// Detail navigation hook. AppShell wires this to its route/selection state;
     /// when nil the file still builds and the home content renders standalone.
@@ -42,21 +105,56 @@ struct HomeScreen: View {
     @State private var viewportHeight: CGFloat = 900
     @State private var showingContinueWatching = false
     @FocusState private var focusedCard: String?
-    @State private var rowItems: [String: [String]] = [:]
+    @State private var keyboard = HomeKeyboardRows()
+    @State private var scrollActivity = HomeScrollActivity()
+    @State private var premiereFeed = NuvioPremiereFeed()
+    @State private var shuffled: NuvioHomeShuffle?
+    @State private var shuffleVisit = UUID()
+    private var shuffleRequest: NuvioHomeShuffle.Request? {
+        guard Theme.isNuvio, mayPrepare, settings.home.showContinueWatching,
+              settings.metaScreen.shuffleAvailable else { return nil }
+        return .init(owner: .current, settings: settings.metaScreen, rows: history.continueWatching)
+    }
+    @State private var releaseTick: Date?
+    private var premiereCandidates: [NuvioPremiereCandidate] {
+        guard Theme.isNuvio, mayPrepare, settings.home.showPremieres, settings.home.showContinueWatching else { return [] }
+        return NuvioPosterMembership.shared.index?.candidates ?? []
+    }
+
+    private var premiereRequest: NuvioPremiereFeed.Request? {
+        let candidates = premiereCandidates
+        guard !candidates.isEmpty else { return nil }
+        return .init(owner: .current, candidates: candidates)
+    }
 
     @State private var path = NavigationPath()
     @State private var width: CGFloat = 0
-    /// The hero's selected title, kept while switching Classic ↔ Gallery.
-    @State private var heroSelection = HomeHeroSelection()
     @State private var forYouMemory = HomeForYouMemory()
     @Environment(\.screenIsActive) private var screenIsActive
     @Environment(\.mountsBrowseContent) private var mounted
     @Environment(\.artworkIsVisible) private var tabVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Derived once per addon change instead of on every `body` pass (A6).
-    @State private var sections: [HomeCatalogSection] = []
+    /// nil means the profile hasn't hydrated. A ready plan can legitimately
+    /// have no sources, in which case Home never starts an empty hero task.
+    @State private var sectionPlan: HomeSectionPlan?
+    private var currentPlan: HomeSectionPlan? {
+        guard let sectionPlan, sectionPlan.revision.profile == settings.activeProfileID else { return nil }
+        return sectionPlan
+    }
 
-    private var padding: CGFloat { homeSectionHorizontalPadding(width) }
+    @Environment(\.railWidth) private var railWidth
+    @Environment(\.catalogCardStyle) private var posterStyle
+    @Environment(\.nuvioTopNavigation) private var topNavigation
+    private var desktopLayout: NuvioHeroLayout {
+        NuvioHeroLayout(width: width > 0 ? width : 1280 - railWidth, height: viewportHeight, rail: railWidth)
+    }
+    private var padding: CGFloat {
+        if Theme.isNuvio {
+            let scale = desktopLayout.scale
+            return NuvioHeroLayout.inset(width / scale) * scale
+        }
+        return homeSectionHorizontalPadding(width)
+    }
     private var mayPrepare: Bool { mounted && (tabVisible ?? screenIsActive) && path.isEmpty }
     private var resumeRequest: [WatchHistoryEntry]? {
         guard mayPrepare, settings.home.showContinueWatching, !SnapshotHarness.isActive else { return nil }
@@ -64,30 +162,30 @@ struct HomeScreen: View {
     }
     /// `nil` entries means the hero is still loading; an empty result hides it
     /// so Keep watching moves up under the window chrome.
-    private var heroVisible: Bool {
-        guard settings.home.showHero else { return false }
-        guard let entries = heroLoader.entries else { return true }
-        return !entries.isEmpty
-    }
-    private var heroSections: [HomeCatalogSection] { settings.home.ordered(sections, heroOnly: true) }
-    private var heroKey: String {
-        "\(settings.activeProfileID?.uuidString ?? "")/\(settings.home.showHero)/\(settings.home.hideUnreleased)/"
-            + heroSections.map { String($0.requestIdentity.hashValue) }.joined(separator: ",")
-            + "/" + sections.map { String($0.requestIdentity.hashValue) }.joined(separator: ",")
+    private var heroEntries: [HomeHeroEntry]? {
+        guard let plan = currentPlan else { return nil }
+        guard let key = plan.heroKey else { return [] }
+        guard heroLoader.activeKey == key else { return nil }
+        return heroLoader.visibleEntries(desktop: Theme.isNuvio)
     }
 
     var body: some View {
+        let revision = HomeSectionPlan.Revision(profile: settings.activeProfileID, addons: settings.addons,
+                                                home: settings.home, collections: collections.collections)
+        let plan = currentPlan
+        let heroRequest = mayPrepare && settings.home.showHero ? plan?.heroKey : nil
+        let entries = heroEntries
+        let heroVisible = settings.home.showHero && entries?.isEmpty != true
         NavigationStack(path: $path) {
-            ScrollViewReader { proxy in
-            ScrollView {
+            HomeScrollSurface(activity: scrollActivity) {
                 VStack(alignment: .leading, spacing: 0) {
                     if heroVisible {
-                        if let entries = heroLoader.entries {
+                        if let entries {
                             // Both styles take the same height, so switching
                             // never moves the shelves below.
                             ZStack {
-                                if settings.home.heroStyle == .gallery {
-                                    HomeHeroGallery(entries: entries, height: heroHeight, selection: heroSelection,
+                                if !Theme.isNuvio && settings.home.heroStyle == .gallery {
+                                    HomeHeroGallery(entries: entries, height: heroHeight, selection: heroLoader.selection,
                                                     onOpenDetails: open, onPlay: playTitle)
                                         .transition(.opacity)
                                 } else {
@@ -99,7 +197,9 @@ struct HomeScreen: View {
                                         trailerAutoplay: settings.home.playsBannerTrailers,
                                         trailerRouteActive: path.isEmpty && collectionRequest == nil
                                             && shuffleTarget == nil && !showingContinueWatching && !showingResumeError,
-                                        selection: heroSelection
+                                        selection: heroLoader.selection,
+                                        desktopLayout: Theme.isNuvio ? desktopLayout : nil,
+                                        desktopBackground: settings.home.homeBackgroundMode
                                     )
                                     .transition(.opacity)
                                 }
@@ -111,37 +211,41 @@ struct HomeScreen: View {
                         }
                     }
                     content
-                        .padding(.top, heroVisible ? 4 : 56)
+                        .padding(.top, Theme.isNuvio ? (heroVisible ? 12 * desktopLayout.scale : topNavigation ? 112 : 56) : heroVisible ? 4 : 56)
                         .padding(.bottom, 48)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    GeometryReader { geo in
-                        Color.clear.preference(key: ScreenWidthKey.self, value: geo.size.width)
-                    }
-                )
                 .id("home-top")
             }
-            .scrollClipDisabled()
-            .artPage()
+            .onDisappear { scrollActivity.reset() }
+            .background {
+                if Theme.isNuvio {
+                    NuvioPageBackground(tint: scrollActivity.surfaceTint, ambient: scrollActivity.ambient).ignoresSafeArea()
+                } else {
+                    PageWash(art: scrollActivity.ambient).ignoresSafeArea()
+                }
+            }
+            .preference(key: ArtContextPreferenceKey.self, value: scrollActivity.overArt)
             .background {
                 GeometryReader { geometry in
                     Color.clear
+                        .preference(key: ScreenWidthKey.self, value: geometry.size.width)
                         .onAppear { viewportHeight = geometry.size.height }
                         .onChange(of: geometry.size.height) { _, height in viewportHeight = height }
                 }
             }
             .onChange(of: screenIsActive) { _, isActive in
                 guard isActive, !settings.home.preservesHomeFocus else { return }
-                proxy.scrollTo("home-top", anchor: .top)
+                scrollActivity.page?.reveal("home-top", animated: false)
             }
             .onChange(of: focusedCard) { previous, current in
+                let rowItems = keyboard.items
                 let previousRow = rowItems.first { $0.value.contains(previous ?? "") }?.key
                 let currentRow = rowItems.first { $0.value.contains(current ?? "") }?.key
                 // Calm: scroll only as far as needed to show the row. A row
                 // that is already on screen does not move at all.
                 if let currentRow, previousRow != currentRow {
-                    withAnimation(reduceMotion ? nil : Motion.sheet) { proxy.scrollTo(currentRow) }
+                    scrollActivity.page?.reveal(currentRow, animated: !reduceMotion)
                 }
             }
             .navigationDestination(for: HomeCatalogSection.self) { section in
@@ -157,6 +261,11 @@ struct HomeScreen: View {
             .navigationDestination(for: HomePlayRequest.self) { request in
                 DetailScreen(item: request.item, autoPlay: true)
             }
+        }
+        .overlay(alignment: .bottom) {
+            if Theme.isNuvio && mayPrepare && screenIsActive && !showingContinueWatching &&
+                collectionRequest == nil && shuffleTarget == nil {
+                NuvioLaunchPrompt { play($0, false) }
             }
         }
         .environment(\.pushTitle, PushTitleAction { path.append($0) })
@@ -165,23 +274,33 @@ struct HomeScreen: View {
             AppNavigator.shared.requestedTitle = nil
             path.append(request.item)
         }
-        .task {
-            if sections.isEmpty { sections = HomeCatalogSection.sections(from: settings) }
+        .onChange(of: revision, initial: true) { _, next in
+            guard sectionPlan?.revision != next else { return }
+            sectionPlan = HomeSectionPlan(next, reusing: sectionPlan)
         }
-        .task(id: mayPrepare ? heroKey : nil) {
-            if mayPrepare, settings.home.showHero {
-                await heroLoader.load(sections: heroSections, fallback: sections, key: heroKey)
-            }
+        .task(id: heroRequest) {
+            guard let plan, let heroRequest else { return }
+            await heroLoader.load(sections: plan.hero, fallback: plan.fallback, key: heroRequest, pages: plan.pages,
+                                  preferences: HomePreferences(hideUnreleased: plan.revision.hideUnreleased))
         }
-        .onChange(of: settings.addons) { _, _ in
-            sections = HomeCatalogSection.sections(from: settings)
+        .task(id: shuffleRequest) { [shuffleRequest] in
+            guard let request = shuffleRequest else { return }
+            let result = await NuvioHomeShuffle.load(request, visit: shuffleVisit)
+            guard !Task.isCancelled, let result, result.request == self.shuffleRequest else { return }
+            if shuffled?.request != result.request || shuffled?.episodes != result.episodes { shuffled = result }
+        }
+        .onChange(of: mayPrepare) { _, active in
+            if active && settings.metaScreen.shuffleAvailable { shuffleVisit = UUID() }
+        }
+        .task(id: premiereRequest) { [premiereRequest] in
+            if let premiereRequest { await premiereFeed.update(premiereRequest) }
         }
         .onChange(of: resumeRequest, initial: true) { _, rows in
             ContinueWatchingPrefetcher.shared.prefetch(rows ?? [])
             guard let rows else { return }
             ContinueWatchingMetadata.shared.enrich(rows)
         }
-        .onPreferenceChange(ScreenWidthKey.self) { width = $0 }
+        .onPreferenceChange(ScreenWidthKey.self) { if width != $0 { width = $0 } }
         .onChange(of: resumePlayback.errorMessage) { _, error in showingResumeError = error != nil }
         .alert("Could not resume", isPresented: $showingResumeError) {
             Button("OK", role: .cancel) {}
@@ -213,11 +332,14 @@ struct HomeScreen: View {
                     }, onPlay: { entry, startOver in
                         showingContinueWatching = false
                         play(entry, startOver)
+                    }, onChooseSource: { entry in
+                        showingContinueWatching = false
+                        playManually(entry)
                     }, expanded: true)
                     .padding(.vertical, 24)
                 }
                 .background(Theme.canvas)
-                .navigationTitle("Keep watching")
+                .navigationTitle(Theme.isNuvio ? "Continue Watching" : "Keep watching")
                 .toolbar { Button("Done") { showingContinueWatching = false }.buttonStyle(.glass) }
             }
             .frame(minWidth: 800, minHeight: 420)
@@ -225,83 +347,121 @@ struct HomeScreen: View {
     }
 
     /// Keep artwork prominent while leaving the first shelf visible.
-    private var heroHeight: CGFloat { HeroMetrics.height(viewport: viewportHeight) }
+    private var heroHeight: CGFloat {
+        Theme.isNuvio ? desktopLayout.heroHeight : HeroMetrics.height(viewport: viewportHeight)
+    }
 
     @ViewBuilder
     private var content: some View {
         let home = settings.home
-        let shelfPlan = displayedShelves
-        let rows = home.showContinueWatching ? history.continueWatching : []
+        let plan = currentPlan
+        let hasCatalogs = plan?.layout.ids.isEmpty != true
+        let shelfLimit = NuvioPosterMetrics(style: posterStyle, scale: Theme.isNuvio ? desktopLayout.scale : nil)
+            .previewLimit(width: width, padding: padding)
+        let source = home.showContinueWatching ? history.continueWatching : []
+        let selected = shuffled?.request == shuffleRequest ? shuffled : nil
+        let rows = selected?.apply(to: source) ?? source
         let separatesUpcoming = home.continueWatchingSort == .upcoming
-        let mainEntries = separatesUpcoming ? rows.filter { $0.progress > 0 } : rows
-        let upcomingEntries = separatesUpcoming ? upcomingEntries(in: rows, preferences: home) : []
-        LazyVStack(alignment: .leading, spacing: 26) {
+        let now = max(releaseTick ?? .distantPast, Date())
+        let desktop = Theme.isNuvio ? NuvioContinueRows(history: rows, preferences: home,
+            candidates: premiereCandidates, fetched: premiereFeed.episodes, now: now) : nil
+        let previews = (desktop?.episodes ?? [:]).merging(selected?.episodes ?? [:]) { _, picked in picked }
+        let mainEntries = desktop?.main ?? (separatesUpcoming ? rows.filter { $0.progress > 0 } : rows)
+        let upcomingEntries = desktop?.upcoming ?? (separatesUpcoming ? upcomingEntries(in: rows, preferences: home) : [])
+        let firstShelf = mainEntries.isEmpty && upcomingEntries.isEmpty ? plan?.layout.ids.first : nil
+        VStack(alignment: .leading, spacing: 26) {
             if !mainEntries.isEmpty {
                 HomeContinueWatchingSection(
                     entries: mainEntries,
                     sectionPadding: padding,
                     onSeeAll: { showingContinueWatching = true },
                     onOpenDetails: open,
-                    onPlay: play, rowFocus: $focusedCard, rowID: "continue-watching"
+                    onPlay: play, onChooseSource: playManually, rowFocus: $focusedCard, rowID: "continue-watching", pageWidth: width, premieres: previews
                 )
                 .id("continue-watching")
+                .background(HomeShelfMarker(id: "continue-watching"))
             }
             if !upcomingEntries.isEmpty {
                 HomeContinueWatchingSection(entries: upcomingEntries, sectionPadding: padding,
                                             onSeeAll: { showingContinueWatching = true },
                                             onOpenDetails: open, title: "Upcoming.", onPlay: play,
-                                            rowFocus: $focusedCard, rowID: "upcoming")
+                                            onChooseSource: playManually, rowFocus: $focusedCard, rowID: "upcoming",
+                                            pageWidth: width, premieres: desktop?.episodes ?? [:], firstShelf: mainEntries.isEmpty)
                     .id("upcoming")
+                    .background(HomeShelfMarker(id: "upcoming"))
             }
 
-            if path.isEmpty, collectionRequest == nil, shuffleTarget == nil,
-               !showingContinueWatching {
-                HomeForYouSlot(snapshotPage: snapshotRecommendations, memory: forYouMemory,
-                               padding: padding, width: width, heroHeight: heroHeight,
-                               focus: $focusedCard, open: open, play: playTitle, playEpisode: playFeaturedEpisode) {
-                    if shelfPlan.ids.isEmpty { emptyState }
-                }
-            } else if shelfPlan.ids.isEmpty {
-                emptyState
-            }
-            if !shelfPlan.ids.isEmpty {
+            if !Theme.isNuvio { forYouSlot(hasCatalogs: hasCatalogs) }
+            if let plan, !plan.layout.ids.isEmpty {
+                let shelfPlan = plan.layout
                 ForEach(shelfPlan.ids, id: \.self) { id in
                     if let section = shelfPlan.catalogs[id] {
-                        HomeCatalogSectionView(section: section, sectionPadding: padding,
-                                               isTop10: section.id == shelfPlan.top10,
+                        HomeCatalogSectionView(section: section, pages: plan.pages, firstShelf: id == firstShelf,
+                                               sectionPadding: padding, previewLimit: shelfLimit,
+                                               isTop10: !Theme.isNuvio && section.id == shelfPlan.top10,
                                                onSeeAll: { path.append($0) }, onOpenDetails: open,
                                                onShuffle: { shuffleTarget = HomeShuffleTarget(item: $0) },
                                                onPlay: playTitle, rowFocus: $focusedCard)
                             .id(id)
                     } else if let collection = shelfPlan.collections[id] {
+                        let preview = HomeShelfPreview(collection.items.lazy.map(\.mediaItem), limit: shelfLimit) {
+                            home.permits($0, now: now)
+                        }
                         HomeCatalogRowSection(title: collectionTitle(collection, shelfID: id),
-                                              items: Array(collection.items.lazy.map(\.mediaItem).filter { home.permits($0) }.prefix(18)),
-                                              sectionPadding: padding, onSeeAll: { collectionRequest = collection }, onOpenDetails: open,
+                                              items: preview.items,
+                                              sectionPadding: padding, onSeeAll: { collectionRequest = collection },
+                                              showSeeAll: !Theme.isNuvio || preview.hasOverflow, onOpenDetails: open,
                                               onShuffle: {
                                                   if let item = collection.items.map(\.mediaItem).filter({ settings.home.permits($0) }).randomElement() {
                                                       shuffleTarget = HomeShuffleTarget(item: item)
                                                   }
                                               }, onPlay: playTitle, rowFocus: $focusedCard, rowID: id)
+                            .modifier(HomeShelfDemand(id: id, first: id == firstShelf))
                             .id(id)
+                            .background(HomeShelfMarker(id: id))
                     }
                 }
             }
+            if Theme.isNuvio { forYouSlot(hasCatalogs: hasCatalogs) }
         }
-        .onPreferenceChange(HomeRowItemsKey.self) { if rowItems != $0 { rowItems = $0 } }
+        .task(id: mayPrepare ? desktop?.nextChange : nil) {
+            guard mayPrepare, let date = desktop?.nextChange else { return }
+            do { try await Task.sleep(for: .seconds(max(0.1, date.timeIntervalSinceNow))) } catch { return }
+            if !Task.isCancelled { releaseTick = Date() }
+        }
+        .onPreferenceChange(HomeRowItemsKey.self) { [keyboard] rows in keyboard.items = rows }
+        .onReceive(scrollActivity.moveRequests) { origin, direction in _ = moveRow(direction, from: origin) }
         .onKeyPress(.upArrow) { moveRow(-1) }
         .onKeyPress(.downArrow) { moveRow(1) }
     }
 
-    private func moveRow(_ direction: Int) -> KeyPress.Result {
+    @ViewBuilder private func forYouSlot(hasCatalogs: Bool) -> some View {
+        if path.isEmpty, collectionRequest == nil, shuffleTarget == nil, !showingContinueWatching {
+            HomeForYouSlot(snapshotPage: snapshotRecommendations, memory: forYouMemory,
+                           padding: padding, width: width, heroHeight: heroHeight,
+                           focus: $focusedCard, open: open, play: playTitle, playEpisode: playFeaturedEpisode) {
+                if !hasCatalogs { emptyState }
+            }
+        } else if !hasCatalogs {
+            emptyState
+        }
+    }
+
+    private func moveRow(_ direction: Int, from origin: String? = nil) -> KeyPress.Result {
         let page = snapshotRecommendations ?? ForYouHost.shared.page
         let forYou = page?.rows.map { "for-you/" + $0.id } ?? []
-        let order = ["continue-watching", "upcoming", HomeSpotlightLayout.rowID] + forYou + displayedShelves.ids
-        let rows = order.compactMap { rowItems[$0] }.filter { !$0.isEmpty }
-        guard let current = focusedCard,
-              let rowIndex = rows.firstIndex(where: { $0.contains(current) }),
-              let column = rows[rowIndex].firstIndex(of: current) else { return .ignored }
+        let recommendations = [HomeSpotlightLayout.rowID] + forYou
+        let catalogs = currentPlan?.layout.ids ?? []
+        let order = ["continue-watching", "upcoming"] + (Theme.isNuvio ? catalogs + recommendations : recommendations + catalogs)
+        let rows = order.filter { keyboard.items[$0]?.isEmpty == false }
+        guard let current = origin ?? focusedCard,
+              let rowIndex = rows.firstIndex(where: { keyboard.items[$0]?.contains(current) == true }),
+              let column = keyboard.items[rows[rowIndex]]?.firstIndex(of: current) else { return .ignored }
         let target = min(max(rowIndex + direction, 0), rows.count - 1)
-        focusedCard = rows[target][min(column, rows[target].count - 1)]
+        let id = rows[target]
+        guard let items = keyboard.items[id], !items.isEmpty else { return .ignored }
+        let index = min(column, items.count - 1)
+        if !scrollActivity.focus(row: id, index: index) { focusedCard = items[index] }
         return .handled
     }
 
@@ -374,10 +534,6 @@ struct HomeScreen: View {
         if let onOpenDetails { onOpenDetails(item) } else { path.append(item) }
     }
 
-    private var displayedShelves: HomeShelfLayout {
-        HomeShelfLayout(settings.home, available: sections, pinned: collections.ordered.filter(\.pinToTop))
-    }
-
     private func upcomingEntries(in rows: [WatchHistoryEntry], preferences: HomePreferences) -> [WatchHistoryEntry] {
         var dated: [(row: WatchHistoryEntry, release: Date)] = []
         for row in rows where row.progress == 0 {
@@ -389,6 +545,12 @@ struct HomeScreen: View {
             return left.release < right.release
         }
         return dated.map { $0.row }
+    }
+
+    private func playManually(_ entry: WatchHistoryEntry) {
+        let item = settings.home.seriesMetadata[entry.itemID] ?? entry.mediaItem
+        let video = entry.isEpisode ? Video(id: entry.sourceVideoID ?? entry.id, season: entry.season, episode: entry.episode) : nil
+        path.append(HomeSourceRequest(item: item, sources: DetailSourceRequest(video: video, startOver: false)))
     }
 
     private func play(_ entry: WatchHistoryEntry, _ startOver: Bool) {

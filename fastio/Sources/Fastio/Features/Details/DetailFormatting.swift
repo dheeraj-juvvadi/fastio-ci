@@ -28,12 +28,15 @@ enum DetailFormatting {
     static func runtimeMinutes(_ raw: String?) -> Int? {
         guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
         if let h = firstMatch(hourMinuteColon, value), let hours = Int(h.0), let minutes = Int(h.1) {
+            guard hours <= (Int.max - minutes) / 60 else { return nil }
             return hours * 60 + minutes
         }
         let h = firstMatch(hourToken, value)?.0
         let m = firstMatch(minuteToken, value)?.0
         if h != nil || m != nil {
-            return max(0, Int(h ?? "0") ?? 0) * 60 + max(0, Int(m ?? "0") ?? 0)
+            guard let hours = Int(h ?? "0"), let minutes = Int(m ?? "0"),
+                  hours <= (Int.max - minutes) / 60 else { return nil }
+            return hours * 60 + minutes
         }
         if let d = firstMatch(digitsOnly, value)?.0 { return max(0, Int(d) ?? 0) }
         return nil

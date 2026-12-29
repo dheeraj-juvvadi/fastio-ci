@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - Process-wide HTTP transport
 //
@@ -16,14 +17,20 @@ public enum HTTP {
         )
         config.requestCachePolicy = .useProtocolCachePolicy
         config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 120
-        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForResource = 60
+        // URLSession negotiates HTTP/2 and HTTP/3 and reuses their streams.
+        // Allow parallel fallback connections for HTTP/1.1 addon hosts.
+        config.httpMaximumConnectionsPerHost = 8
         config.waitsForConnectivity = false
         return URLSession(configuration: config)
     }()
 
     /// Tests install a URLProtocol-backed session; production leaves it nil.
-    nonisolated(unsafe) static var sessionOverride: URLSession?
+    private static let overrideLock = OSAllocatedUnfairLock(initialState: Optional<URLSession>.none)
+    static var sessionOverride: URLSession? {
+        get { overrideLock.withLock { $0 } }
+        set { overrideLock.withLock { $0 = newValue } }
+    }
 
     public static let userAgent = "fastio/0.1 (macOS)"
 
@@ -37,7 +44,52 @@ public enum HTTP {
         request.timeoutInterval = timeout
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        prepareForMultiplexing(&request)
         return request
+    }
+
+    static func prepareForMultiplexing(_ request: inout URLRequest) {
+        // Give the public metadata/CDN origins an early QUIC attempt. Leave
+        // arbitrary addon origins to URLSession's normal protocol discovery.
+        guard let url = request.url, url.scheme == "https",
+              url.host == "api.themoviedb.org" || url.host == "image.tmdb.org" else { return }
+        request.assumesHTTP3Capable = true
+    }
+
+    /// URLRequest equality alone doesn't distinguish all credentials, range
+    /// headers or cache policies. This key lives only until the request ends.
+    struct GETKey: Hashable, Sendable {
+        let session: ObjectIdentifier
+        let url: URL
+        let kind: RateLimiter.Kind
+        let headers: [String: String]
+        let policy: URLRequest.CachePolicy
+        let timeout: TimeInterval
+        let cookies: Bool
+        let mainDocument: URL?
+        let service: URLRequest.NetworkServiceType
+        let cellular: Bool
+        let expensive: Bool
+        let constrained: Bool
+
+        init?(_ request: URLRequest, kind: RateLimiter.Kind, session: URLSession) {
+            guard let url = request.url, request.httpMethod == "GET",
+                  request.httpBody == nil, request.httpBodyStream == nil,
+                  kind != .torboxRequestDL, kind != .torboxCreateTorrentCached,
+                  kind != .torboxCreateTorrentUncached else { return nil }
+            self.session = ObjectIdentifier(session)
+            self.url = url
+            self.kind = kind
+            headers = request.allHTTPHeaderFields ?? [:]
+            policy = request.cachePolicy
+            timeout = request.timeoutInterval
+            cookies = request.httpShouldHandleCookies
+            mainDocument = request.mainDocumentURL
+            service = request.networkServiceType
+            cellular = request.allowsCellularAccess
+            expensive = request.allowsExpensiveNetworkAccess
+            constrained = request.allowsConstrainedNetworkAccess
+        }
     }
 
     /// Acquires a host token, sends the request and records throttling so the
@@ -47,9 +99,23 @@ public enum HTTP {
         for request: URLRequest,
         kind: RateLimiter.Kind = .general
     ) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
         guard let host = request.url?.host else { throw URLError(.badURL) }
-        try await RateLimiter.shared.acquire(host: host, kind: kind)
         let session = sessionOverride ?? shared
+        guard let key = GETKey(request, kind: kind, session: session) else {
+            return try await send(request, host: host, kind: kind, session: session)
+        }
+        // Join before acquiring a token. Only the physical request consumes
+        // a slot or updates the host's Retry-After window.
+        return try await SingleFlight.shared.value(for: key) {
+            try await send(request, host: host, kind: kind, session: session)
+        }
+    }
+
+    private static func send(_ request: URLRequest, host: String, kind: RateLimiter.Kind,
+                             session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        try await RateLimiter.shared.acquire(host: host, kind: kind)
+        try Task.checkCancellation()
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
@@ -58,7 +124,10 @@ public enum HTTP {
             await RateLimiter.shared.recordFailure(
                 host: host,
                 status: http.statusCode,
-                retryAfter: RetryAfterParser.seconds(from: http),
+                // The 300 s fallback is TorBox's documented window. Any other
+                // host that names no delay gets the limiter's own backoff.
+                retryAfter: kind.isTorBox ? RetryAfterParser.seconds(from: http)
+                    : RetryAfterParser.advertised(by: http),
                 kind: kind
             )
         } else {
@@ -69,6 +138,12 @@ public enum HTTP {
 }
 
 public enum RetryAfterParser {
+    /// The delay the server asked for, or nil when it named none.
+    public static func advertised(by response: HTTPURLResponse) -> TimeInterval? {
+        let value = seconds(from: response, fallback: -1)
+        return value < 0 ? nil : value
+    }
+
     /// `Retry-After` is either delta-seconds or an HTTP date. TorBox often
     /// omits it on 429, so fall back to the documented 300 s window.
     public static func seconds(
@@ -93,55 +168,98 @@ public enum RetryAfterParser {
     }
 }
 
-/// One in-flight GET per URL. Concurrent identical requests await the same
-/// task instead of hitting the network twice.
+/// Share work, including a decoded value, without retaining completed
+/// responses. Only registration and delivery run on this actor.
 public actor SingleFlight {
     public static let shared = SingleFlight()
 
-    private struct Flight {
-        let id: UUID
-        let task: Task<Void, Never>
-        var waiters: [UUID: CheckedContinuation<Data, Error>]
+    // Type erasure stays on the actor. A URL may legitimately have two
+    // different wire models, each with its own strongly typed continuations.
+    private struct ID: Hashable {
+        let key: AnyHashable
+        let output: ObjectIdentifier
     }
-    private var flights: [String: Flight] = [:]
+
+    private final class Flight<Value: Sendable> {
+        let id: UInt64
+        let task: Task<Void, Never>
+        var waiters: [UInt64: CheckedContinuation<Value, Error>]
+
+        init(id: UInt64, task: Task<Void, Never>, first: CheckedContinuation<Value, Error>) {
+            self.id = id
+            self.task = task
+            waiters = [id: first]
+        }
+    }
+
+    private var flights: [ID: AnyObject] = [:]
+    private var serial: UInt64 = 0
 
     public func run(
         key: String,
         operation: @Sendable @escaping () async throws -> Data
     ) async throws -> Data {
-        let waiter = UUID()
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
-                if flights[key] != nil {
-                    flights[key]?.waiters[waiter] = continuation
+        try await value(for: key, operation: operation)
+    }
+
+    func value<Key: Hashable & Sendable, Value: Sendable>(
+        for key: Key, operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        serial &+= 1
+        let waiter = serial
+        let result: Value = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, Error>) in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                let index = ID(key: key, output: ObjectIdentifier(Value.self))
+                if let flight = flights[index] as? Flight<Value> {
+                    flight.waiters[waiter] = continuation
                     return
                 }
-                let id = UUID()
-                let task = Task {
-                    do { finish(key, id: id, result: .success(try await operation())) }
-                    catch { finish(key, id: id, result: .failure(error)) }
+                let task = Task.detached(priority: Task.currentPriority) {
+                    let result: Result<Value, Error>
+                    do {
+                        try Task.checkCancellation()
+                        result = .success(try await operation())
+                    } catch { result = .failure(error) }
+                    await self.finish(key, id: waiter, result: result)
                 }
-                flights[key] = Flight(id: id, task: task, waiters: [waiter: continuation])
+                flights[index] = Flight(id: waiter, task: task, first: continuation)
             }
         } onCancel: {
-            Task { await self.cancel(key, waiter: waiter) }
+            Task { await self.cancel(key, as: Value.self, waiter: waiter) }
         }
+        try Task.checkCancellation()
+        return result
     }
 
-    func waiterCount(for key: String) -> Int { flights[key]?.waiters.count ?? 0 }
+    func waiterCount(for key: String) -> Int { waiterCount(for: key, as: Data.self) }
 
-    private func cancel(_ key: String, waiter: UUID) {
-        guard let continuation = flights[key]?.waiters.removeValue(forKey: waiter) else { return }
+    func waiterCount<Key: Hashable & Sendable, Value: Sendable>(for key: Key, as type: Value.Type) -> Int {
+        let index = ID(key: key, output: ObjectIdentifier(type))
+        return (flights[index] as? Flight<Value>)?.waiters.count ?? 0
+    }
+
+    private func cancel<Key: Hashable & Sendable, Value: Sendable>(
+        _ key: Key, as type: Value.Type, waiter: UInt64
+    ) {
+        let index = ID(key: key, output: ObjectIdentifier(type))
+        guard let flight = flights[index] as? Flight<Value>,
+              let continuation = flight.waiters.removeValue(forKey: waiter) else { return }
+        if flight.waiters.isEmpty {
+            flights[index] = nil
+            flight.task.cancel()
+        }
         continuation.resume(throwing: CancellationError())
-        if flights[key]?.waiters.isEmpty == true {
-            flights.removeValue(forKey: key)?.task.cancel()
-        }
     }
 
-    private func finish(_ key: String, id: UUID, result: Result<Data, Error>) {
-        // A cancelled request can finish after a fresh search for the same URL.
-        guard flights[key]?.id == id, let flight = flights.removeValue(forKey: key) else { return }
+    private func finish<Key: Hashable & Sendable, Value: Sendable>(
+        _ key: Key, id: UInt64, result: Result<Value, Error>
+    ) {
+        // The last waiter may have left and a replacement started meanwhile.
+        let index = ID(key: key, output: ObjectIdentifier(Value.self))
+        guard let flight = flights[index] as? Flight<Value>, flight.id == id else { return }
+        flights[index] = nil
         for continuation in flight.waiters.values { continuation.resume(with: result) }
     }
 }

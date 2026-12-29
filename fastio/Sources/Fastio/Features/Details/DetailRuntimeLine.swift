@@ -6,6 +6,8 @@ struct DetailRuntimeLine: View {
     let isWatched: Bool
     var availableWidth: CGFloat = 0
     let onStartOver: () -> Void
+    @Environment(\.detailFocus) private var pageFocus
+    @FocusState private var localFocus: DetailFocus?
 
     private var progress: Double {
         let value = entry?.progress ?? 0
@@ -56,6 +58,7 @@ struct DetailRuntimeLine: View {
             HStack {
                 if entry != nil || isWatched {
                     Button("Start over", action: onStartOver).buttonStyle(.plain)
+                        .focused(pageFocus ?? $localFocus, equals: .startOver)
                 }
                 Spacer()
                 if duration > 0 {
@@ -85,6 +88,9 @@ struct DetailEpisodeTimeline: View {
     let selectedID: String?
     let availableWidth: CGFloat
     let select: (Video) -> Void
+    @Environment(\.detailFocus) private var pageFocus
+    @Environment(\.detailRestoring) private var restoring
+    @FocusState private var localFocus: DetailFocus?
 
     var body: some View {
         let space = CGFloat(max(0, episodes.count - 1)) * 3
@@ -114,6 +120,7 @@ struct DetailEpisodeTimeline: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .focused(pageFocus ?? $localFocus, equals: .timeline(video.id))
                         .help(video.title ?? video.label)
                         .accessibilityLabel([DetailFormatting.episodeCode(season: video.season, episode: video.episode),
                                              video.title].compactMap { $0 }.joined(separator: " "))
@@ -126,7 +133,7 @@ struct DetailEpisodeTimeline: View {
             }
             .scrollIndicators(.hidden)
             .onChange(of: selectedID, initial: true) { _, id in
-                if let id { proxy.scrollTo(id, anchor: .center) }
+                if !restoring, let id { proxy.scrollTo(id, anchor: .center) }
             }
         }
         .frame(height: 34)

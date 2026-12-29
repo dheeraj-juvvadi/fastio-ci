@@ -118,6 +118,40 @@ struct BrowseScrollHost<Content: View>: View {
     }
 }
 
+/// Each page owns a scalar offset. Changing pages also replaces the scroll
+/// view, so late geometry callbacks still write to the departing page.
+@MainActor
+final class LibraryVerticalOffsets {
+    private enum Page: Hashable {
+        case tab(LibraryTab)
+        case section(String)
+        case collection(String)
+    }
+
+    private var pages = [Page: BrowseScrollMemory]()
+    let loading = BrowseScrollMemory()
+
+    func memory(for tab: LibraryTab, section: String? = nil, collection: String? = nil) -> BrowseScrollMemory {
+        let page: Page
+        if tab == .saved, let section { page = .section(section) }
+        else if tab == .collections, let collection { page = .collection(collection) }
+        else { page = .tab(tab) }
+        if let memory = pages[page] { return memory }
+        let memory = BrowseScrollMemory()
+        pages[page] = memory
+        return memory
+    }
+
+    func resetSaved() {
+        pages = pages.filter { page, _ in
+            switch page {
+            case .tab(.saved), .section: return false
+            default: return true
+            }
+        }
+    }
+}
+
 /// Retain offsets across hidden tabs, compact/regular switches and a trip
 /// into an expanded shelf. The current source owns the entire set.
 @MainActor
@@ -171,7 +205,7 @@ struct LibraryScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.screenIsActive) private var screenIsActive
     @Environment(\.mountsBrowseContent) private var mountsBrowseContent
-    @State private var scrollMemory = BrowseScrollMemory()
+    @State private var verticalOffsets = LibraryVerticalOffsets()
     @State private var horizontalOffsets = LibraryHorizontalOffsets()
     @Environment(\.selectAppTab) private var selectAppTab
     @FocusState private var focusedPoster: String?
@@ -179,6 +213,9 @@ struct LibraryScreen: View {
     @State private var shuffleSeed = 0
     @State private var extraSort: LibraryExtraSort?
     @State private var usingShelves = false
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @State private var desktopHeight: CGFloat = 820
+    @State private var facets = NuvioLibraryFacets()
     @State var showingSourceFilters = false
     @State var watchedOverrides: [String: Bool] = [:]
     @State private var streamRequest: LibraryStreamRequest?
@@ -212,11 +249,15 @@ struct LibraryScreen: View {
     /// source collection or the sort option changes (A6).
     @State private var sortedSections: [LibrarySection] = []
 
-    var horizontalPadding: CGFloat { width >= 1120 ? 48 : width >= 700 ? 28 : 16 }
+    var horizontalPadding: CGFloat { desktopScale.map { $0 * 16 } ?? (width >= 1120 ? 48 : width >= 700 ? 28 : 16) }
     private var rightPadding: CGFloat { horizontalPadding }
     private var gridWidth: CGFloat { max(1, width - horizontalPadding - rightPadding) }
     private var wallLayout: LibraryWallLayout {
-        LibraryWallLayout(width: gridWidth, preferredWidth: settings.posters.width)
+        if let desktopScale {
+            return LibraryWallLayout(desktop: CGSize(width: width, height: desktopHeight), scale: desktopScale,
+                                     preferredWidth: settings.posters.width)
+        }
+        return LibraryWallLayout(width: gridWidth, preferredWidth: settings.posters.width)
     }
     private var columns: [GridItem] { wallLayout.columns }
 
@@ -240,11 +281,52 @@ struct LibraryScreen: View {
                                  hidden: hiddenRemovalKeys)
     }
 
+    private var desktopInput: NuvioLibraryInput? {
+        guard desktopScale != nil && canRefreshLibrary else { return nil }
+        let items = remote.identity == sourceIdentity ? remote.snapshot?.items ?? [] : []
+        return NuvioLibraryInput(local: store.items, remote: items, source: source)
+    }
+
     private var libraryScrollContent: some View {
-        ScrollViewReader { proxy in
+        let input = desktopInput
+        return VStack(alignment: .leading, spacing: 0) {
+            if let desktopScale { desktopHeader(scale: desktopScale) }
+            libraryScroller
+        }
+        .task(id: input) {
+            guard let input else { return }
+            let work = Task.detached(priority: .utility) { NuvioLibraryFacets(input: input) }
+            let next = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            guard !Task.isCancelled, facets != next else { return }
+            facets = next
+        }
+        .onChange(of: desktopScale == nil ? nil : display.layoutMode, initial: true) { _, next in
+            guard let next, usingShelves != (next == .horizontal) else { return }
+            usingShelves = next == .horizontal
+        }
+    }
+
+    private var libraryScroller: some View {
+        // A placeholder is too short to restore a deep saved-grid offset.
+        // Mount the real scroll view once the projection has arrived.
+        let loading = tab == .saved && (!wallReady || (source != .local && sourceConnected &&
+            (remote.loading || remote.identity != sourceIdentity)))
+        let memory = loading ? verticalOffsets.loading :
+            verticalOffsets.memory(for: tab, section: expandedSection, collection: selectedCollectionID)
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    header.id("library-top")
+                    Group {
+                        if let desktopScale {
+                            NuvioLibraryFilters(scale: desktopScale, vertical: !usingShelves && tab == .saved,
+                                facets: facets, type: $selectedType, filters: $filters) {
+                                    if tab == .saved { sortControl }
+                                    else { Text(tab.title).font(NuvioDesktop.font(18 * desktopScale, .semibold)) }
+                                } sources: { sourceControls }
+                                .environment(\.horizontalBrowseMemory, horizontalOffsets[.filters(tab)])
+                        } else { header }
+                    }
+                    .id("library-top")
                     if let error = collections.persistenceError {
                         Text(error)
                             .foregroundStyle(Theme.ink2)
@@ -252,11 +334,15 @@ struct LibraryScreen: View {
                     }
                     if width > 0 { content }
                 }
-                .padding(.top, 36)
+                .padding(.top, desktopScale.map { 16 * $0 } ?? 36)
                 .padding(.bottom, 48)
+                .nuvioStickScrollTarget()
             }
-            .restoreBrowseScroll(scrollMemory)
-            .onChange(of: gridRevision) { _, _ in proxy.scrollTo("library-top", anchor: .top) }
+            .restoreBrowseScroll(memory)
+            .id(ObjectIdentifier(memory))
+            .onChange(of: gridRevision) { _, _ in
+                if tab == .saved { proxy.scrollTo("library-top", anchor: .top) }
+            }
             .onChange(of: focusedPoster) { _, key in
                 if let key, screenIsActive { proxy.scrollTo(key) }
             }
@@ -275,8 +361,9 @@ struct LibraryScreen: View {
         }
         .background(Theme.canvas)
         .environment(\.artContext, false)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
-            if $0 > 0, width != $0 { width = $0 }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            if size.width > 0, width != size.width { width = size.width }
+            if desktopScale != nil, size.height > 0, desktopHeight != size.height { desktopHeight = size.height }
         }
         .navigationDestination(for: MediaItem.self) { AnyView(DetailScreen(item: $0)) }
         .navigationDestination(for: LibraryPlayRequest.self) { AnyView(DetailScreen(item: $0.item, autoPlay: true)) }
@@ -313,7 +400,7 @@ struct LibraryScreen: View {
         .task(id: canRefreshLibrary ? remoteTaskID : nil) {
             guard canRefreshLibrary, !Task.isCancelled else { return }
             refreshSections()
-            if source != .local, loadedRemoteTaskID != remoteTaskID {
+            if source != .local, loadedRemoteTaskID != remoteTaskID || remote.identity != sourceIdentity {
                 await loadRemoteAndRefresh()
             }
         }
@@ -323,9 +410,12 @@ struct LibraryScreen: View {
         libraryNavigationStack
             .onChange(of: settings.activeProfileID) { _, _ in resetForProfileChange() }
             .onChange(of: sourceIdentity) { _, _ in
+                if desktopScale != nil { facets = NuvioLibraryFacets() }
                 // Identity includes the profile, provider and connected account.
                 // Late callbacks write only to the old row references.
                 horizontalOffsets = LibraryHorizontalOffsets()
+                verticalOffsets = LibraryVerticalOffsets()
+                if remote.identity != sourceIdentity { remote.release() }
                 showingProviderLists = false
                 visibleItems = []
                 sortedSections = []
@@ -338,9 +428,12 @@ struct LibraryScreen: View {
 
     private var libraryContent: some View {
         libraryContentWithProfileObservers
-            .onChange(of: tab) { _, _ in resetGrid() }
-            .onChange(of: expandedSection) { _, _ in resetGrid() }
-            .onChange(of: selectedCollectionID) { _, _ in resetGrid() }
+            .onChange(of: tab) { _, _ in focusedPoster = nil }
+            .onChange(of: expandedSection) { _, _ in focusedPoster = nil }
+            .onChange(of: selectedCollectionID) { _, _ in focusedPoster = nil }
+            .onChange(of: mountsBrowseContent || presenting) { _, retained in
+                if !retained { releaseWall() }
+            }
             .onChange(of: screenIsActive) { _, isActive in
                 if !isActive {
                     focusedPoster = nil
@@ -360,11 +453,24 @@ struct LibraryScreen: View {
             source: source,
             profileID: settings.activeProfileID,
             identity: sourceIdentity,
-            connected: sourceConnected
+            connected: sourceConnected,
+            reuseCached: loadedRemoteTaskID == requested
         )
-        guard !Task.isCancelled, canRefreshLibrary, requested == remoteTaskID else { return }
+        guard !Task.isCancelled, canRefreshLibrary, requested == remoteTaskID,
+              remote.identity == sourceIdentity else { return }
         loadedRemoteTaskID = requested
-        // The mounted snapshot observer refreshes the projection on change.
+        refreshSections()
+    }
+
+    private func releaseWall() {
+        visibleItems = []
+        sortedSections = []
+        playbackIndex = LibraryPlaybackIndex()
+        facets = NuvioLibraryFacets()
+        hoveredCollectionID = nil
+        wallReady = false
+        if remote.loading || remote.error != nil { loadedRemoteTaskID = nil }
+        remote.release()
     }
 
     private func resetForProfileChange() {
@@ -467,6 +573,28 @@ struct LibraryScreen: View {
     }
 
     // MARK: Header + source row
+
+    private func desktopHeader(scale: CGFloat) -> some View {
+        NuvioLibraryHeader(scale: scale, source: source, saved: tab == .saved, shelves: usingShelves,
+            hasServers: !servers.connections.isEmpty,
+            lists: {
+                if source == .local { showLibraryTab(.collections) }
+                else if source == .mdblist { showingProviderLists = true }
+                else { showingSourceFilters = true }
+            },
+            layout: { showLibraryLayout(usingShelves ? .vertical : .horizontal) },
+            calendar: source == .local ? { path.append(LibraryBrowseRoute.calendar) } : nil,
+            downloads: { selectAppTab?(.downloads) },
+            showSaved: {
+                if source.isMediaServer { source = .local }
+                if tab != .saved || expandedSection != nil { showLibraryTab(.saved) }
+            },
+            showCloud: { path.append(LibraryBrowseRoute.cloud) },
+            showServers: {
+                if let row = servers.connections.first { source = row.provider.librarySource }
+                else { showingServers = true }
+            })
+    }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -573,9 +701,13 @@ struct LibraryScreen: View {
     }
 
     func showLibraryTab(_ destination: LibraryTab) {
+        // A second click returns to the tab's root. A round trip through
+        // another tab preserves the open shelf or collection.
+        if destination == tab {
+            if destination == .saved { expandedSection = nil }
+            if destination == .collections { selectedCollectionID = nil }
+        }
         tab = destination
-        expandedSection = nil
-        selectedCollectionID = nil
     }
 
     func presentNewCollection() {
@@ -615,6 +747,10 @@ struct LibraryScreen: View {
 
     private var sortTitle: String {
         if let extraSort { return extraSort.rawValue }
+        if desktopScale != nil {
+            if source == .local && display.sortOption == .default { return "Recently Added" }
+            return display.sortOption.label
+        }
         switch display.sortOption {
         case .default, .addedDesc: return "Recently added"
         case .titleAsc: return "Title"
@@ -643,7 +779,7 @@ struct LibraryScreen: View {
 
     private func resetGrid() {
         focusedPoster = nil
-        scrollMemory.reset()
+        verticalOffsets.resetSaved()
         gridRevision = UUID()
     }
 
@@ -686,7 +822,8 @@ struct LibraryScreen: View {
     }
 
     private var posterMenus: LibraryPosterMenus {
-        LibraryPosterMenus(saved: Set(store.items.lazy.map(BrowseTitleKey.init)), collections: collections.ordered)
+        LibraryPosterMenus(saved: desktopScale == nil ? Set(store.items.lazy.map(BrowseTitleKey.init)) : facets.saved,
+                           collections: collections.ordered)
     }
 
     /// Only build MediaItem values for the cells SwiftUI actually requests.
@@ -695,7 +832,7 @@ struct LibraryScreen: View {
         let rows = hiddenRemovalKeys.isEmpty ? items : items.filter { !hiddenRemovalKeys.contains($0.libraryPosterKey) }
         let layout = wallLayout
         let menus = posterMenus
-        return LazyVGrid(columns: layout.columns, alignment: .leading, spacing: 18) {
+        return LazyVGrid(columns: layout.columns, alignment: .leading, spacing: desktopScale.map { $0 * 12 } ?? 18) {
             ForEach(rows.enumerated(), id: \.element.libraryPosterKey) { index, row in
                 posterCard(row.posterMedia, width: layout.cardWidth, menus: menus) { direction in
                     if let next = layout.destination(from: index, direction: direction, total: rows.count) {
@@ -745,10 +882,10 @@ struct LibraryScreen: View {
     }
 
     private var keyboardItems: [MediaItem] {
-        if let id = selectedCollectionID, let collection = collections.collection(id: id) {
+        if tab == .collections, let id = selectedCollectionID, let collection = collections.collection(id: id) {
             return collection.items.map(\.mediaItem)
         }
-        if let expandedSection {
+        if tab == .saved, let expandedSection {
             return visibleItems.filter { $0.type == expandedSection }.map(\.mediaItem)
         }
         if tab == .watched { return watchedPosterItems }
@@ -895,7 +1032,9 @@ struct LibraryScreen: View {
             sortedSections = Dictionary(grouping: projected, by: \.type).map { type, items in
                 LibrarySection(type: type, displayTitle: libraryDisplayTitle(type), items: items)
             }.sorted { $0.displayTitle < $1.displayTitle }
-            horizontalOffsets.retainShelves(sortedSections)
+            if source == .local || (remote.identity == sourceIdentity && !remote.loading) {
+                horizontalOffsets.retainShelves(sortedSections)
+            }
         } else {
             sortedSections = []
         }
@@ -929,28 +1068,52 @@ struct LibraryScreen: View {
 
     private func shelf(_ section: LibrarySection, menus: LibraryPosterMenus) -> some View {
         let preview = Array(section.items.prefix(Self.previewLimit))
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                SectionTitle(section.displayTitle)
-                Spacer(minLength: 8)
-                if section.items.count > Self.previewLimit {
-                    PillButton(title: "View all", icon: "chevron.right", height: 32) { expandedSection = section.type }
+        let metrics = NuvioPosterMetrics(style: settings.posters, scale: desktopScale)
+        let posterWidth = desktopScale == nil ? min(176, max(128, settings.posters.width)) : metrics.size.width
+        return VStack(alignment: .leading, spacing: desktopScale.map { 10 * $0 } ?? 10) {
+            Group {
+                if let desktopScale {
+                    NuvioShelfHeader(title: section.displayTitle, scale: desktopScale,
+                                     onSeeAll: section.items.count > Self.previewLimit ? { expandedSection = section.type } : nil)
+                } else {
+                    HStack(spacing: 8) {
+                        SectionTitle(section.displayTitle)
+                        Spacer(minLength: 8)
+                        if section.items.count > Self.previewLimit {
+                            PillButton(title: "View all", icon: "chevron.right", height: 32) { expandedSection = section.type }
+                        }
+                    }
                 }
             }
             .padding(.horizontal, horizontalPadding)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
+            if let desktopScale {
+                HomeHorizontalRow(id: "library/" + section.id,
+                                  itemIDs: preview.map { "\($0.type):\($0.id)" },
+                                  sectionPadding: horizontalPadding, spacing: metrics.spacing,
+                                  trailingPadding: horizontalPadding, desktopOverdraw: 12 * desktopScale) { _ in
                     ForEach(preview) { item in
-                        posterCard(item.mediaItem, width: min(176, max(128, settings.posters.width)), menus: menus) {
+                        posterCard(item.mediaItem, width: posterWidth, menus: menus) {
                             moveFocus(from: item.mediaItem, direction: $0)
                         }
+                        .id("\(item.type):\(item.id)")
                     }
                 }
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, 6)
+                .environment(\.horizontalBrowseMemory, horizontalOffsets[.shelf(section.id)])
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 14) {
+                        ForEach(preview) { item in
+                            posterCard(item.mediaItem, width: posterWidth, menus: menus) {
+                                moveFocus(from: item.mediaItem, direction: $0)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.vertical, 6)
+                }
+                .restoreHorizontalBrowseScroll(horizontalOffsets[.shelf(section.id)])
             }
-            .restoreHorizontalBrowseScroll(horizontalOffsets[.shelf(section.id)])
         }
     }
 
@@ -958,7 +1121,7 @@ struct LibraryScreen: View {
         let items = visibleItems.filter { $0.type == sectionType }
         return VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
-                Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Back to library") { expandedSection = nil }
+                Droplet(icon: "chevron.backward", size: 32, accessibilityTitle: "Back to library") { expandedSection = nil }
                 SectionTitle(libraryDisplayTitle(sectionType))
             }
             .padding(.horizontal, horizontalPadding)
@@ -969,12 +1132,13 @@ struct LibraryScreen: View {
 
     private func posterCard(_ item: MediaItem, width cardWidth: CGFloat, menus: LibraryPosterMenus,
                             onMove: @escaping (MoveCommandDirection) -> Void) -> some View {
-        let saved = menus.saved.contains(BrowseTitleKey(item))
+        let saved = (desktopScale != nil && source == .local && tab == .saved && quickFilter == .all)
+            || menus.saved.contains(BrowseTitleKey(item))
         let metadata = item.type == .series || item.type == .tv ? settings.home.seriesMetadata[item.id] : nil
         return LibraryPosterCard(
             item: item,
             width: cardWidth,
-            posterSurface: selectedCollectionID == nil ? .library : .collections,
+            posterSurface: tab == .collections && selectedCollectionID != nil ? .collections : .library,
             isWatched: titleIsWatched(item.toLibraryItem()),
             isSaved: saved,
             status: playbackIndex.caption(for: item, metadata: metadata, saved: saved),

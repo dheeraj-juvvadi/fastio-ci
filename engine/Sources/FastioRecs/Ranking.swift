@@ -274,7 +274,11 @@ struct FeatureIndex {
             let role = credit.role == .banner ? 0.28 : credit.role == .cast ? 0.66 : 1
             credits.append((credit, credit.weight * fit * weight * role))
         }
-        credits.sort { $0.score == $1.score ? $0.credit.key < $1.credit.key : $0.score > $1.score }
+        credits.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            let a = $0.credit, b = $1.credit
+            return (a.key, a.role.rawValue, a.billing, a.name) < (b.key, b.role.rawValue, b.billing, b.name)
+        }
         var person = 0.0
         var countedPeople = Set<String>()
         for credit in credits where credit.score > 0 && countedPeople.count < 3 {
@@ -315,7 +319,8 @@ struct FeatureIndex {
         let lighter = genre.contains("Comedy") || genre.contains("Family")
         let afterHeavy = freshlyFinished && (previous?.title.genres.contains("Thriller") == true || (previous?.title.runtime ?? 0) >= 145)
         let session = (item?.sessionInterest ?? 0) + (afterHeavy && lighter ? 0.15 : 0)
-        let pinned = snapshot.controls.pinnedGroups.contains(cluster) ? 0.22 : 0
+        let pins = snapshot.controls.pinnedGroups
+        let pinned = pins.contains(cluster) || (!pins.isEmpty && pins.contains(title.tasteGroup)) ? 0.22 : 0
         let thread: String?
         if let best = credits.first, best.1 > (best.credit.role == .banner ? 0.36 : 0.22) {
             thread = "\(best.0.role.rawValue) · \(best.0.name)"
@@ -349,7 +354,7 @@ struct FeatureIndex {
         let item = taste.items[title.id]
         guard item?.rejected != true, item?.resting != true, item?.snoozed != true,
               !snapshot.controls.mutedGroups.contains(features.cluster),
-              !title.credits.contains(where: { $0.role != .banner && snapshot.controls.mutedPeople.contains($0.id) })
+              !snapshot.controls.mutes(title)
         else { return false }
         if let predecessor = title.predecessor {
             guard let earlier = taste.items[predecessor], earlier.finished,

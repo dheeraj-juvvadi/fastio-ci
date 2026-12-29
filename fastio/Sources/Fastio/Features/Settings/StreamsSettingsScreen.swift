@@ -3,6 +3,7 @@ import SwiftUI
 struct StreamsSettingsScreen: View {
     var onBack: (() -> Void)? = nil
     @ObservedObject private var settings = Settings.shared
+    @Environment(\.nuvioPlaybackSection) private var desktopSection
 
     @ObservedObject private var plugins = PluginStore.shared
     @State private var tuning = "Confirmed cached"
@@ -98,113 +99,121 @@ struct StreamsSettingsScreen: View {
     }
 
     var body: some View {
-        SettingsPageChrome(title: "Streams", subtitle: "Choose sources, sorting, filters and autoplay.", onBack: onBack) {
-            VStack(alignment: .leading, spacing: 24) {
-                SettingsControlSection(title: "Selection") {
-                    SettingsPreferencePicker("Sort", selection: binding(\.sortMode)) {
-                        ForEach(StreamSortMode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    SettingsPreferencePicker("Autoplay", selection: binding(\.autoplayMode)) {
-                        ForEach(StreamAutoplayMode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    if settings.streamSelection.autoplayMode != .manual {
-                        SettingsPreferenceToggle("Try another matching source if startup fails", isOn: binding(\.retriesStartup))
-                            .disabled(settings.playback.externalPlayerEnabled)
-                        if settings.streamSelection.retriesStartup && !settings.playback.externalPlayerEnabled {
-                            SettingsSliderRow(title: "Maximum startup attempts", value: Binding(
-                                get: { Double(settings.streamSelection.maximumAttempts) },
-                                set: { binding(\.maximumAttempts).wrappedValue = Int($0) }), range: 1...10, step: 1) { "\(Int($0))" }
-                            SettingsSliderRow(title: "Time per source", value: Binding(
-                                get: { Double(settings.streamSelection.startupTimeout) },
-                                set: { binding(\.startupTimeout).wrappedValue = Int($0) }), range: 5...45, step: 5) { "\(Int($0)) s" }
-                        }
-                        SettingsPreferencePicker("Wait for sources", selection: binding(\.discoveryWait)) {
-                            ForEach(StreamSelectionSettings.discoveryWaitOptions, id: \.self) { value in
-                                Text(value < 0 ? "All sources" : value == 0 ? "First match" : "\(value) s").tag(value)
-                            }
-                        }
-                        SettingsPreferencePicker("Automatic source scope", selection: binding(\.sourceScope)) {
-                            ForEach(StreamAutoplayScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }
-                        if settings.streamSelection.sourceScope != .plugins {
-                            allowedSources("Allowed addons", options: settings.addons.filter(\.enabled).map { ($0.id, $0.name) }, key: \.autoplayAddonIDs)
-                        }
-                        if settings.streamSelection.sourceScope != .addons {
-                            allowedSources("Allowed plugins", options: plugins.repositories.filter(\.enabled).map { ($0.id, $0.manifest.name) }, key: \.autoplayPluginIDs)
-                        }
-                    }
-                    if settings.streamSelection.autoplayMode == .regexMatch {
-                        Menu("Choose a preset") {
-                            ForEach(StreamRegexPreset.all) { preset in
-                                Button(preset.title) { binding(\.autoplayRegex).wrappedValue = preset.pattern }
-                            }
-                        }
-                        .accessibilityLabel("Choose an autoplay regex preset")
-                        SettingsPreferenceField("Name / provider regex", text: binding(\.autoplayRegex))
-                        if !settings.streamSelection.regexIsValid {
-                            Text("Enter a valid, nonempty regular expression.").foregroundStyle(Theme.lamp)
-                        }
-                    }
-                    Text("Once a matching source is ready, autoplay counts down for 3 seconds. Any interaction cancels it.")
-                        .font(FFont.caption)
-                    SettingsSliderRow(title: "Maximum results per addon", value: Binding(
-                        get: { Double(settings.streamSelection.resultLimit) },
-                        set: { binding(\.resultLimit).wrappedValue = Int($0) }
-                    ), range: 10...500, step: 10) { "\(Int($0))" }
-                }
-                if settings.streamSelection.usesScore { scoringControls }
-                SettingsControlSection(title: "Filters") {
-                    SettingsPreferenceToggle("Cached / instant only", isOn: binding(\.cachedOnly))
-                    SettingsChipRow(title: "Hide resolutions", options: ["2160p", "1440p", "1080p", "720p", "480p", "CAM"].map { ($0, $0) },
-                                    isOn: { settings.streamSelection.excludedResolutions.contains($0) }) { quality in
-                        var selection = settings.streamSelection
-                        if !selection.excludedResolutions.insert(quality).inserted { selection.excludedResolutions.remove(quality) }
-                        settings.streamSelection = selection
-                    }
-                    SettingsPreferenceField("Hide tags, separated by commas", text: binding(\.excludedTags))
-                    SettingsPreferenceField("Required language tag", text: binding(\.requiredLanguage))
-                    Text("Filters match advertised tags only; missing language metadata cannot be inferred.")
-                        .font(FFont.caption)
-                    PillButton(title: "Clear filters", height: 32) {
-                        var selection = settings.streamSelection
-                        selection.clearFilters()
-                        settings.streamSelection = selection
-                    }
-                }
-                SettingsControlSection(title: "Sources") {
-                    Text("Enabled addons, selected media-server libraries and enabled plugin repositories provide streams.")
-                        .font(FFont.caption)
-                    ForEach(settings.addons.filter(\.enabled)) { addon in
-                        SettingsPreferenceToggle(addon.name, isOn: Binding(
-                            get: { !settings.streamSelection.excludedAddonIDs.contains(addon.id) },
-                            set: { enabled in
-                                var selection = settings.streamSelection
-                                if enabled { selection.excludedAddonIDs.remove(addon.id) }
-                                else { selection.excludedAddonIDs.insert(addon.id) }
-                                settings.streamSelection = selection
-                            }))
-                    }
-                }
-                SettingsControlSection(title: "External player") {
-                    SettingsStaticRow(title: "Opens in", subtitle: settings.streamSelection.externalPlayerApplicationPath.map {
-                        URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
-                    } ?? "The system's link handler, which may be a browser") {
-                        HStack(spacing: 8) {
-                            if settings.streamSelection.externalPlayerApplicationPath != nil {
-                                PillButton(title: "Use system", height: 32) {
-                                    var selection = settings.streamSelection
-                                    selection.externalPlayerApplicationPath = nil
-                                    settings.streamSelection = selection
-                                }
-                            }
-                            PillButton(title: "Choose app…", height: 32) { ExternalPlayerLauncher.shared.chooseApplication() }
-                        }
-                    }
-                    Text("URL handoff only. External players may not report progress or accept custom HTTP headers.")
-                        .font(FFont.caption)
-                }
-                PillButton(title: "Reset streams", height: 32) { settings.streamSelection = StreamSelectionSettings() }
+        if desktopSection == .streamSelection {
+            selectionControls
+        } else {
+            SettingsPageChrome(title: "Streams", subtitle: "Choose sources, sorting, filters and autoplay.", onBack: onBack) {
+                selectionControls
             }
+        }
+    }
+
+    private var selectionControls: some View {
+        VStack(alignment: .leading, spacing: desktopSection == nil ? 24 : 18) {
+            SettingsControlSection(title: "Selection") {
+                SettingsPreferencePicker("Sort", selection: binding(\.sortMode)) {
+                    ForEach(StreamSortMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                SettingsPreferencePicker("Autoplay", selection: binding(\.autoplayMode)) {
+                    ForEach(StreamAutoplayMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                if settings.streamSelection.autoplayMode != .manual {
+                    SettingsPreferenceToggle("Try another matching source if startup fails", isOn: binding(\.retriesStartup))
+                        .disabled(settings.playback.externalPlayerEnabled)
+                    if settings.streamSelection.retriesStartup && !settings.playback.externalPlayerEnabled {
+                        SettingsSliderRow(title: "Maximum startup attempts", value: Binding(
+                            get: { Double(settings.streamSelection.maximumAttempts) },
+                            set: { binding(\.maximumAttempts).wrappedValue = Int($0) }), range: 1...10, step: 1) { "\(Int($0))" }
+                        SettingsSliderRow(title: "Time per source", value: Binding(
+                            get: { Double(settings.streamSelection.startupTimeout) },
+                            set: { binding(\.startupTimeout).wrappedValue = Int($0) }), range: 5...45, step: 5) { "\(Int($0)) s" }
+                    }
+                    SettingsPreferencePicker("Wait for sources", selection: binding(\.discoveryWait)) {
+                        ForEach(StreamSelectionSettings.discoveryWaitOptions, id: \.self) { value in
+                            Text(value < 0 ? "All sources" : value == 0 ? "First match" : "\(value) s").tag(value)
+                        }
+                    }
+                    SettingsPreferencePicker("Automatic source scope", selection: binding(\.sourceScope)) {
+                        ForEach(StreamAutoplayScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    if settings.streamSelection.sourceScope != .plugins {
+                        allowedSources("Allowed addons", options: settings.addons.filter(\.enabled).map { ($0.id, $0.name) }, key: \.autoplayAddonIDs)
+                    }
+                    if settings.streamSelection.sourceScope != .addons {
+                        allowedSources("Allowed plugins", options: plugins.repositories.filter(\.enabled).map { ($0.id, $0.manifest.name) }, key: \.autoplayPluginIDs)
+                    }
+                }
+                if settings.streamSelection.autoplayMode == .regexMatch {
+                    Menu("Choose a preset") {
+                        ForEach(StreamRegexPreset.all) { preset in
+                            Button(preset.title) { binding(\.autoplayRegex).wrappedValue = preset.pattern }
+                        }
+                    }
+                    .accessibilityLabel("Choose an autoplay regex preset")
+                    SettingsPreferenceField("Name / provider regex", text: binding(\.autoplayRegex))
+                    if !settings.streamSelection.regexIsValid {
+                        Text("Enter a valid, nonempty regular expression.").foregroundStyle(Theme.lamp)
+                    }
+                }
+                Text("Once a matching source is ready, autoplay counts down for 3 seconds. Any interaction cancels it.")
+                    .font(FFont.caption)
+                SettingsSliderRow(title: "Maximum results per addon", value: Binding(
+                    get: { Double(settings.streamSelection.resultLimit) },
+                    set: { binding(\.resultLimit).wrappedValue = Int($0) }
+                ), range: 10...500, step: 10) { "\(Int($0))" }
+            }
+            if settings.streamSelection.usesScore { scoringControls }
+            SettingsControlSection(title: "Filters") {
+                SettingsPreferenceToggle("Cached / instant only", isOn: binding(\.cachedOnly))
+                SettingsChipRow(title: "Hide resolutions", options: ["2160p", "1440p", "1080p", "720p", "480p", "CAM"].map { ($0, $0) },
+                                isOn: { settings.streamSelection.excludedResolutions.contains($0) }) { quality in
+                    var selection = settings.streamSelection
+                    if !selection.excludedResolutions.insert(quality).inserted { selection.excludedResolutions.remove(quality) }
+                    settings.streamSelection = selection
+                }
+                SettingsPreferenceField("Hide tags, separated by commas", text: binding(\.excludedTags))
+                SettingsPreferenceField("Required language tag", text: binding(\.requiredLanguage))
+                Text("Filters match advertised tags only; missing language metadata cannot be inferred.")
+                    .font(FFont.caption)
+                PillButton(title: "Clear filters", height: 32) {
+                    var selection = settings.streamSelection
+                    selection.clearFilters()
+                    settings.streamSelection = selection
+                }
+            }
+            SettingsControlSection(title: "Sources") {
+                Text("Enabled addons, selected media-server libraries and enabled plugin repositories provide streams.")
+                    .font(FFont.caption)
+                ForEach(settings.addons.filter(\.enabled)) { addon in
+                    SettingsPreferenceToggle(addon.name, isOn: Binding(
+                        get: { !settings.streamSelection.excludedAddonIDs.contains(addon.id) },
+                        set: { enabled in
+                            var selection = settings.streamSelection
+                            if enabled { selection.excludedAddonIDs.remove(addon.id) }
+                            else { selection.excludedAddonIDs.insert(addon.id) }
+                            settings.streamSelection = selection
+                        }))
+                }
+            }
+            SettingsControlSection(title: "External player") {
+                SettingsStaticRow(title: "Opens in", subtitle: settings.streamSelection.externalPlayerApplicationPath.map {
+                    URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
+                } ?? "The system's link handler, which may be a browser") {
+                    HStack(spacing: 8) {
+                        if settings.streamSelection.externalPlayerApplicationPath != nil {
+                            PillButton(title: "Use system", height: 32) {
+                                var selection = settings.streamSelection
+                                selection.externalPlayerApplicationPath = nil
+                                settings.streamSelection = selection
+                            }
+                        }
+                        PillButton(title: "Choose app…", height: 32) { ExternalPlayerLauncher.shared.chooseApplication() }
+                    }
+                }
+                Text("URL handoff only. External players may not report progress or accept custom HTTP headers.")
+                    .font(FFont.caption)
+            }
+            PillButton(title: "Reset streams", height: 32) { settings.streamSelection = StreamSelectionSettings() }
         }
     }
 }

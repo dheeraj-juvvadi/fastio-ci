@@ -10,6 +10,7 @@ struct IPTVGuide: Sendable {
     /// Keyed by channel id. The dictionary lives in a class whose storage is
     /// retired off the main thread, like `IPTVChannelIndex`.
     var schedules: [String: Schedule] { storage.schedules }
+    var lastStop: Date? { storage.lastStop }
     private let storage: Storage
 
     init() { storage = .empty }
@@ -18,13 +19,18 @@ struct IPTVGuide: Sendable {
     private final class Storage: Sendable {
         static let empty = Storage([:])
         let schedules: [String: Schedule]
-        init(_ schedules: [String: Schedule]) { self.schedules = schedules }
+        let lastStop: Date?
+        init(_ schedules: [String: Schedule]) {
+            self.schedules = schedules
+            lastStop = schedules.values.lazy.compactMap(\.lastStop).max()
+        }
         deinit { if !schedules.isEmpty { IPTVRetirement.retire(schedules) } }
     }
 
     final class Schedule: Sendable {
         let programmes: [IPTVProgramme]
         private let latestStops: [Date]?
+        var lastStop: Date? { latestStops?.last ?? programmes.last?.stop }
 
         init(_ programmes: [IPTVProgramme]) {
             // XMLTV generally supplies both starts and stops in order. Keep
@@ -60,6 +66,7 @@ struct IPTVGuide: Sendable {
 
         /// Programmes that overlap `start..<end`, in start order.
         func programmes(from start: Date, to end: Date) -> [IPTVProgramme] {
+            guard start < end else { return [] }
             let first = firstEnding(after: start)
             let last = partitionPoint { programmes[$0].start >= end }
             guard first < last else { return [] }
@@ -141,7 +148,7 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
     private let earliest: Date
     private let latest: Date
     private let dates = DateFormatter()
-    private enum Alias { case unmatched, channel(String) }
+    private enum Alias { case unmatched, channel(String), ambiguous }
     private var keys = Set<String>()
     private var names: [String: Alias] = [:]
     private var hasAliases = false
@@ -189,8 +196,10 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
         guard let input else { return nil }
         if let value = timestamps[input] { return value }
         let parts = input.split(whereSeparator: \.isWhitespace)
-        guard let stamp = parts.first, stamp.count == 14 else { return nil }
-        let value = dates.date(from: String(stamp) + " " + (parts.count > 1 ? String(parts[1]) : "+0000"))
+        guard let stamp = parts.first, stamp.count == 12 || stamp.count == 14 else { return nil }
+        // XMLTV feeds may omit seconds when listings use minute precision.
+        let fullStamp = stamp.count == 12 ? String(stamp) + "00" : String(stamp)
+        let value = dates.date(from: fullStamp + " " + (parts.count > 1 ? String(parts[1]) : "+0000"))
         // Neighbouring channels reuse boundary times. Bound the per-feed
         // cache and include the original zone in its key.
         if let value, timestamps.count < 512, input.utf8.count <= 32 { timestamps[input] = value }
@@ -224,8 +233,12 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
         if name == collecting {
             if name == "display-name", let id = elementChannel {
                 let normalized = Self.normalized(text)
-                if names[normalized] != nil {
-                    names[normalized] = .channel(id)
+                if !normalized.isEmpty, !id.isEmpty, let previous = names[normalized] {
+                    switch previous {
+                    case .unmatched: names[normalized] = .channel(id)
+                    case .channel(let existing) where existing == id: break
+                    case .channel, .ambiguous: names[normalized] = .ambiguous
+                    }
                     hasAliases = true
                     keys.insert(id)
                 }

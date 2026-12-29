@@ -98,6 +98,22 @@ struct PosterCustomization: Codable, Hashable, Sendable {
     var labels: PosterLabelMode = .always
     var badgeSource: PosterBadgeSource = .none
     var cardWidth: Double = 126
+    // Optional storage lets pre-Desktop profiles keep their poster choices.
+    var desktopRadius: Double?
+    var preferLandscapeClearlogo: Bool?
+    var displayLibraryBadge: Bool?
+    var desktopCornerRadius: CGFloat {
+        get { min(16, max(0, desktopRadius ?? 12)) }
+        set { desktopRadius = newValue.isFinite ? min(16, max(0, newValue)) : 12 }
+    }
+    var alwaysShowLandscapeClearlogo: Bool {
+        get { preferLandscapeClearlogo ?? false }
+        set { preferLandscapeClearlogo = newValue }
+    }
+    var showLibraryBadge: Bool {
+        get { displayLibraryBadge ?? true }
+        set { displayLibraryBadge = newValue }
+    }
     var showBorder: Bool = true
     var showShadow: Bool = true
     var hoverScale: Bool = true

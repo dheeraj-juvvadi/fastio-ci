@@ -23,7 +23,7 @@ public struct RestoreSummary: Sendable {
     public var message: String = ""
 }
 
-struct RemoteProfile: Decodable {
+struct RemoteProfile: Decodable, Sendable {
     let id: String?
     let userId: String?
     let profileIndex: Int
@@ -75,7 +75,7 @@ struct RemoteProfile: Decodable {
     }
 }
 
-struct RemoteAddon: Decodable {
+struct RemoteAddon: Decodable, Sendable {
     let url: String
     let name: String?
     let enabled: Bool?
@@ -87,7 +87,7 @@ struct RemoteAddon: Decodable {
     }
 }
 
-private struct RemoteCredential: Decodable {
+private struct RemoteCredential: Decodable, Sendable {
     let provider: String
     let credentialJSON: [String: LenientString]
 
@@ -97,7 +97,7 @@ private struct RemoteCredential: Decodable {
     }
 }
 
-private struct LenientString: Decodable {
+private struct LenientString: Decodable, Sendable {
     let value: String?
     init(from decoder: Decoder) throws {
         value = try? decoder.singleValueContainer().decode(String.self)
@@ -129,18 +129,18 @@ private struct LenientDate: Decodable {
     }
 }
 
-private struct RemoteSettingsRow: Decodable {
+private struct RemoteSettingsRow: Decodable, Sendable {
     let settingsJSON: SettingsBlob?
     enum CodingKeys: String, CodingKey {
         case settingsJSON = "settings_json"
     }
 }
 
-private struct SettingsBlob: Decodable {
+private struct SettingsBlob: Decodable, Sendable {
     let features: [String: [String: SyncValue]]?
 }
 
-struct RemoteProfileLock: Decodable {
+struct RemoteProfileLock: Decodable, Sendable {
     let profileIndex: Int
     let pinEnabled: Bool
     let pinLockedUntil: Date?
@@ -153,14 +153,15 @@ struct RemoteProfileLock: Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        profileIndex = (try? c.decode(Int.self, forKey: .profileIndex)) ?? 1
-        pinEnabled = (try? c.decode(Bool.self, forKey: .pinEnabled)) ?? false
+        // A missing index or flag cannot stand in for an unlocked primary.
+        profileIndex = try c.decode(Int.self, forKey: .profileIndex)
+        pinEnabled = try c.decode(Bool.self, forKey: .pinEnabled)
         let rawLockedUntil = try? c.decodeIfPresent(LenientDate.self, forKey: .pinLockedUntil)
         pinLockedUntil = rawLockedUntil?.value
     }
 }
 
-private struct SyncValue: Decodable {
+private struct SyncValue: Decodable, Sendable {
     let type: String
     let stringValue: String?
     let boolValue: Bool?
@@ -201,6 +202,48 @@ private struct SyncValue: Decodable {
     }
 }
 
+/// The transport has no access to live Settings. All requests in a restore
+/// use the same validated token, including profiles inheriting primary addons.
+struct ProfileRestoreSource: Sendable {
+    enum Resource: Hashable, Sendable {
+        case settings(Int), credentials(Int), addons(Int)
+    }
+
+    typealias ManifestReader = @Sendable (InstalledAddon) async -> AddonManifest?
+    let read: @Sendable (Resource) async -> Data?
+    let manifest: ManifestReader
+
+    static func live(client: SupabaseClient, token: String) -> Self {
+        Self(read: { resource in
+            switch resource {
+            case .settings(let index):
+                return try? await client.rpc("sync_pull_profile_settings_blob",
+                    params: ["p_profile_id": index, "p_platform": "mobile"], accessToken: token)
+            case .credentials(let index):
+                return try? await client.rpc("sync_pull_provider_credentials",
+                    params: ["p_profile_id": index], accessToken: token)
+            case .addons(let index):
+                let query = [
+                    URLQueryItem(name: "select", value: "url,name,enabled,sort_order"),
+                    URLQueryItem(name: "profile_id", value: "eq.\(index)"),
+                    URLQueryItem(name: "order", value: "sort_order.asc")
+                ]
+                return try? await client.select(table: "addons", query: query, accessToken: token)
+            }
+        }, manifest: { addon in
+            guard let client = addon.makeClient() else { return nil }
+            return try? await client.fetchManifest()
+        })
+    }
+}
+
+struct RestoredProfileResources: Sendable {
+    let remote: RemoteProfile
+    fileprivate let player: [String: SyncValue]?
+    fileprivate let credentials: [RemoteCredential]
+    let addons: [InstalledAddon]
+}
+
 @MainActor
 public final class ProfileRestore: ObservableObject {
     public static let shared = ProfileRestore()
@@ -214,7 +257,6 @@ public final class ProfileRestore: ObservableObject {
     private let client = SupabaseClient.shared
 
     private struct BuiltProfile {
-        let remote: RemoteProfile
         let profile: Profile
         let data: ProfileData
         let debridKeys: Int
@@ -223,6 +265,7 @@ public final class ProfileRestore: ObservableObject {
 
     private var authObservation: AnyCancellable?
     private var autoRestoredUserID: String?
+    private var pendingAutoRestore: String?
     private var started = false
 
     /// Called once at launch. Mirrors AppGate: whenever auth becomes
@@ -236,14 +279,26 @@ public final class ProfileRestore: ObservableObject {
             .sink { [weak self] state in
                 guard let self else { return }
                 guard case .authenticated(let userID, _, let anonymous) = state,
-                      !anonymous else {
-                    if !state.isLoggedIn { self.autoRestoredUserID = nil }
+                      !anonymous, !userID.isEmpty else {
+                    self.autoRestoredUserID = nil
+                    self.pendingAutoRestore = nil
                     return
                 }
                 guard self.autoRestoredUserID != userID else { return }
                 self.autoRestoredUserID = userID
-                Task { await self.restoreProfilesFromAccount() }
+                if self.isRestoring {
+                    self.pendingAutoRestore = userID
+                } else {
+                    self.startRestore(for: userID)
+                }
             }
+    }
+
+    private func startRestore(for userID: String) {
+        Task { @MainActor in
+            guard AuthStore.shared.state.userId == userID else { return }
+            await restoreProfilesFromAccount()
+        }
     }
 
     public func restoreProfilesFromAccount() async {
@@ -252,21 +307,43 @@ public final class ProfileRestore: ObservableObject {
         summary = nil
         progress = 0
         statusText = "Checking account…"
-
-        let owner = AuthStore.shared.state.userId
-        let backend = await client.configuration().normalizedBackendURL
-        guard let owner, !owner.isEmpty, let token = await AuthStore.shared.currentAccessToken(), AuthStore.shared.state.userId == owner else {
+        let auth = AuthStore.shared
+        guard let owner = auth.state.userId, !owner.isEmpty, !auth.state.isAnonymous else {
             errorMessage = "Sign in to an account before restoring profiles."
-            reset()
+            return
+        }
+        guard Settings.shared.settingsAvailable else {
+            errorMessage = "Could not read local settings. Check folder permissions before restoring."
             return
         }
 
+        // Claim the flight before the first suspension. A new account arriving
+        // during the pull gets its own restore once this one has unwound.
         isRestoring = true
-        defer { isRestoring = false }
+        defer {
+            isRestoring = false
+            if let next = pendingAutoRestore {
+                pendingAutoRestore = nil
+                startRestore(for: next)
+            }
+        }
+        let revision = auth.accountRevision
+        let backend = await client.configuration().normalizedBackendURL
+        @MainActor func current() async -> Bool {
+            guard !Task.isCancelled, auth.accountRevision == revision, auth.state.userId == owner else { return false }
+            let liveBackend = await client.configuration().normalizedBackendURL
+            return !Task.isCancelled && liveBackend == backend && auth.accountRevision == revision && auth.state.userId == owner
+        }
+        guard auth.accountRevision == revision, let token = await auth.currentAccessToken() else {
+            if auth.accountRevision == revision { errorMessage = "Sign in to an account before restoring profiles." }
+            return
+        }
+        guard await current() else { return }
 
         do {
             statusText = "Fetching profiles…"
             let data = try await client.rpc("sync_pull_profiles", accessToken: token)
+            guard await current() else { return }
             let remotes = try JSONDecoder().decode([RemoteProfile].self, from: data)
             guard !remotes.isEmpty else {
                 summary = RestoreSummary(message: "No profiles found on this account.")
@@ -275,83 +352,91 @@ public final class ProfileRestore: ObservableObject {
                 return
             }
 
-            guard remotes.allSatisfy({ $0.userId == nil || $0.userId == owner }),
-                  Set(remotes.map(\.profileIndex)).count == remotes.count,
-                  remotes.allSatisfy({ $0.profileIndex > 0 }) else {
-                throw ProfilePINRecovery.Failure.unconfirmed
-            }
-            let sorted = remotes.sorted { $0.profileIndex < $1.profileIndex }
-            let locks = await fetchProfileLocks(token: token)
-            var built: [BuiltProfile] = []
-            var totalAddons = 0
-            var totalDebrid = 0
-            var playbackCount = 0
-            var locked = 0
-            let primaryIndex = sorted.first?.profileIndex ?? 1
+            let sorted = try Self.validatedProfiles(remotes, owner: owner)
+            let locks = try await fetchProfileLocks(token: token)
+            guard await current() else { return }
+            progress = 0.1
+            statusText = "Restoring profile settings and addons…"
+            let resources = try await Self.fetchResources(for: sorted, source: .live(client: client, token: token))
 
-            for (offset, remote) in sorted.enumerated() {
-                statusText = "Restoring “\(displayName(remote, index: offset))”…"
-                let one = try await buildProfile(
-                    remote,
-                    fallbackIndex: offset,
-                    primaryIndex: primaryIndex,
-                    lock: locks[remote.profileIndex], owner: owner, backend: backend,
-                    token: token
-                )
-                totalAddons += one.data.addons.count
-                totalDebrid += one.debridKeys
-                if one.playbackMapped { playbackCount += 1 }
-                if remote.pinEnabled { locked += 1 }
-                built.append(one)
-                progress = Double(offset + 1) / Double(sorted.count) * 0.9
-            }
-
-            guard AuthStore.shared.state.userId == owner,
-                  await client.configuration().normalizedBackendURL == backend, AuthStore.shared.state.userId == owner else { return }
+            // No suspension between final validation, reading the latest local
+            // values (including local PINs), and the ordered, single commit.
+            guard await current() else { return }
+            progress = 0.9
             statusText = "Applying to this device…"
-            let selectedID = merge(built)
+            let settings = Settings.shared
+            let result = Self.merge(resources, locks: locks, owner: owner, backend: backend,
+                                    into: settings.profileRestoreSnapshot())
+            let previous = settings.activeProfileID
+            let selectedID = result.document.activeProfileID
+            settings.profiles = result.document.profiles
+            settings.perProfile = result.document.perProfile
+            settings.activeProfileID = selectedID
+            if previous != selectedID {
+                // A pull does not unlock a PIN. Retarget history before the
+                // hard flush so the old rows cannot overwrite the new file.
+                settings.restoreActiveWatchHistory()
+                settings.applyPlayerEnvironment()
+            }
+            settings.saveNow()
             progress = 1
 
-            if let selected = Settings.shared.profiles.first(where: { $0.id == selectedID }),
+            if let selected = settings.profiles.first(where: { $0.id == selectedID }),
                let profileIndex = selected.profileIndex {
+                // A cached account can complete before the asynchronous launch
+                // read. Never advance library cursors against placeholder data.
+                guard LibraryStore.shared.hydrate(), CollectionStore.shared.hydrate() else {
+                    summary = result.summary
+                    statusText = "Profiles restored. Could not read the local library to sync it."
+                    return
+                }
                 statusText = "Syncing library and history…"
                 async let library: Void = AccountSyncService.shared.pullLibraryAndCollections(
-                    profileIndex: profileIndex,
-                    token: token
+                    profileIndex: profileIndex, token: token
                 )
-                TrackingSyncService.shared.syncNow()
+                // The first tracking observation also pulls the current profile.
+                if InteractiveLaunchServices.shared.trackingStarted { TrackingSyncService.shared.syncNow() }
                 await library
+                guard await current() else { return }
             }
-
-            var result = RestoreSummary()
-            result.profileCount = built.count
-            result.addonCount = totalAddons
-            result.debridCount = totalDebrid
-            result.playbackCount = playbackCount
-            result.lockedProfileCount = locked
-            result.message = "Restored \(result.profileCount) profile(s), \(totalAddons) addon(s), "
-                + "\(totalDebrid) debrid credential(s)."
-            if locked > 0 {
-                result.message += " \(locked) profile PIN lock(s) stay on the account and were not copied."
-            }
-            summary = result
+            summary = result.summary
             statusText = "Restore complete"
         } catch {
+            guard await current() else { return }
             if let supabase = error as? SupabaseError, supabase.isInvalidSession {
-                AuthStore.shared.invalidateSession()
+                auth.invalidateSession()
             }
             errorMessage = (error as? SupabaseError)?.errorDescription ?? error.localizedDescription
             statusText = "Restore failed"
         }
     }
 
-    private func fetchProfileLocks(token: String) async -> [Int: RemoteProfileLock] {
-        guard let data = try? await client.rpc("sync_pull_profile_locks", accessToken: token),
-              let rows = try? JSONDecoder().decode([RemoteProfileLock].self, from: data) else {
-            return [:]
+    nonisolated static func validatedProfiles(_ remotes: [RemoteProfile], owner: String) throws -> [RemoteProfile] {
+        guard !owner.isEmpty, remotes.allSatisfy({ $0.userId == nil || $0.userId == owner }),
+              Set(remotes.map(\.profileIndex)).count == remotes.count,
+              remotes.allSatisfy({ $0.profileIndex > 0 }) else {
+            throw ProfilePINRecovery.Failure.unconfirmed
+        }
+        return remotes.sorted { $0.profileIndex < $1.profileIndex }
+    }
+
+    private func fetchProfileLocks(token: String) async throws -> [Int: RemoteProfileLock] {
+        // Older servers only include lock fields on the profile rows.
+        guard let data = try? await client.rpc("sync_pull_profile_locks", accessToken: token) else { return [:] }
+        return try Self.validatedLocks(data)
+    }
+
+    nonisolated static func validatedLocks(_ data: Data) throws -> [Int: RemoteProfileLock] {
+        guard let rows = try? JSONDecoder().decode([RemoteProfileLock].self, from: data) else {
+            throw ProfilePINRecovery.Failure.unconfirmed
         }
         var result: [Int: RemoteProfileLock] = [:]
-        for row in rows { result[row.profileIndex] = row }
+        for row in rows {
+            guard row.profileIndex > 0, result[row.profileIndex] == nil else {
+                throw ProfilePINRecovery.Failure.unconfirmed
+            }
+            result[row.profileIndex] = row
+        }
         return result
     }
 
@@ -392,19 +477,89 @@ public final class ProfileRestore: ObservableObject {
 
     // MARK: Per-profile fetch
 
-    private func buildProfile(
-        _ remote: RemoteProfile,
-        fallbackIndex: Int,
-        primaryIndex: Int,
-        lock: RemoteProfileLock?, owner: String, backend: String,
-        token: String
-    ) async throws -> BuiltProfile {
-        let index = remote.profileIndex
-        let settings = Settings.shared
-        let existing = settings.profiles.first {
-            ProfilePINRecovery.matchesRestored($0, index: remote.profileIndex, owner: owner, backend: backend, serverID: remote.id)
+    nonisolated static let manifestConcurrency = 4
+
+    /// A fixed-size sliding window, shared by all profiles in a restore. Keys
+    /// retain response identity regardless of completion order. Individual
+    /// optional reads keep the same best-effort fallbacks as the serial path.
+    private nonisolated static func readBounded<Key: Hashable & Sendable, Value: Sendable>(
+        _ keys: [Key], limit: Int, read: @escaping @Sendable (Key) async -> Value?
+    ) async -> [Key: Value] {
+        await withTaskGroup(of: (Key, Value?).self) { group in
+            var iterator = keys.makeIterator()
+            var result: [Key: Value] = [:]
+            for _ in 0..<limit {
+                guard !Task.isCancelled, let key = iterator.next() else { break }
+                group.addTask { (key, await read(key)) }
+            }
+            while let (key, value) = await group.next() {
+                guard !Task.isCancelled else { group.cancelAll(); break }
+                result[key] = value
+                if let next = iterator.next() {
+                    group.addTask { (next, await read(next)) }
+                }
+            }
+            return result
         }
-        let existingData = existing.flatMap { settings.perProfile[$0.id.uuidString] }
+    }
+
+    /// Called only after validating the account, ordered profiles and locks.
+    /// Manifest requests can overlap slow settings or credential responses.
+    nonisolated static func fetchResources(for sorted: [RemoteProfile], source: ProfileRestoreSource) async throws
+        -> [RestoredProfileResources] {
+        try Task.checkCancellation()
+        guard let primary = sorted.first?.profileIndex else { return [] }
+        let requests: [ProfileRestoreSource.Resource] = sorted.flatMap {
+            [.settings($0.profileIndex), .credentials($0.profileIndex)]
+        }
+        let addonIndices = sorted.map { $0.usesPrimaryAddons ? primary : $0.profileIndex }
+        async let configuration = readBounded(requests, limit: 4, read: source.read)
+        async let installations = fetchAddons(indices: addonIndices, source: source)
+        let (responses, addons) = await (configuration, installations)
+        try Task.checkCancellation()
+
+        return zip(sorted, addonIndices).map { remote, index in
+            let decoder = JSONDecoder()
+            let settings = responses[.settings(remote.profileIndex)].flatMap {
+                try? decoder.decode([RemoteSettingsRow].self, from: $0)
+            }
+            let credentials = responses[.credentials(remote.profileIndex)].flatMap {
+                try? decoder.decode([RemoteCredential].self, from: $0)
+            }
+            var installed = addons[index] ?? []
+            // A shared fetch must not create shared local installation IDs.
+            if index != remote.profileIndex {
+                for offset in installed.indices { installed[offset].id = UUID() }
+            }
+            return RestoredProfileResources(remote: remote,
+                player: settings?.first?.settingsJSON?.features?["player_settings"],
+                credentials: credentials ?? [], addons: installed)
+        }
+    }
+
+    private nonisolated static func fetchAddons(indices: [Int], source: ProfileRestoreSource) async -> [Int: [InstalledAddon]] {
+        var seen = Set<Int>()
+        let unique = indices.filter { seen.insert($0).inserted }
+        let lists = await readBounded(unique, limit: 2) { index in await source.read(.addons(index)) }
+        guard !Task.isCancelled else { return [:] }
+        let groups = lists.mapValues(installedAddons)
+        let all = unique.flatMap { groups[$0] ?? [] }
+        let loaded = await loadManifests(all, read: source.manifest)
+        var offset = 0
+        var result: [Int: [InstalledAddon]] = [:]
+        for index in unique {
+            let count = groups[index]?.count ?? 0
+            result[index] = Array(loaded[offset..<(offset + count)])
+            offset += count
+        }
+        return result
+    }
+
+    private static func buildProfile(
+        _ resources: RestoredProfileResources, fallbackIndex: Int, lock: RemoteProfileLock?,
+        owner: String, backend: String, existing: Profile?, existingData: ProfileData?
+    ) -> BuiltProfile {
+        let remote = resources.remote
         let color = Self.validColor(remote.avatarColorHex)
             ?? Profile.colorChoices[fallbackIndex % Profile.colorChoices.count]
         let emoji = existing?.avatarEmoji
@@ -432,55 +587,20 @@ public final class ProfileRestore: ObservableObject {
         // A locally verified PIN stays enforced; the server never sends it back.
         profile.pinHash = existing?.pinHash
 
-        // 1. Settings blob (player keys; union with local values).
+        // Apply in the original order, always starting from current local values.
         var playback = existingData?.playback ?? PlaybackSettings()
-        var playbackMapped = false
-        if let blobData = try? await client.rpc(
-            "sync_pull_profile_settings_blob",
-            params: ["p_profile_id": index, "p_platform": "mobile"],
-            accessToken: token
-        ), let rows = try? JSONDecoder().decode([RemoteSettingsRow].self, from: blobData),
-           let features = rows.first?.settingsJSON?.features,
-           let player = features["player_settings"] {
-            playbackMapped = Self.applyPlayback(&playback, player: player)
-        }
-
-        // 2. Provider credentials (debrid keys for every supported provider).
-        let credentials = (try? await client.rpc(
-            "sync_pull_provider_credentials",
-            params: ["p_profile_id": index],
-            accessToken: token
-        )) ?? Data("[]".utf8)
-        let rows = (try? JSONDecoder().decode([RemoteCredential].self, from: credentials)) ?? []
-        let (debrid, debridKeyCount) = Self.buildDebrid(
-            rows,
-            into: existingData?.debrid ?? DebridSettings()
-        )
-
-        // 3. Addons, redirected to profile 1 when this profile says so.
-        let addonIndex = remote.usesPrimaryAddons ? primaryIndex : index
-        var addons = await fetchAddons(profileIndex: addonIndex, token: token)
-        addons = await Self.loadManifests(addons)
-
+        let playbackMapped = resources.player.map { Self.applyPlayback(&playback, player: $0) } ?? false
+        let (debrid, debridKeyCount) = Self.buildDebrid(resources.credentials, into: existingData?.debrid ?? DebridSettings())
         return BuiltProfile(
-            remote: remote,
             profile: profile,
-            data: ProfileData(addons: addons, debrid: debrid, playback: playback),
+            data: ProfileData(addons: resources.addons, debrid: debrid, playback: playback),
             debridKeys: debridKeyCount,
             playbackMapped: playbackMapped
         )
     }
 
-    private func fetchAddons(profileIndex: Int, token: String) async -> [InstalledAddon] {
-        let query = [
-            URLQueryItem(name: "select", value: "url,name,enabled,sort_order"),
-            URLQueryItem(name: "profile_id", value: "eq.\(profileIndex)"),
-            URLQueryItem(name: "order", value: "sort_order.asc"),
-        ]
-        guard let data = try? await client.select(table: "addons", query: query, accessToken: token),
-              let rows = try? JSONDecoder().decode([RemoteAddon].self, from: data) else {
-            return []
-        }
+    private nonisolated static func installedAddons(_ data: Data) -> [InstalledAddon] {
+        guard let rows = try? JSONDecoder().decode([RemoteAddon].self, from: data) else { return [] }
         var seen = Set<String>()
         var result: [InstalledAddon] = []
         for row in rows {
@@ -499,43 +619,51 @@ public final class ProfileRestore: ObservableObject {
 
     // MARK: Merge
 
-    /// Upserts the account rows into the local document. Local-only profiles,
-    /// local addons and local watch history are never removed. Returns the
-    /// profile that should stay active.
-    private func merge(_ built: [BuiltProfile]) -> UUID? {
-        let settings = Settings.shared
-        let previousActive = settings.activeProfileID
-        var profiles = settings.profiles
-        var perProfile = settings.perProfile
-
-        for item in built {
-            let key = item.profile.id.uuidString
-            if let index = profiles.firstIndex(where: { $0.id == item.profile.id }) {
-                profiles[index] = item.profile
-            } else {
-                profiles.append(item.profile)
+    /// Apply in server index order, retaining the local profile list, watch
+    /// history, addon identities, and active account profile when still present.
+    static func merge(_ resources: [RestoredProfileResources], locks: [Int: RemoteProfileLock],
+                      owner: String, backend: String, into local: AppData) -> (document: AppData, summary: RestoreSummary) {
+        var document = local
+        var accountIDs: [UUID] = []
+        var summary = RestoreSummary()
+        for (offset, row) in resources.enumerated() {
+            let remote = row.remote
+            let existing = local.profiles.first {
+                ProfilePINRecovery.matchesRestored($0, index: remote.profileIndex, owner: owner,
+                                                   backend: backend, serverID: remote.id)
             }
-            var data = perProfile[key] ?? ProfileData()
-            data.addons = Self.mergeAddons(local: data.addons, remote: item.data.addons)
+            let item = buildProfile(row, fallbackIndex: offset, lock: locks[remote.profileIndex],
+                                    owner: owner, backend: backend, existing: existing,
+                                    existingData: existing.flatMap { local.perProfile[$0.id.uuidString] })
+            accountIDs.append(item.profile.id)
+            let key = item.profile.id.uuidString
+            if let index = document.profiles.firstIndex(where: { $0.id == item.profile.id }) {
+                document.profiles[index] = item.profile
+            } else {
+                document.profiles.append(item.profile)
+            }
+            var data = document.perProfile[key] ?? ProfileData()
+            data.addons = mergeAddons(local: data.addons, remote: item.data.addons)
             data.debrid = item.data.debrid
             data.playback = item.data.playback
-            // Local watch history is never touched by an account pull.
-            perProfile[key] = data
+            document.perProfile[key] = data
+            summary.addonCount += item.data.addons.count
+            summary.debridCount += item.debridKeys
+            if item.playbackMapped { summary.playbackCount += 1 }
+            if remote.pinEnabled { summary.lockedProfileCount += 1 }
         }
-
-        let accountIDs = Set(built.map { $0.profile.id })
-        let active: UUID?
-        if let previousActive, accountIDs.contains(previousActive) {
-            active = previousActive
+        if let previous = local.activeProfileID, accountIDs.contains(previous) {
+            document.activeProfileID = previous
         } else {
-            active = built.first?.profile.id ?? previousActive ?? profiles.first?.id
+            document.activeProfileID = accountIDs.first ?? local.activeProfileID ?? document.profiles.first?.id
         }
-
-        settings.profiles = profiles
-        settings.perProfile = perProfile
-        settings.activeProfileID = active
-        settings.saveNow()
-        return active
+        summary.profileCount = accountIDs.count
+        summary.message = "Restored \(summary.profileCount) profile(s), \(summary.addonCount) addon(s), "
+            + "\(summary.debridCount) debrid credential(s)."
+        if summary.lockedProfileCount > 0 {
+            summary.message += " \(summary.lockedProfileCount) profile PIN lock(s) stay on the account and were not copied."
+        }
+        return (document, summary)
     }
 
     private static func mergeAddons(
@@ -562,13 +690,9 @@ public final class ProfileRestore: ObservableObject {
         }
     }
 
-    private func reset() {
-        isRestoring = false
-    }
-
     // MARK: Static helpers
 
-    private func displayName(_ remote: RemoteProfile, index: Int) -> String {
+    private static func displayName(_ remote: RemoteProfile, index: Int) -> String {
         let trimmed = remote.name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Profile \(index + 1)" : trimmed
     }
@@ -584,7 +708,7 @@ public final class ProfileRestore: ObservableObject {
     }
 
     /// Mirrors AddonRepository.ensureManifestSuffix.
-    static func ensureManifestSuffix(_ url: String) -> String {
+    nonisolated static func ensureManifestSuffix(_ url: String) -> String {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let querySplit = trimmed.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
@@ -595,29 +719,32 @@ public final class ProfileRestore: ObservableObject {
         return query.isEmpty ? path : "\(path)?\(query)"
     }
 
-    static func nameFromURL(_ urlString: String) -> String {
+    nonisolated static func nameFromURL(_ urlString: String) -> String {
         guard let url = URL(string: urlString), let host = url.host else { return urlString }
         return host
     }
 
-    static func loadManifests(_ addons: [InstalledAddon]) async -> [InstalledAddon] {
-        guard !addons.isEmpty else { return addons }
-        return await withTaskGroup(of: (Int, AddonManifest?).self) { group in
-            for (index, addon) in addons.enumerated() {
-                group.addTask {
-                    guard let client = addon.makeClient() else { return (index, nil) }
-                    return (index, try? await client.fetchManifest())
-                }
-            }
-            var manifests: [Int: AddonManifest] = [:]
-            for await (index, manifest) in group {
-                if let manifest { manifests[index] = manifest }
-            }
-            return addons.enumerated().map { index, addon in
-                var updated = addon
-                if let manifest = manifests[index] { updated.manifest = manifest }
-                return updated
-            }
+    nonisolated static func loadManifests(
+        _ addons: [InstalledAddon],
+        read: @escaping ProfileRestoreSource.ManifestReader = { addon in
+            guard let client = addon.makeClient() else { return nil }
+            return try? await client.fetchManifest()
+        }
+    ) async -> [InstalledAddon] {
+        var first: [String: InstalledAddon] = [:]
+        var urls: [String] = []
+        for addon in addons where first[addon.manifestURL] == nil {
+            urls.append(addon.manifestURL)
+            first[addon.manifestURL] = addon
+        }
+        let manifests: [String: AddonManifest] = await readBounded(urls, limit: manifestConcurrency) { [first] url in
+            guard let addon = first[url] else { return nil }
+            return await read(addon)
+        }
+        return addons.map { addon in
+            var updated = addon
+            if let manifest = manifests[addon.manifestURL] { updated.manifest = manifest }
+            return updated
         }
     }
 

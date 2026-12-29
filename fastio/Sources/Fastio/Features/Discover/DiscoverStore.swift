@@ -45,6 +45,8 @@ final class DiscoverStore: ObservableObject {
     private var sources: [DiscoverCatalogOption] = []
     private var nextSkip: Int?
     private var loadTask: Task<Void, Never>?
+    private var seenIDs = Set<BrowseTitleKey>()
+    private var hideUnreleased = false
 
     var selectedCatalog: DiscoverCatalogOption? {
         catalogOptions.first { $0.key == selectedCatalogKey }
@@ -54,7 +56,10 @@ final class DiscoverStore: ObservableObject {
 
     // MARK: Refresh
 
-    func refresh(addons: [InstalledAddon], force: Bool = false, initialType: String? = nil) {
+    func refresh(addons: [InstalledAddon], force: Bool = false, initialType: String? = nil,
+                 hideUnreleased: Bool = false) {
+        let changedFilter = self.hideUnreleased != hideUnreleased
+        self.hideUnreleased = hideUnreleased
         let enabled = addons.filter(\.enabled)
         let active = enabled.filter { $0.manifest != nil }
         if active.isEmpty {
@@ -73,7 +78,7 @@ final class DiscoverStore: ObservableObject {
         }
         // Returning to a retained feed must not throw away its pages, search
         // position or a user-selected genre. A changed transport is a new feed.
-        if !force, built == sources, selectedCatalog != nil { return }
+        if !force, !changedFilter, built == sources, selectedCatalog != nil { return }
         let current = selectedCatalog
         sources = built
         guard let selected = Self.initialSource(built, initialType: initialType,
@@ -138,6 +143,17 @@ final class DiscoverStore: ObservableObject {
         loadFeed(reset: false)
     }
 
+    func suspendPage() {
+        guard isLoading else { return }
+        loadTask?.cancel()
+        loadTask = nil
+    }
+
+    func resumeInterruptedPage() {
+        guard isLoading, loadTask == nil else { return }
+        loadFeed(reset: nextSkip == nil)
+    }
+
     // MARK: Feed
 
     private func loadFeed(reset: Bool) {
@@ -151,6 +167,7 @@ final class DiscoverStore: ObservableObject {
         if errorMessage != nil { errorMessage = nil }
         if reset {
             if !items.isEmpty { items = [] }
+            seenIDs.removeAll(keepingCapacity: true)
             nextSkip = nil
             duplicatePages = 0
         }
@@ -185,9 +202,9 @@ final class DiscoverStore: ObservableObject {
         requestedSkip: Int,
         reset: Bool
     ) {
-        let previous = reset ? [] : items
-        var seen = Set(previous.lazy.map { "\($0.type.rawValue):\($0.id)" })
-        let fresh = metas.filter { seen.insert("\($0.type.rawValue):\($0.id)").inserted }
+        let policy = HomePreferences(hideUnreleased: hideUnreleased)
+        let now = Date()
+        let fresh = metas.filter { policy.permits($0, now: now) && seenIDs.insert(BrowseTitleKey($0)).inserted }
         duplicatePages = fresh.isEmpty ? duplicatePages + 1 : 0
         if reset { items = fresh }
         else if !fresh.isEmpty { items.append(contentsOf: fresh) }
@@ -205,6 +222,10 @@ final class DiscoverStore: ObservableObject {
 
     private func applyEmpty(_ reason: DiscoverEmptyReason, message: String?) {
         loadTask?.cancel()
+        loadTask = nil
+        seenIDs.removeAll()
+        guard emptyReason != reason || errorMessage != message || isLoading || !typeOptions.isEmpty ||
+              !items.isEmpty || selectedType != nil || canLoadMore else { return }
         typeOptions = []
         selectedType = nil
         catalogOptions = []

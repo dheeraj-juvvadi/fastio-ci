@@ -1,8 +1,9 @@
+use crate::metrics::{self, OriginWait};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MINUTE: u64 = 60_000;
 /// Spec O counts per rolling minute as the origin sees arrivals, which can land a
@@ -12,9 +13,41 @@ const MINUTE: u64 = 60_000;
 const WINDOW: u64 = MINUTE + 2_000;
 const THROTTLE_DEFAULT_S: u64 = 300;
 const THROTTLE_MIN_S: u64 = 30;
-const THROTTLE_MAX_S: u64 = 3600;
 #[cfg(test)]
 const BLOCK_MS: u64 = 30 * MINUTE;
+
+// A request takes one snapshot before DNS / TCP / pooled-GET admission. Only a
+// commit in its own cache invalidates that snapshot. A process-wide sequence
+// gives new requests a cheap snapshot without looking up their cache here.
+static SEEK_FENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn seek_fence() -> u64 { SEEK_FENCE.load(Ordering::Acquire) }
+
+pub(crate) fn new_seek_fence() -> u64 { SEEK_FENCE.fetch_add(1, Ordering::AcqRel) + 1 }
+
+thread_local! {
+    static PLAYBACK_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Cache keeps its two scopes private. Its synchronous wait snapshot visits
+/// the playhead with a host and the parallel scope without one. Capture just
+/// the playhead once per entry, never exposing the scope on the wire and
+/// never guessing from a title alias, URL, port, or another cache's activity.
+pub(crate) fn playback_scope(snapshot: impl FnOnce()) -> Option<u64> {
+    PLAYBACK_SCOPE.with(|capture| {
+        let previous = capture.replace(Some(0));
+        snapshot();
+        capture.replace(previous).filter(|scope| *scope != 0)
+    })
+}
+
+#[derive(Default)]
+struct Demand {
+    generation: u64,
+    seek_fence: u64,
+}
+
+type Demands = HashMap<u64, Demand>;
 
 #[derive(Default)]
 struct Gate {
@@ -39,19 +72,42 @@ struct Node {
     warned: u8,
 }
 
-#[derive(Default)]
+/// A scope is only an address for notifications such as note_seek(), whose
+/// existing API has no scope argument. All aliases share the same ledgers,
+/// live leases, condition variable and per-cache generation map.
+#[derive(Clone, Default)]
 pub struct Policy {
+    scope: u64,
+    shared: Arc<OriginState>,
+    #[cfg(test)]
+    permissive: bool,
+    #[cfg(test)]
+    cap: Option<usize>,
+    #[cfg(test)]
+    wall_clock: bool,
+}
+
+impl std::ops::Deref for Policy {
+    type Target = OriginState;
+    fn deref(&self) -> &Self::Target { &self.shared }
+}
+
+#[derive(Default)]
+pub struct OriginState {
     nodes: Mutex<Vec<Node>>,
     files: Mutex<Vec<(u64, Gate)>>,
-    global: Mutex<Gate>,
     metadata: Mutex<Vec<(u64, u64)>>,
     connections: Mutex<HostConnections>,
-    /// Newest generation per cache, not process-wide: parallel Cache instances
-    /// (each test owns one) must never supersede each other's streams.
-    newest: Mutex<Vec<(u64, u64)>>,
+    /// Also the single mutex paired with changed. Gate locks come first, and
+    /// are released before sleeping. This closes the check-to-park race for
+    /// both live-slot and rate waiters without nesting the two gate locks.
+    demand: Mutex<Demands>,
     /// When the last seek was accepted. Background work stands down for 30 s
     /// so the seek's first Range does not queue behind a grid probe.
     seek_at: AtomicU64,
+    /// Renewed only by the active player. Do not strand speculative work
+    /// if that player's control connection disappears without a final tick.
+    reserve_until: AtomicU64,
     foreground_activity: Mutex<HashMap<(u64, u64), u64>>,
     waiters: Mutex<HashMap<(u64, u64), usize>>,
     // Only active, timed demand waits are visible in playback diagnostics.
@@ -61,13 +117,9 @@ pub struct Policy {
     timed_waits: Mutex<HashMap<u64, TimedWait>>,
     changed: Condvar,
     #[cfg(test)]
-    permissive: bool,
-    #[cfg(test)]
-    cap: Option<usize>,
-    #[cfg(test)]
     clock: Mutex<u64>,
     #[cfg(test)]
-    wall_clock: bool,
+    parking: Mutex<Option<std::sync::mpsc::SyncSender<OriginWait>>>,
     /// Priorities actually admitted on a connection, in order. Test-only: lets
     /// a test prove which priority a retry hop really ran at.
     #[cfg(test)]
@@ -98,7 +150,7 @@ pub fn realtime_test_policy() -> Arc<Policy> {
 pub fn install_test_policy(scope: u64, policy: Arc<Policy>) {
     let mut policies = TEST_POLICIES.lock().expect("test policies");
     policies.retain(|(entry, _)| *entry != scope);
-    policies.push((scope, policy));
+    policies.push((scope, policy.for_scope(scope)));
 }
 
 #[cfg(test)]
@@ -119,9 +171,7 @@ pub fn policy_for(scope: u64) -> Arc<Policy> {
             return policy;
         }
     }
-    #[cfg(not(test))]
-    let _ = scope;
-    policy().clone()
+    policy().for_scope(scope)
 }
 
 #[cfg(test)]
@@ -153,10 +203,47 @@ struct WaitGuard<'a> {
     policy: &'a Policy,
     scope: u64,
     generation: u64,
+    seek_fence: u64,
     timed: Option<u64>,
 }
 
 impl WaitGuard<'_> {
+    fn check(&self, demand: &Demands, background: bool, cancelled: &impl Fn() -> bool)
+        -> Result<(), ureq::Error> {
+        let stale = self.generation != 0 && demand.get(&self.scope).is_some_and(|latest|
+            latest.generation > self.generation || latest.seek_fence > self.seek_fence);
+        if stale || cancelled() {
+            // Priority::admit also uses this predicate to leave a speculative
+            // queue and rejoin as playback. That is still the same live job,
+            // including metadata pre-admitted outside metrics::request_since.
+            let promoted = background && matches!(crate::transport::Priority::current(),
+                crate::transport::Priority::Warm(flag) if flag.load(Ordering::Acquire));
+            if stale || !promoted { metrics::origin_withdrawn(); }
+            return Err(ureq::Error::ConnectionFailed);
+        }
+        Ok(())
+    }
+
+    fn park(&self, demand: MutexGuard<'_, Demands>, wait: u64, kind: OriginWait) {
+        // Transport cancellation and priority promotion both call wake().
+        // Legacy predicate-only callers may have no notifier, so bound their
+        // fallback recheck without polling token-backed media requests.
+        let notified = Arc::ptr_eq(&self.policy.shared, &policy().shared)
+            && (metrics::request_seek_fence().is_some() || crate::transport::current_cancellation().is_some());
+        // Tests can synchronize with the actual park, with predicate
+        // polling disabled, even on an isolated, manually clocked policy.
+        #[cfg(test)]
+        let notified = if let Some(tx) = self.policy.parking.lock().unwrap().as_ref() {
+            let _ = tx.try_send(kind);
+            true
+        } else { notified };
+        let timeout = Duration::from_millis(wait.min(if notified { WINDOW } else { 4 }));
+        let started = Instant::now();
+        let (guard, _) = self.policy.changed.wait_timeout(demand, timeout).expect("origin admission");
+        drop(guard);
+        metrics::origin_wait(kind, started.elapsed());
+    }
+
     fn report(&mut self, value: TimedWait) {
         let id = *self.timed.get_or_insert_with(|| self.policy.next_timed_wait.fetch_add(1, Ordering::Relaxed));
         self.policy.timed_waits.lock().expect("timed origin waits").insert(id, value);
@@ -179,7 +266,7 @@ impl Drop for WaitGuard<'_> {
             if *count == 0 { waiters.remove(&key); }
         }
         drop(waiters);
-        self.policy.changed.notify_all();
+        self.policy.wake();
     }
 }
 
@@ -208,15 +295,112 @@ pub fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Integer seconds only; an HTTP-date (or any other form) is treated as absent
-/// and falls back to the policy default.
+/// Translate once to a relative delay. All subsequent waits use the policy's
+/// monotonic clock, even if the system clock changes while we are waiting.
 pub fn retry_after(headers: &ureq::http::HeaderMap) -> Option<u64> {
-    headers.get("retry-after")?.to_str().ok()?.trim().parse().ok()
+    retry_after_at(headers, SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// Record the final responding host before a superseded lane can discard
+/// its response. The cache's own throttle marker is for its local pump.
+pub(crate) fn observe_provider_response(response: &ureq::http::Response<ureq::Body>) {
+    use ureq::ResponseExt;
+    let status = response.status().as_u16();
+    if status != 429 && !(status == 503 && response.headers().contains_key("retry-after")) { return; }
+    let uri = response.get_uri();
+    let seconds = retry_after(response.headers());
+    policy().throttle(key(uri), seconds);
+    if let Some(host) = uri.host() {
+        // The shared lease file stores whole epoch seconds. Round up so an
+        // external download cannot start a fraction of a second too early.
+        let delay = seconds.unwrap_or(THROTTLE_DEFAULT_S).max(THROTTLE_MIN_S);
+        crate::transfer_slots::record_backoff(host, delay.saturating_add(1));
+    }
+}
+
+fn retry_after_at(headers: &ureq::http::HeaderMap, now: u64) -> Option<u64> {
+    // A provider clock behind the local one must not shorten its own delay.
+    let reference = headers.get("date").and_then(|v| v.to_str().ok())
+        .and_then(|date| http_date(date, now)).map_or(now, |server| server.min(now));
+    headers.get_all("retry-after").iter().filter_map(|value| {
+        let value = value.to_str().ok()?.trim();
+        if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
+            Some(value.parse::<u64>().unwrap_or(u64::MAX))
+        } else {
+            http_date(value, now).map(|until| until.saturating_sub(reference))
+        }
+    }).max()
+}
+
+/// HTTP dates are UTC and English, independent of the playback locale.
+/// Accept IMF-fixdate and the two obsolete HTTP formats without consulting
+/// the process locale or normalizing an invalid calendar date.
+fn http_date(value: &str, now: u64) -> Option<u64> {
+    let mut parts = value.split_ascii_whitespace();
+    let weekday = parts.next()?;
+    let first = parts.next()?;
+    let (day, month, year, time) = if weekday.ends_with(',') {
+        let fields = if first.contains('-') {
+            let mut date = first.split('-');
+            let fields = (date.next()?, date.next()?, date.next()?, parts.next()?);
+            if date.next().is_some() || fields.2.len() != 2 { return None; }
+            fields
+        } else {
+            let fields = (first, parts.next()?, parts.next()?, parts.next()?);
+            if fields.2.len() != 4 { return None; }
+            fields
+        };
+        if parts.next()? != "GMT" || fields.0.len() != 2 { return None; }
+        fields
+    } else {
+        let day = parts.next()?;
+        let time = parts.next()?;
+        let year = parts.next()?;
+        if year.len() != 4 || !(1..=2).contains(&day.len()) { return None; }
+        (day, first, year, time)
+    };
+    if parts.next().is_some() || !matches!(weekday.trim_end_matches(','),
+        "Sun" | "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" |
+        "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday") {
+        return None;
+    }
+    let number = |s: &str| s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse::<u64>().ok()).flatten();
+    let mut y = number(year)?;
+    let days_before = |y: u64| {
+        let n = y - 1;
+        365 * n + n / 4 - n / 100 + n / 400
+    };
+    if year.len() == 2 {
+        // An RFC 850 year more than 50 years in the future means last century.
+        let today = now / 86_400 + days_before(1970);
+        let mut current = 1970 + (now / 86_400 * 400 / 146_097).min(8029);
+        while days_before(current) > today { current -= 1; }
+        while current < 9999 && days_before(current + 1) <= today { current += 1; }
+        y += current / 100 * 100;
+        if y > current + 50 { y -= 100; }
+        if y + 50 <= current { y += 100; }
+    }
+    if y == 0 { return None; }
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        .iter().position(|&m| m == month)?;
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let lengths = [31u64, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let d = number(day)?;
+    if d == 0 || d > lengths[month] { return None; }
+    let mut clock = time.split(':');
+    let mut pair = || {
+        let s = clock.next()?;
+        (s.len() == 2).then(|| number(s)).flatten()
+    };
+    let (h, m, s) = (pair()?, pair()?, pair()?);
+    if clock.next().is_some() || h > 23 || m > 59 || s > 59 { return None; }
+    let days = days_before(y) + lengths[..month].iter().sum::<u64>() + d - 1;
+    Some((days * 86_400 + h * 3600 + m * 60 + s).saturating_sub(days_before(1970) * 86_400))
 }
 
 pub fn key(uri: &ureq::http::Uri) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    uri.host().unwrap_or("").hash(&mut hash);
+    uri.host().unwrap_or("").trim_end_matches('.').to_ascii_lowercase().hash(&mut hash);
     uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 }).hash(&mut hash);
     hash.finish()
 }
@@ -347,42 +531,61 @@ fn origin_conns() -> usize {
 }
 
 impl Policy {
+    fn for_scope(self: &Arc<Self>, scope: u64) -> Arc<Self> {
+        if self.scope == scope { return self.clone(); }
+        Arc::new(Self { scope, ..self.as_ref().clone() })
+    }
+
     fn connection_cap(&self) -> usize {
         #[cfg(test)] { self.cap.unwrap_or(MAX_LIVE_PER_HOST) }
         #[cfg(not(test))] { origin_conns() }
     }
 
-    fn observe_generation(&self, scope: u64, generation: u64) {
-        let previous = {
-            let mut newest = self.newest.lock().expect("origin newest");
-            match newest.iter_mut().find(|(entry, _)| *entry == scope) {
-                Some((_, value)) => std::mem::replace(value, (*value).max(generation)),
-                None => { newest.push((scope, generation)); 0 }
-            }
-        };
-        if generation > previous {
-            eprintln!("nvp: origin-newest scope={scope} gen={generation} old={previous}");
-            self.changed.notify_all();
-        }
+    /// Publish at seek commitment even if the new range is already local
+    /// and will never have to compete for an origin slot.
+    pub(crate) fn supersede(&self, scope: u64, generation: u64) {
+        if generation == 0 { return; }
+        let mut demand = self.demand.lock().expect("origin demand");
+        let latest = demand.entry(scope).or_default();
+        if generation <= latest.generation { return; }
+        let previous = std::mem::replace(&mut latest.generation, generation);
+        self.changed.notify_all();
+        drop(demand);
+        eprintln!("nvp: origin-newest scope={scope} gen={generation} old={previous}");
     }
 
-    fn newest_in(&self, scope: u64) -> u64 {
-        self.newest.lock().expect("origin newest").iter()
-            .find(|(entry, _)| *entry == scope).map_or(0, |(_, value)| *value)
+    #[cfg(test)]
+    fn observe_generation(&self, scope: u64, generation: u64) {
+        self.supersede(scope, generation);
+    }
+
+    /// An explicit player command can precede the proxy's next Range. Fence
+    /// only pre-command demand in the active scope. Never invent a cache
+    /// generation, touch the parallel scope or refund an admitted start.
+    pub(crate) fn commit_seek(&self, scope: u64, fence: u64) {
+        if scope == 0 { return; }
+        let mut demand = self.demand.lock().expect("origin demand");
+        let latest = demand.entry(scope).or_default();
+        if fence <= latest.seek_fence { return; }
+        latest.seek_fence = fence;
+        self.seek_at.store(self.now().max(1), Ordering::Release);
+        self.changed.notify_all();
     }
 
     pub fn is_superseded(&self, scope: u64, generation: u64) -> bool {
-        generation < self.newest_in(scope)
-    }
-
-    fn superseded(&self, scope: u64, generation: u64) -> bool {
-        self.is_superseded(scope, generation)
+        let fence = metrics::request_seek_fence();
+        let stale = self.demand.lock().expect("origin demand").get(&scope).is_some_and(|latest|
+            generation < latest.generation || (generation != 0 && fence.is_some_and(|f| f < latest.seek_fence)));
+        if stale && generation != 0 && fence.is_some() { metrics::origin_withdrawn(); }
+        stale
     }
 
     fn wait_begin(&self, scope: u64, generation: u64) -> WaitGuard<'_> {
+        let seek_fence = metrics::request_seek_fence().unwrap_or_else(seek_fence);
+        self.supersede(scope, generation);
         *self.waiters.lock().expect("origin waiters").entry((scope, generation)).or_default() += 1;
-        self.changed.notify_all();
-        WaitGuard { policy: self, scope, generation, timed: None }
+        self.wake();
+        WaitGuard { policy: self, scope, generation, seek_fence, timed: None }
     }
 
     fn newer_waiting(&self, scope: u64, generation: u64) -> bool {
@@ -402,10 +605,17 @@ impl Policy {
         self.newer_waiting(scope, generation)
     }
 
-    /// Mark a seek: every background probe pauses for 30 s.
+    /// The cache calls policy_for(self.scope).note_seek() for a committed
+    /// playhead jump. Withdraw old admission waits immediately, even before
+    /// the cache starts its next Range. Already issued bodies remain under
+    /// the cache's normal reuse and cancellation decisions.
     pub fn note_seek(&self) {
+        if self.scope != 0 {
+            self.commit_seek(self.scope, new_seek_fence());
+            return;
+        }
         self.seek_at.store(self.now().max(1), Ordering::Release);
-        self.changed.notify_all();
+        self.wake();
     }
 
     pub fn note_foreground(&self, key: u64, file: u64) {
@@ -413,7 +623,8 @@ impl Policy {
         let mut activity = self.foreground_activity.lock().expect("foreground activity");
         activity.retain(|_, until| *until > now);
         activity.insert((key, file), now.saturating_add(20_000));
-        self.changed.notify_all();
+        drop(activity);
+        self.wake();
     }
 
     fn foreground_reserve(&self, key: u64, file: u64, now: u64) -> usize {
@@ -437,16 +648,27 @@ impl Policy {
         at != 0 && self.now().saturating_sub(at) < 30_000
     }
 
-    /// True while background probes must stay out of the way (30 s after a
-    /// seek). The producers check this before sizing a request, not only at
-    /// admission, so a probe cannot be in flight when the seek lands.
-    pub fn background_paused(&self) -> bool { self.seek_recent() }
+    /// Producers check this before sizing speculative work and again at
+    /// admission, during both the seek pause and a falling playback reserve.
+    pub fn background_paused(&self) -> bool { self.seek_recent() || self.reserve_low() }
+
+    fn reserve_low(&self) -> bool {
+        self.reserve_until.load(Ordering::Acquire) > self.now()
+    }
+
+    pub(crate) fn note_playback_pressure(&self, held: bool) {
+        #[cfg(test)]
+        if self.permissive { return; }
+        let until = if held { self.now().saturating_add(5000) } else { 0 };
+        if self.reserve_until.swap(until, Ordering::AcqRel) != until {
+            self.wake();
+        }
+    }
 
     pub fn held_connections(&self) -> usize {
         self.connections.lock().expect("origin connections").entries.values().map(Vec::len).sum()
     }
 
-    #[cfg(test)]
     pub fn held_connections_for(&self, key: u64) -> usize {
         self.connections.lock().expect("origin connections").entries.get(&key).map_or(0, Vec::len)
     }
@@ -464,31 +686,31 @@ impl Policy {
 
     pub fn acquire_connection(self: &Arc<Self>, scope: u64, key: u64, priority: u8, generation: u64,
         cancelled: impl Fn() -> bool) -> Result<ConnectionPermit, ureq::Error> {
-        self.observe_generation(scope, generation);
-        let _waiter = self.wait_begin(scope, generation);
-        let started = std::time::Instant::now();
+        let waiter = self.wait_begin(scope, generation);
+        let started = Instant::now();
         let mut counted = false;
-        let mut state = self.connections.lock().expect("origin connections");
         loop {
-            if cancelled() || (generation != 0 && self.superseded(scope, generation)) {
-                return Err(ureq::Error::ConnectionFailed);
-            }
+            let mut state = self.connections.lock().expect("origin connections");
             // Metadata/background work may not take the last connection: one
             // slot stays free for the urgent playhead or seek, so startup
             // probes cannot make the first media request wait a minute.
             let cap = if priority == 0 {
                 self.connection_cap().saturating_sub(1).max(1)
             } else { self.connection_cap() };
-            if generation != 0 && self.newer_waiting(scope, generation) {
-                let (next, _) = self.changed.wait_timeout(state, Duration::from_millis(100))
-                    .expect("origin connection wait");
-                state = next;
-                continue;
-            }
-            if state.entries.get(&key).map_or(0, Vec::len) < cap {
+            let available = state.entries.get(&key).map_or(0, Vec::len) < cap;
+            let ready = available && self.provider_ready(key);
+            let demand = self.demand.lock().expect("origin demand");
+            waiter.check(&demand, priority == 0, &cancelled)?;
+            if available {
+                // A pre-admitted preview or a waiter can outlive its original
+                // admission. Do not dial on a newly cooled or blocked host.
+                // The normal foreground retry will wait in acquire_with_pacing.
+                if !ready { return Err(ureq::Error::ConnectionFailed); }
+                waiter.check(&demand, priority == 0, &cancelled)?;
                 state.next += 1;
                 let id = state.next;
                 state.entries.entry(key).or_default().push((id, priority));
+                drop(demand);
                 let waited = started.elapsed().as_millis() as u64;
                 if waited > 0 {
                     eprintln!("nvp: origin-conn-wait gen={generation} wait_ms={waited}");
@@ -499,12 +721,17 @@ impl Policy {
             }
             if !counted {
                 counted = true;
+                let count = self.waiters.lock().expect("origin waiters").len();
+                drop(demand);
+                drop(state);
                 eprintln!("nvp: origin-conn-queue gen={generation} waiters={} cap={cap}",
-                    self.waiters.lock().expect("origin waiters").len());
+                    count);
+                // Logging can block. Recheck under the admission mutex
+                // before parking in case a cancel or release raced with it.
+                continue;
             }
-            let (next, _) = self.changed.wait_timeout(state, Duration::from_millis(100))
-                .expect("origin connection wait");
-            state = next;
+            drop(state);
+            waiter.park(demand, WINDOW, OriginWait::HostSlot);
         }
     }
 
@@ -514,7 +741,8 @@ impl Policy {
             entries.retain(|(entry, _)| *entry != id);
             if entries.is_empty() { state.entries.remove(&key); }
         }
-        self.changed.notify_all();
+        drop(state);
+        self.wake();
     }
 
     fn now(&self) -> u64 {
@@ -543,21 +771,31 @@ impl Policy {
         Some(&mut nodes[position])
     }
 
+    #[cfg(test)]
     pub fn try_background(&self, scope: u64, key: u64, file: u64, generation: u64) -> bool {
-        self.background_admission(scope, key, file, generation, true, false)
+        !self.reserve_low() && self.background_admission(scope, key, file, generation, true, false)
     }
 
     pub fn background_ready(&self, scope: u64, key: u64, file: u64, generation: u64) -> bool {
-        self.background_admission(scope, key, file, generation, false, false)
+        !self.reserve_low() && self.background_admission(scope, key, file, generation, false, false)
     }
 
     /// One explicit hover, on a resolved media URL. Charge both budgets
     /// before issuing the range and keep a socket free for real playback.
     pub fn try_scene_preview(&self, scope: u64, uri: &ureq::http::Uri, file: u64, generation: u64) -> bool {
         let host = uri.host().unwrap_or("");
+        if self.reserve_low() || crate::transfer_slots::cooling_down(host) { return false; }
         let media = is_torbox_media_host(host)
             || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
         self.background_admission(scope, key(uri), file, generation, true, media)
+    }
+
+    /// Warm at most one spare media socket. An already drained header
+    /// connection can serve the next hover. If the extra connection is
+    /// busy instead, its current work is more important than a warmup.
+    /// This is only for the speculative 4 KiB probe, never a user hover.
+    pub fn try_prime_preview(&self, scope: u64, uri: &ureq::http::Uri, file: u64, generation: u64) -> bool {
+        self.held_connections_for(key(uri)) < 2 && self.try_scene_preview(scope, uri, file, generation)
     }
 
     // Wait out only the remaining local spacing between media frames.
@@ -566,6 +804,8 @@ impl Policy {
     pub fn admit_frame(&self, scope: u64, uri: &ureq::http::Uri, file: u64, generation: u64,
                        cancelled: impl Fn() -> bool) -> bool {
         let key = key(uri);
+        if cancelled() || self.reserve_low() || !self.provider_ready(key)
+            || crate::transfer_slots::cooling_down(uri.host().unwrap_or("")) { return false; }
         let now = self.now();
         let host_due = self.nodes.lock().expect("origin policy").iter()
             .find(|n| n.key == key).map_or(0, |node| node.next_frame);
@@ -590,7 +830,8 @@ impl Policy {
         if !is_torbox_media_host(host) && !host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
             return self.try_scene_preview(scope, uri, file, generation);
         }
-        if self.is_superseded(scope, generation) || self.foreground_waiting(scope, 0) { return false; }
+        if self.reserve_low() || self.is_superseded(scope, generation) || self.foreground_waiting(scope, 0)
+            || crate::transfer_slots::cooling_down(host) { return false; }
         let key = key(uri);
         let live = self.connections.lock().expect("origin connections")
             .entries.get(&key).map_or(0, Vec::len);
@@ -663,37 +904,35 @@ impl Policy {
             let _ = (scope, key, file, connection, background, pausable);
             return if cancelled() { Err(ureq::Error::ConnectionFailed) } else { Ok(()) };
         }
-        self.observe_generation(scope, generation);
         let mut waiter = self.wait_begin(scope, generation);
-        let mut nodes = self.nodes.lock().expect("origin policy");
-        let mut files = self.files.lock().expect("origin file budgets");
-        let mut global = self.global.lock().expect("origin global budget");
         let interactive_media = media_host && generation != 0 && !background;
         let mut logged_wait = false;
-        let mut logged_priority = false;
         loop {
-            if cancelled() || (generation != 0 && self.superseded(scope, generation)) { return Err(ureq::Error::ConnectionFailed); }
+            let mut nodes = self.nodes.lock().expect("origin policy");
+            let mut files = self.files.lock().expect("origin file budgets");
+            let demand = self.demand.lock().expect("origin demand");
+            waiter.check(&demand, background, &cancelled)?;
             // Background work must never take a budget unit while a foreground
             // request waits. Grid and prefetch probes also stand down for 30 s
             // after a seek: those are the units the seek's first Range needs.
             // Metadata and scrub-back traffic (`pausable == false`) is what the
             // player is blocked on, so it only yields to an actual waiter:
             // sleeping it for 30 s was a visible stall.
-            if background && (self.foreground_waiting(scope, generation)
-                || (pausable && self.seek_recent())) {
+            let yield_to_demand = background && self.foreground_waiting(scope, generation);
+            if yield_to_demand || (background && pausable && self.background_paused()) {
                 waiter.clear();
                 drop(nodes);
                 drop(files);
-                drop(global);
-                std::thread::sleep(Duration::from_millis(50));
-                if cancelled() { return Err(ureq::Error::ConnectionFailed); }
-                nodes = self.nodes.lock().expect("origin policy");
-                files = self.files.lock().expect("origin file budgets");
-                global = self.global.lock().expect("origin global budget");
+                let seek = self.seek_at.load(Ordering::Acquire);
+                let pause_until = self.reserve_until.load(Ordering::Acquire)
+                    .max(if seek == 0 { 0 } else { seek.saturating_add(30_000) });
+                let remaining = pause_until.saturating_sub(self.now());
+                waiter.park(demand, if yield_to_demand { WINDOW } else { remaining.max(1) },
+                    OriginWait::Priority);
                 continue;
             }
             let now = self.now();
-            let wait = {
+            let (wait, kind) = {
                 let node = Self::node(&mut nodes, key, now).ok_or(ureq::Error::ConnectionFailed)?;
                 if node.blocked_until > now { return Err(ureq::Error::ConnectionFailed); }
                 let cooling = node.throttle_until.saturating_sub(now);
@@ -726,27 +965,13 @@ impl Policy {
                 } else {
                     waiter.clear();
                 }
-                // No global gate: spec O budgets are per host. Summed over the
-                // four hosts of one addon -> TorBox walk, one cold start used
-                // 4 of 6 global connections and every later range waited.
-                if wait == 0 && generation != 0 && self.newer_waiting(scope, generation) {
-                    if !logged_priority {
-                        logged_priority = true;
-                        eprintln!("nvp: origin-priority scope={scope} gen={generation} newest={} waiters={:?}",
-                            self.newest_in(scope),
-                            self.waiters.lock().expect("origin waiters"));
-                    }
-                    drop(files); drop(global);
-                    let (next, _) = self.changed.wait_timeout(nodes, Duration::from_millis(100))
-                        .expect("origin priority wait");
-                    nodes = next;
-                    files = self.files.lock().expect("origin file budgets");
-                    global = self.global.lock().expect("origin global budget");
-                    continue;
-                }
                 if wait == 0 {
+                    // This is the admission point. Commits synchronize on
+                    // demand. Recheck the token before changing either ledger.
+                    waiter.check(&demand, background, &cancelled)?;
                     if connection { node.connections.push_back(now); } else { node.requests.push_back(now); }
                     gate_record(gate, now, connection);
+                    drop(demand);
                     if interactive_media { return Ok(()); }
                     let threshold = if connection { 5 } else { 9 };
                     let bit = if connection { 2 } else { 1 };
@@ -759,23 +984,27 @@ impl Policy {
                     gate_warn(gate, connection, "file");
                     return Ok(());
                 }
-                wait
+                // Cooldown and pacing deadlines can overlap. Attribute the
+                // overlap once to provider cooldown, then recompute the rest.
+                if cooling > 0 { (cooling, OriginWait::Cooldown) }
+                else if connection { (budget, OriginWait::TcpRate) }
+                else { (budget, OriginWait::RequestRate) }
             };
             if !logged_wait {
                 logged_wait = true;
+                drop(demand);
+                drop(files);
+                drop(nodes);
                 eprintln!("nvp: origin-budget-wait gen={generation} wait_ms={wait} kind={} priority={}",
                     if connection { "tcp" } else { "request" }, if background { "background" } else { "foreground" });
+                continue;
             }
             drop(files);
-            drop(global);
-            // Sleep in 100 ms slices: a cancel (seek, cache drop) does not
-            // always notify, and a full 5 s sleep held up cache teardown. The
-            // budget itself is recomputed each pass, so the limits are unchanged.
-            let (next, _) = self.changed.wait_timeout(nodes, Duration::from_millis(wait.min(100)))
-                .expect("origin budget wait");
-            nodes = next;
-            files = self.files.lock().expect("origin file budgets");
-            global = self.global.lock().expect("origin global budget");
+            drop(nodes);
+            // A background connection reservation can relax earlier than
+            // its rolling window when the last foreground activity expires.
+            let wait = if background && connection { wait.min(100) } else { wait };
+            waiter.park(demand, wait, kind);
         }
     }
 
@@ -783,6 +1012,11 @@ impl Policy {
     /// plus any observed provider cooldown. Idle full budgets, speculative
     /// work and waits for a live socket have no reliable playback countdown.
     pub fn wait_remaining(&self, scope: u64, host: Option<u64>) -> (Option<u64>, Option<u64>) {
+        if host.is_some() {
+            PLAYBACK_SCOPE.with(|capture| {
+                if capture.get() == Some(0) { capture.set(Some(scope)); }
+            });
+        }
         let now = self.now();
         let host_throttle = host.and_then(|key| self.nodes.lock().expect("origin policy").iter()
             .find(|node| node.key == key).map(|node| node.throttle_until)).unwrap_or(0);
@@ -802,23 +1036,73 @@ impl Policy {
             && !self.foreground_waiting(scope, 0)
     }
 
+    /// Before giving up a working response, check the cost of one ordinary
+    /// foreground GET and a possible reconnect. Never spend a budget here.
+    /// The actual requests still go through acquire_with_pacing. Be
+    /// conservative even on hosts eligible for interactive media pacing.
+    pub fn can_replace_reader(&self, scope: u64, host: u64, file: u64) -> bool {
+        if !self.media_lane_ready(scope, host) { return false; }
+        let Ok(mut nodes) = self.nodes.try_lock() else { return false; };
+        let Ok(mut files) = self.files.try_lock() else { return false; };
+        let now = self.now();
+        if let Some(node) = nodes.iter_mut().find(|n| n.key == host) {
+            if node.throttle_until > now || delay(node, now, false, false) != 0 ||
+                delay(node, now, true, false) != 0 { return false; }
+        }
+        if let Some((_, gate)) = files.iter_mut().find(|(id, _)| *id == file) {
+            if gate_delay(gate, now, false, false) != 0 ||
+                gate_delay(gate, now, true, false) != 0 { return false; }
+        }
+        true
+    }
+
+    /// Replace the connection a starved player is reading from. It is paced
+    /// like the request it becomes: on a media host the second lane alone can
+    /// use up the rolling minute, which left a dying connection in place.
+    pub fn can_reopen_media(&self, scope: u64, host: u64, file: u64) -> bool {
+        if !self.media_lane_ready(scope, host) { return false; }
+        let Ok(nodes) = self.nodes.try_lock() else { return false; };
+        let Ok(files) = self.files.try_lock() else { return false; };
+        let now = self.now();
+        let ready = |times: &VecDeque<u64>| media_burst_delay(times, now) == 0;
+        nodes.iter().find(|n| n.key == host).is_none_or(|node| node.throttle_until <= now
+            && node.blocked_until <= now && ready(&node.requests) && ready(&node.connections))
+            && files.iter().find(|(id, _)| *id == file)
+                .is_none_or(|(_, gate)| ready(&gate.requests) && ready(&gate.connections))
+    }
+
     pub fn wake(&self) {
-        let _nodes = self.nodes.lock().expect("origin policy");
+        let _demand = self.demand.lock().expect("origin demand");
         self.changed.notify_all();
     }
 
+    /// An existing admission only pays for pacing. A newly issued provider
+    /// cooldown still applies to that request, including a pooled connection.
+    pub(crate) fn provider_ready(&self, key: u64) -> bool {
+        let nodes = self.nodes.lock().expect("origin policy");
+        let now = self.now();
+        nodes.iter().find(|node| node.key == key).is_none_or(|node|
+            node.blocked_until <= now && node.throttle_until <= now)
+    }
+
     pub fn throttle(&self, key: u64, retry_after_s: Option<u64>) {
-        let seconds = retry_after_s.unwrap_or(THROTTLE_DEFAULT_S)
-            .clamp(THROTTLE_MIN_S, THROTTLE_MAX_S);
+        // A provider deadline is a lower bound, even if longer than an hour.
+        let seconds = retry_after_s.unwrap_or(THROTTLE_DEFAULT_S).max(THROTTLE_MIN_S);
         let now = self.now();
         let mut nodes = self.nodes.lock().expect("origin policy");
         let Some(node) = Self::node(&mut nodes, key, now) else { return; };
         let until = now.saturating_add(seconds.saturating_mul(1000));
         if until > node.throttle_until {
+            let newly_cooled = node.throttle_until <= now || until - node.throttle_until >= 1000;
             node.throttle_until = until;
-            eprintln!("nvp: origin-throttled host={key} for_s={seconds}");
+            // The cache may also acknowledge the same response a moment
+            // later. Keep the longer deadline but emit only one incident.
+            if newly_cooled {
+                crate::diag::record(crate::diag::PlaybackEvent::Cooldown { seconds });
+                eprintln!("nvp: origin-throttled host={key} for_s={seconds}");
+            }
         }
-        self.changed.notify_all();
+        self.wake();
     }
 
     pub fn block(&self, key: u64, reason: &'static str) {
@@ -829,7 +1113,7 @@ impl Policy {
         node.blocked_until = now + block_ms;
         node.reason = Some(reason);
         eprintln!("nvp: origin_down reason={reason} blocked_s={}", block_ms / 1000);
-        self.changed.notify_all();
+        self.wake();
     }
 
     pub fn status(&self, key: u64) -> (Option<&'static str>, u64) {
@@ -857,8 +1141,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-
+    use std::sync::mpsc;
 
     fn set_clock(policy: &Policy, now: u64) {
         *policy.clock.lock().expect("origin clock") = now;
@@ -867,6 +1150,287 @@ mod tests {
     fn throttle_until(policy: &Policy, key: u64) -> u64 {
         policy.nodes.lock().expect("origin policy").iter()
             .find(|node| node.key == key).expect("throttled node").throttle_until
+    }
+
+    fn observe_parking(policy: &Policy) -> mpsc::Receiver<OriginWait> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        *policy.parking.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    fn assert_withdrawn(began: Instant, rx: mpsc::Receiver<(bool, Instant)>) {
+        let (rejected, ended) = rx.recv_timeout(Duration::from_secs(2)).expect("missed cancellation");
+        assert!(rejected, "stale waiter was admitted");
+        let elapsed = ended.duration_since(began);
+        assert!(elapsed < Duration::from_millis(10), "withdrawal took {elapsed:?}");
+    }
+
+    #[test]
+    fn sleeping_media_waiters_withdraw_before_the_burst_reopens() {
+        for connection in [false, true] {
+            for cause in ["generation", "token", "seek"] {
+                let policy = real_test_policy();
+                let host = 7;
+                let file = file_identity("https://media.tb-cdn.pw/file?mint=1");
+                let alias = file_identity("https://media.tb-cdn.pw/file?mint=2");
+                assert_eq!(file, alias);
+                for at in [0, 100, 200, 300] {
+                    set_clock(&policy, at);
+                    policy.acquire_with_pacing(42, host, file, connection, false, false, 1, true,
+                        || false).unwrap();
+                }
+                set_clock(&policy, 2_000);
+                let parked = observe_parking(&policy);
+                let (done, ended) = mpsc::sync_channel(1);
+                let token = Arc::new(crate::transport::Cancellation::default());
+                let child = token.clone();
+                let worker = policy.clone();
+                let waiter = std::thread::spawn(move || {
+                    let result = worker.acquire_with_pacing(42, host, alias, connection, false,
+                        false, 1, true, || child.cancelled());
+                    done.send((result.is_err(), Instant::now())).unwrap();
+                });
+                assert_eq!(parked.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    if connection { OriginWait::TcpRate } else { OriginWait::RequestRate });
+                assert_eq!(policy.wait_remaining(42, Some(host)), (Some(3), None));
+                let began = Instant::now();
+                match cause {
+                    "generation" => policy.supersede(42, 2),
+                    // Cancellation::cancel wakes the production singleton.
+                    // Deliver the same notification to this test's policy.
+                    "token" => { token.cancel(); policy.wake(); }
+                    _ => policy.for_scope(42).note_seek(),
+                }
+                assert_withdrawn(began, ended);
+                waiter.join().unwrap();
+                assert!(policy.waiters.lock().unwrap().is_empty());
+                assert_eq!(policy.wait_remaining(42, None), (None, None));
+                assert_eq!(policy.held_connections(), 0);
+                {
+                    let nodes = policy.nodes.lock().unwrap();
+                    let files = policy.files.lock().unwrap();
+                    let gate = &files[0].1;
+                    let starts = if connection { &nodes[0].connections } else { &nodes[0].requests };
+                    assert_eq!(starts, &VecDeque::from([0, 100, 200, 300]));
+                    assert_eq!(starts, if connection { &gate.connections } else { &gate.requests });
+                }
+                // A title/scope alias cannot reset either ledger. Exactly
+                // one start becomes available at the original 5 s boundary.
+                set_clock(&policy, 4_999);
+                assert!(!policy.can_reopen_media(43, host, alias));
+                assert!(!policy.can_reopen_media(43, host + 1, alias));
+                set_clock(&policy, 5_000);
+                assert!(policy.can_reopen_media(43, host, alias));
+                policy.acquire_with_pacing(43, host, alias, connection, false, false, 1, true,
+                    || false).unwrap();
+                assert!(!policy.can_reopen_media(43, host, alias));
+            }
+        }
+    }
+
+    #[test]
+    fn seek_withdraws_only_the_waiter_and_keeps_all_four_live_leases() {
+        let policy = real_test_policy();
+        let mut held: Vec<_> = (0..4).map(|_|
+            policy.acquire_connection(42, 7, 2, 1, || false).unwrap()).collect();
+        let parked = observe_parking(&policy);
+        let (done, ended) = mpsc::sync_channel(1);
+        let worker = policy.clone();
+        let waiter = std::thread::spawn(move || {
+            let result = worker.acquire_connection(42, 7, 2, 1, || false);
+            done.send((result.is_err(), Instant::now())).unwrap();
+        });
+        assert_eq!(parked.recv_timeout(Duration::from_secs(2)).unwrap(), OriginWait::HostSlot);
+        assert_eq!(policy.wait_remaining(42, Some(7)), (None, None));
+        let began = Instant::now();
+        policy.commit_seek(42, new_seek_fence());
+        assert_withdrawn(began, ended);
+        waiter.join().unwrap();
+        assert_eq!(policy.held_connections_for(7), 4);
+        assert!(policy.waiters.lock().unwrap().is_empty());
+        drop(held.pop());
+        held.push(policy.acquire_connection(42, 7, 2, 1, || false).unwrap());
+        assert_eq!(policy.held_connections(), 4);
+        drop(held);
+        assert_eq!(policy.held_connections(), 0);
+    }
+
+    #[test]
+    fn final_token_check_precedes_both_ledger_writes() {
+        for connection in [true, false] {
+            let policy = real_test_policy();
+            let checks = AtomicU64::new(0);
+            let result = policy.acquire_with_pacing(42, 7, 9, connection, false, false, 1, true,
+                || checks.fetch_add(1, Ordering::Relaxed) != 0);
+            assert!(result.is_err());
+            let nodes = policy.nodes.lock().unwrap();
+            let files = policy.files.lock().unwrap();
+            assert!(nodes[0].requests.is_empty() && nodes[0].connections.is_empty());
+            assert!(files[0].1.requests.is_empty() && files[0].1.connections.is_empty());
+        }
+    }
+
+    #[test]
+    fn scoped_handles_share_budgets_and_snapshot_ignores_the_parallel_lane() {
+        let policy = real_test_policy();
+        let primary = policy.for_scope(42);
+        let parallel = policy.for_scope(43);
+        let capture = || playback_scope(|| {
+            primary.wait_remaining(42, Some(7));
+            parallel.wait_remaining(43, None);
+        });
+        assert_eq!(capture(), Some(42));
+        assert_eq!(playback_scope(|| { parallel.wait_remaining(43, None); }), None);
+        assert_eq!(playback_scope(|| {
+            assert_eq!(capture(), Some(42));
+            parallel.wait_remaining(43, Some(8));
+        }), Some(43));
+        assert_eq!(playback_scope(|| {}), None);
+        for _ in 0..4 {
+            primary.acquire_with_pacing(42, 7, 9, false, false, false, 1, true, || false).unwrap();
+        }
+        let before = parallel.wait_begin(43, 1);
+        primary.note_seek();
+        before.check(&policy.demand.lock().unwrap(), false, &|| false).unwrap();
+        drop(before);
+        assert!(!parallel.can_reopen_media(43, 7, 10));
+        assert!(!parallel.can_reopen_media(43, 8, 9));
+        let permit = primary.acquire_connection(42, 7, 2, 1, || false).unwrap();
+        assert_eq!(parallel.held_connections(), 1);
+        drop(permit);
+        assert_eq!(policy.held_connections(), 0);
+    }
+
+    #[test]
+    fn a_paused_probe_can_withdraw_without_waiting_out_the_seek_pause() {
+        let policy = real_test_policy();
+        let parked = observe_parking(&policy);
+        policy.note_seek();
+        let token = Arc::new(crate::transport::Cancellation::default());
+        let child = token.clone();
+        let worker = policy.clone();
+        let (done, ended) = mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let result = worker.acquire(42, 7, 9, false, true, true, 0, || child.cancelled());
+            done.send((result.is_err(), Instant::now())).unwrap();
+        });
+        assert_eq!(parked.recv_timeout(Duration::from_secs(2)).unwrap(), OriginWait::Priority);
+        let began = Instant::now();
+        token.cancel();
+        policy.wake();
+        assert_withdrawn(began, ended);
+        waiter.join().unwrap();
+        assert!(policy.nodes.lock().unwrap().is_empty());
+        assert!(policy.background_paused());
+    }
+
+    #[test]
+    fn seek_fence_is_scoped_and_leaves_metadata_and_future_demand_alone() {
+        let policy = real_test_policy();
+        let older = policy.wait_begin(42, 5);
+        let metadata = policy.wait_begin(42, 0);
+        let parallel = policy.wait_begin(43, 1);
+        let delayed = new_seek_fence();
+        policy.commit_seek(42, new_seek_fence());
+        let current = policy.wait_begin(42, 5);
+        policy.commit_seek(42, delayed);
+        let demand = policy.demand.lock().unwrap();
+        assert!(older.check(&demand, false, &|| false).is_err());
+        for waiter in [&metadata, &parallel, &current] {
+            waiter.check(&demand, false, &|| false).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelling_a_throttled_waiter_never_clears_the_provider_deadline() {
+        let policy = real_test_policy();
+        policy.throttle(7, Some(120));
+        let parked = observe_parking(&policy);
+        let worker = policy.clone();
+        let (done, ended) = mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let result = worker.acquire(42, 7, 9, false, false, false, 1, || false);
+            done.send((result.is_err(), Instant::now())).unwrap();
+        });
+        assert_eq!(parked.recv_timeout(Duration::from_secs(2)).unwrap(), OriginWait::Cooldown);
+        let began = Instant::now();
+        policy.supersede(42, 2);
+        assert_withdrawn(began, ended);
+        waiter.join().unwrap();
+        assert_eq!(policy.wait_remaining(42, None), (None, None));
+        assert_eq!(policy.wait_remaining(43, Some(7)), (None, Some(120)));
+        assert!(!policy.provider_ready(7));
+    }
+
+    #[test]
+    fn falling_reserve_pauses_probes_but_never_demand_or_required_metadata() {
+        let policy = Policy::default();
+        policy.note_playback_pressure(true);
+        assert!(policy.background_paused());
+        assert!(!policy.try_background(7, 8, 9, 0));
+        assert!(!policy.background_ready(7, 8, 9, 0));
+        let media = "https://node.tb-cdn.pw/movie".parse().unwrap();
+        assert!(!policy.try_frame(7, &media, 9, 0));
+        assert!(!policy.try_prime_preview(7, &media, 9, 0));
+        assert_eq!(policy.charged_connections(8), 0);
+        policy.acquire(7, 8, 9, true, false, true, 1, || false).unwrap();
+        policy.acquire(7, 8, 9, false, true, false, 0, || false).unwrap();
+        policy.note_playback_pressure(false);
+        assert!(!policy.background_paused());
+        assert!(policy.try_background(7, 8, 9, 1));
+        policy.note_playback_pressure(true);
+        set_clock(&policy, 4999);
+        assert!(policy.background_paused());
+        set_clock(&policy, 5000);
+        assert!(!policy.background_paused(), "lost player cannot block probes forever");
+    }
+
+    #[test]
+    fn replacing_a_slow_reader_respects_host_and_file_budgets_without_charging() {
+        let policy = test_policy_with_cap(4);
+        set_clock(&policy, 1_000);
+        for _ in 0..6 {
+            assert!(policy.can_replace_reader(8, 9, 10));
+            policy.acquire(8, 9, 10, true, false, false, 1, || false).unwrap();
+        }
+        assert_eq!(policy.charged_connections(9), 6);
+        assert!(!policy.can_replace_reader(8, 9, 11));
+        assert!(!policy.can_replace_reader(8, 7, 10));
+        assert!(policy.can_replace_reader(8, 7, 11));
+        set_clock(&policy, 64_000);
+        assert!(policy.can_replace_reader(8, 9, 10));
+        for _ in 0..4 {
+            policy.acquire(8, 9, 10, false, false, false, 1, || false).unwrap();
+        }
+        assert!(!policy.can_replace_reader(8, 9, 11));
+        assert!(!policy.can_replace_reader(8, 7, 10));
+        set_clock(&policy, 69_100);
+        assert!(policy.can_replace_reader(8, 9, 10));
+        policy.throttle(9, Some(45));
+        assert!(!policy.can_replace_reader(8, 9, 10));
+    }
+
+    #[test]
+    fn reopening_a_starved_media_reader_is_paced_like_the_request_it_becomes() {
+        let policy = test_policy_with_cap(4);
+        // Fourteen lane requests in under a minute, never more than one per 3 s.
+        for step in 0..14 {
+            set_clock(&policy, 1_000 + step * 3_000);
+            policy.acquire_with_pacing(8, 9, 10, false, false, false, 1, true, || false).unwrap();
+        }
+        assert!(!policy.can_replace_reader(8, 9, 10));
+        assert!(policy.can_reopen_media(8, 9, 10));
+        for _ in 0..2 {
+            policy.acquire_with_pacing(8, 9, 10, false, false, false, 1, true, || false).unwrap();
+        }
+        assert!(!policy.can_reopen_media(8, 9, 10), "four starts in five seconds");
+        assert!(!policy.can_reopen_media(8, 7, 10), "the same file on another node");
+        set_clock(&policy, 60_000);
+        assert!(policy.can_reopen_media(8, 9, 10));
+        policy.throttle(9, Some(45));
+        assert!(!policy.can_reopen_media(8, 9, 10));
+        policy.block(9, "fixture unavailable");
+        assert!(!policy.can_reopen_media(8, 9, 10));
     }
 
     #[test]
@@ -892,6 +1456,23 @@ mod tests {
             "fake-tb-cdn.pw", "tb-cdn.pw", ""] {
             assert!(!is_torbox_media_host(host));
         }
+    }
+
+    #[test]
+    fn an_existing_spare_does_not_consume_a_second_preview_reservation() {
+        let p = test_policy_with_cap(4);
+        let uri = "http://127.0.0.1:8080/movie".parse::<ureq::http::Uri>().unwrap();
+        let host = key(&uri);
+        let media = p.acquire_connection(42, host, 2, 1, || false).unwrap();
+        let header = p.acquire_connection(42, host, 2, 1, || false).unwrap();
+        assert!(!p.try_prime_preview(42, &uri, 9, 1));
+        assert_eq!(p.charged_connections(host), 0);
+        assert!(p.try_frame(42, &uri, 9, 1));
+        drop(header);
+        assert!(p.try_prime_preview(42, &uri, 9, 1));
+        assert_eq!(p.charged_connections(host), 1);
+        drop(media);
+        assert_eq!(p.held_connections_for(host), 0);
     }
 
     #[test]
@@ -993,12 +1574,82 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_parses_integer_seconds_only() {
+    fn retry_after_accepts_seconds_and_http_dates_using_a_fixed_clock() {
         let mut headers = ureq::http::HeaderMap::new();
         headers.insert("retry-after", "5".parse().unwrap());
         assert_eq!(retry_after(&headers), Some(5));
-        headers.insert("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap());
-        assert_eq!(retry_after(&headers), None);
+        // All three spellings refer to 1994-11-06 08:49:37 UTC.
+        let epoch = 784_111_777;
+        for value in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT",
+                      "Sun Nov  6 08:49:37 1994"] {
+            headers.insert("retry-after", value.parse().unwrap());
+            assert_eq!(retry_after_at(&headers, epoch - 7311), Some(7311));
+            assert_eq!(retry_after_at(&headers, epoch + 1), Some(0));
+        }
+        headers.insert("date", "Sun, 06 Nov 1994 08:48:37 GMT".parse().unwrap());
+        assert_eq!(retry_after_at(&headers, epoch + 10), Some(60), "local clock is ahead");
+        headers.append("retry-after", "120".parse().unwrap());
+        assert_eq!(retry_after_at(&headers, epoch + 10), Some(120));
+    }
+
+    #[test]
+    fn retry_after_rejects_bad_dates_and_never_wraps_a_long_delay() {
+        let mut headers = ureq::http::HeaderMap::new();
+        for invalid in ["", "+5", "-1", "3.5", "tomorrow", "Sat, 29 Feb 2025 01:00:00 GMT",
+                        "Wed, 21 Oct 2026 25:00:00 GMT", "Wed, 21 Oct 2026 07:28:00 PST"] {
+            headers.insert("retry-after", invalid.parse().unwrap());
+            assert_eq!(retry_after_at(&headers, 0), None, "{invalid}");
+        }
+        headers.insert("retry-after", "18446744073709551616".parse().unwrap());
+        assert_eq!(retry_after_at(&headers, 0), Some(u64::MAX));
+        let policy = Policy::default();
+        set_clock(&policy, 1_000);
+        policy.throttle(5, retry_after_at(&headers, 0));
+        assert_eq!(throttle_until(&policy, 5), u64::MAX);
+    }
+
+    #[test]
+    fn provider_cooldown_outlives_preadmission_and_shorter_retries() {
+        let policy = real_test_policy();
+        let uri = "https://node.tb-cdn.pw/movie".parse().unwrap();
+        let host = key(&uri);
+        assert_eq!(host, key(&"https://NODE.tb-cdn.pw.:443/other".parse().unwrap()));
+        assert!(policy.try_frame(7, &uri, 1, 1));
+        policy.throttle(host, Some(7200));
+        set_clock(&policy, 3_600_000);
+        policy.throttle(host, Some(30));
+        assert_eq!(policy.wait_remaining(7, Some(host)), (None, Some(3600)));
+        assert!(!policy.try_frame(7, &uri, 1, 1));
+        assert!(!policy.try_scene_preview(7, &uri, 1, 1));
+        assert!(!policy.background_ready(7, host, 1, 1));
+        assert!(policy.acquire_connection(7, host, 0, 1, || false).is_err());
+        assert_eq!(policy.held_connections(), 0);
+        assert!(policy.waiters.lock().unwrap().is_empty());
+        set_clock(&policy, 7_199_999);
+        assert!(!policy.provider_ready(host));
+        set_clock(&policy, 7_200_000);
+        assert!(policy.try_frame(7, &uri, 1, 1));
+        let permit = policy.acquire_connection(7, host, 0, 1, || false).unwrap();
+        assert_eq!(policy.held_connections(), 1);
+        drop(permit);
+        assert_eq!(policy.held_connections(), 0);
+    }
+
+    #[test]
+    fn cancellation_after_a_budget_wait_or_at_admission_leaks_no_permit() {
+        let policy = real_test_policy();
+        policy.throttle(12, Some(120));
+        let calls = AtomicU64::new(0);
+        assert!(policy.acquire(8, 12, 1, false, false, false, 1, ||
+            calls.fetch_add(1, Ordering::Relaxed) != 0).is_err());
+        assert_eq!(policy.wait_remaining(8, None), (None, None));
+        assert!(policy.timed_waits.lock().unwrap().is_empty());
+        let calls = AtomicU64::new(0);
+        assert!(policy.acquire_connection(8, 13, 1, 1, ||
+            calls.fetch_add(1, Ordering::Relaxed) != 0).is_err());
+        assert!(policy.waiters.lock().unwrap().is_empty());
+        assert_eq!(policy.held_connections(), 0);
+        assert_eq!(policy.charged_connections(12), 0);
     }
 
     #[test]

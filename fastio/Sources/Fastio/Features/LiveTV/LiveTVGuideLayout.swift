@@ -35,13 +35,15 @@ struct LiveTVGuideWindow: Equatable, Sendable {
         let offset = TimeInterval(timeZone.secondsFromGMT(for: now))
         let local = now.timeIntervalSince1970 + offset
         let floored = (local / Self.step).rounded(.down) * Self.step - offset
-        start = Date(timeIntervalSince1970: floored - Self.step + TimeInterval(shift) * 3600)
+        let hours = min(Self.shifts.upperBound, max(Self.shifts.lowerBound, shift))
+        start = Date(timeIntervalSince1970: floored - Self.step + TimeInterval(hours) * 3600)
     }
 
     func contains(_ date: Date) -> Bool { date >= start && date < end }
 
     func x(_ date: Date, width: CGFloat) -> CGFloat {
-        CGFloat(date.timeIntervalSince(start) / Self.span) * width
+        guard width.isFinite, width > 0 else { return 0 }
+        return CGFloat(date.timeIntervalSince(start) / Self.span) * width
     }
 
     /// Half-hour marks from the start of the window, excluding its end.
@@ -52,13 +54,16 @@ struct LiveTVGuideWindow: Equatable, Sendable {
     /// Lays programmes out left to right, clipped to the window. Overlapping
     /// provider entries are trimmed to begin where the previous cell ends.
     func cells(_ programmes: [IPTVProgramme], width: CGFloat) -> [LiveTVGuideCell] {
+        guard width.isFinite, width > 0 else { return [] }
         var cells: [LiveTVGuideCell] = []
         var edge: CGFloat = 0
         for programme in programmes where programme.stop > start && programme.start < end {
             let left = max(edge, max(0, x(programme.start, width: width)))
             let right = min(width, x(programme.stop, width: width))
             guard right - left >= 1 else { continue }
-            cells.append(LiveTVGuideCell(programme: programme, x: left, width: right - left))
+            let previousStop = cells.last?.programme.stop
+            cells.append(LiveTVGuideCell(programme: programme, x: left, width: right - left,
+                                         previousStop: previousStop))
             edge = right
         }
         return cells
@@ -69,8 +74,11 @@ struct LiveTVGuideCell: Equatable, Sendable {
     let programme: IPTVProgramme
     let x: CGFloat
     let width: CGFloat
+    var previousStop: Date? = nil
 
-    func isCurrent(at now: Date) -> Bool { programme.start <= now && now < programme.stop }
+    func isCurrent(at now: Date) -> Bool {
+        programme.start <= now && now < programme.stop && (previousStop.map { $0 <= now } ?? true)
+    }
 
     /// With a fixed window the programme changes colour at its start and
     /// stop. Only a playing channel also needs the progress stripe repainted.
@@ -109,16 +117,18 @@ struct LiveTVRulerLayout {
     private var nextX: CGFloat = 0
 
     init(width: CGFloat, nowX: CGFloat?, nowWidth: CGFloat) {
-        self.width = width
-        now = nowX.map { x in
-            let left = max(0, min(width - nowWidth, x - nowWidth / 2))
-            return left...(left + nowWidth)
+        self.width = width.isFinite ? max(0, width) : 0
+        guard let x = nowX, x.isFinite, nowWidth.isFinite, nowWidth > 0, nowWidth <= self.width else {
+            now = nil
+            return
         }
+        let left = max(0, min(self.width - nowWidth, x - nowWidth / 2))
+        now = left...(left + nowWidth)
     }
 
     mutating func placeTick(at x: CGFloat, labelWidth: CGFloat) -> Bool {
         let end = x + labelWidth
-        guard x >= nextX, end <= width else { return false }
+        guard x.isFinite, labelWidth.isFinite, labelWidth > 0, x >= nextX, end <= width else { return false }
         if let now, x < now.upperBound + Self.spacing, end + Self.spacing > now.lowerBound { return false }
         nextX = end + Self.spacing
         return true
@@ -136,11 +146,18 @@ struct LiveTVRowWindow: Equatable, Sendable {
     init(first: Int, end: Int) { self.first = first; self.end = max(first, end) }
 
     init(offset: CGFloat, viewport: CGFloat, rowHeight: CGFloat, total: Int) {
-        guard total > 0, rowHeight > 0 else { self.init(first: 0, end: 0); return }
-        let top = Int((max(0, offset) / rowHeight).rounded(.down))
-        let visible = Int((max(0, viewport) / rowHeight).rounded(.up))
+        guard total > 0, rowHeight.isFinite, rowHeight > 0, offset.isFinite, viewport.isFinite else {
+            self.init(first: 0, end: 0)
+            return
+        }
+        guard let top = Int(exactly: (max(0, offset) / rowHeight).rounded(.down)), top < total else {
+            self.init(first: total - 1, end: total)
+            return
+        }
+        let visible = Int(exactly: (max(0, viewport) / rowHeight).rounded(.up)) ?? total
         let first = min(max(0, top - Self.overscan), max(0, total - 1))
-        self.init(first: first, end: min(total, top + visible + Self.overscan))
+        let end = top + min(visible, total - top)
+        self.init(first: first, end: end + min(Self.overscan, total - end))
     }
 }
 

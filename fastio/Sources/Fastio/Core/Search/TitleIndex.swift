@@ -19,7 +19,16 @@ final class TitleIndex: @unchecked Sendable {
     private struct Stored {
         var row: Row
         let key: [UInt8]
-        let start: Int
+        // An offset into one of three short leading articles.
+        let start: UInt8
+        let initials: UInt32
+
+        init(row: Row, key: [UInt8], start: Int) {
+            self.row = row
+            self.key = key
+            self.start = UInt8(start)
+            self.initials = TitleMatcher.initialMask(key)
+        }
     }
 
     static let capacity = 20_000
@@ -27,7 +36,12 @@ final class TitleIndex: @unchecked Sendable {
     private let lock = NSLock()
     private let file: URL?
     private var rows: [Stored] = []
-    private var places: [String: Int] = [:]
+    private struct Place: Hashable {
+        let source: String
+        let id: String
+        let type: MediaType
+    }
+    private var places: [Place: Int] = [:]
     private var loaded = false
     private var saveTask: Task<Void, Never>?
     /// Anything taken off disk after a clear would bring cleared titles back.
@@ -55,7 +69,11 @@ final class TitleIndex: @unchecked Sendable {
         }
         guard go, let file, let data = try? Data(contentsOf: file),
               let saved = try? JSONDecoder().decode([Row].self, from: data) else { return }
-        let stored = saved.map { row in
+        var canonical = Set<String>()
+        let stored = saved.prefix(Self.capacity).map { original in
+            var row = original
+            let source = canonical.insert(row.source).memberAfterInsert
+            row = Row(item: row.item, source: source, rank: row.rank)
             let key = TitleMatcher.fold(row.item.name)
             return Stored(row: row, key: key, start: TitleMatcher.start(of: key))
         }
@@ -91,36 +109,68 @@ final class TitleIndex: @unchecked Sendable {
     /// and ahead of an equally good catalog title.
     func matches(_ text: String, sources: Set<String>, own: [MediaItem] = [], limit: Int = 18) -> [MediaItem] {
         let query = TitleMatcher.Query(text)
-        guard !query.isEmpty else { return [] }
-        struct Hit { let score, owned, rank: Int; let item: MediaItem }
+        guard !query.isEmpty, limit > 0 else { return [] }
+        // Keep indexes into a consistent snapshot. A common word can match
+        // every catalog record. Sorting full MediaItems here copied posters,
+        // descriptions and genres for thousands of invisible results.
+        struct Hit {
+            let score, rank, year, position: Int
+            let owned: Bool
+
+            func precedes(_ other: Hit) -> Bool {
+                if score != other.score { return score < other.score }
+                if owned != other.owned { return owned }
+                if rank != other.rank { return rank < other.rank }
+                return year > other.year
+            }
+        }
+        struct Identity: Hashable { let id: String; let kind: MediaType }
         var hits: [Hit] = []
-        for item in own {
+        for (position, item) in own.enumerated() {
             let key = TitleMatcher.fold(item.name)
             if let score = TitleMatcher.score(query, key: key, start: TitleMatcher.start(of: key)) {
-                hits.append(Hit(score: score, owned: 0, rank: 0, item: item))
+                hits.append(Hit(score: score, rank: 0, year: item.year ?? 0, position: position, owned: true))
             }
         }
         let snapshot = lock.withLock { rows }
-        for entry in snapshot where sources.contains(entry.row.source) {
-            if let score = TitleMatcher.score(query, key: entry.key, start: entry.start) {
-                hits.append(Hit(score: score, owned: 1, rank: entry.row.rank, item: entry.row.item))
+        let single = sources.count == 1 ? sources.first : nil
+        func eligible(_ i: Int) -> Bool {
+            guard snapshot[i].initials & query.mask == query.mask else { return false }
+            if let single { return single == snapshot[i].row.source }
+            return sources.contains(snapshot[i].row.source)
+        }
+        if !sources.isEmpty {
+            for i in snapshot.indices where eligible(i) {
+                if let score = TitleMatcher.score(query, key: snapshot[i].key, start: Int(snapshot[i].start)) {
+                    hits.append(Hit(score: score, rank: snapshot[i].row.rank,
+                                    year: snapshot[i].row.item.year ?? 0, position: i, owned: false))
+                }
+            }
+            if hits.count < 3, query.key.count > 4 {
+                for i in snapshot.indices where eligible(i) && TitleMatcher.nearly(query, key: snapshot[i].key) {
+                    hits.append(Hit(score: 4, rank: snapshot[i].row.rank,
+                                    year: snapshot[i].row.item.year ?? 0, position: i, owned: false))
+                }
             }
         }
-        if hits.count < 3, query.key.count > 4 {
-            for entry in snapshot where sources.contains(entry.row.source) && TitleMatcher.nearly(query, key: entry.key) {
-                hits.append(Hit(score: 4, owned: 1, rank: entry.row.rank, item: entry.row.item))
-            }
-        }
-        hits.sort { ($0.score, $0.owned, $0.rank, -($0.item.year ?? 0)) < ($1.score, $1.owned, $1.rank, -($1.item.year ?? 0)) }
-        var placed: [String: Int] = [:], out: [MediaItem] = []
+        hits.sort { $0.precedes($1) }
+        var placed: [Identity: Int] = [:], out: [MediaItem] = []
+        var missingDetails = 0
         for hit in hits {
-            let id = "\(hit.item.type.rawValue):\(hit.item.id)"
+            if out.count == limit && missingDetails == 0 { break }
+            let item = hit.owned ? own[hit.position] : snapshot[hit.position].row.item
+            if out.count == limit && item.description == nil { continue }
+            let id = Identity(id: item.id, kind: item.type)
             if let index = placed[id] {
                 // A saved title keeps its place and takes the fuller details.
-                if out[index].description == nil, hit.item.description != nil { out[index] = hit.item }
+                if out[index].description == nil, item.description != nil {
+                    out[index] = item
+                    missingDetails -= 1
+                }
             } else if out.count < limit {
                 placed[id] = out.count
-                out.append(hit.item)
+                out.append(item)
+                if item.description == nil { missingDetails += 1 }
             }
         }
         return out
@@ -130,13 +180,14 @@ final class TitleIndex: @unchecked Sendable {
 
     /// True when the index now holds something it did not.
     private func insert(_ entry: Stored) -> Bool {
-        let place = "\(entry.row.source):\(entry.row.item.type.rawValue):\(entry.row.item.id)"
+        let place = Place(source: entry.row.source, id: entry.row.item.id, type: entry.row.item.type)
         if let index = places[place] {
             var row = entry.row
             let old = rows[index].row
             row.rank = min(row.rank, old.rank)
             guard row.rank != old.rank || row.item != old.item else { return false }
-            rows[index] = Stored(row: row, key: entry.key, start: entry.start)
+            rows[index] = entry
+            rows[index].row.rank = row.rank
             return true
         }
         guard rows.count < Self.capacity else { return false }
@@ -169,7 +220,17 @@ final class TitleIndex: @unchecked Sendable {
         load() // Never replace a saved index that was not read yet.
         guard let file else { return }
         let (snapshot, at) = lock.withLock { (rows, epoch) }
-        guard let data = try? JSONEncoder().encode(snapshot.map(\.row)) else { return }
+        struct DiskRows: Encodable {
+            let rows: [Stored]
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.unkeyedContainer()
+                for entry in rows {
+                    if Task.isCancelled { throw CancellationError() }
+                    try container.encode(entry.row)
+                }
+            }
+        }
+        guard let data = try? JSONEncoder().encode(DiskRows(rows: snapshot)) else { return }
         guard lock.withLock({ epoch == at }) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: file, options: .atomic)

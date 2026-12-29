@@ -15,6 +15,31 @@ struct LibraryWallLayout: Equatable {
         cardWidth = (width - CGFloat(count - 1) * gap) / CGFloat(count)
     }
 
+    /// PosterGridSizing.kt. Keep the same count in the rendered wall and
+    /// its keyboard index. Additional columns appear only beyond 16:9.
+    init(desktop viewport: CGSize, scale: CGFloat, preferredWidth: CGFloat) {
+        let w = max(1, min(16384, viewport.width)) / scale
+        let h = max(1, viewport.height) / scale
+        func columns(_ width: CGFloat) -> Int {
+            if width >= 1400 { return 7 }
+            if width >= 1200 { return 6 }
+            if width >= 1000 { return 5 }
+            if width >= 840 { return 4 }
+            return 3
+        }
+        let progress = min(1, max(0, (w / h - 16 / 9) / (16 / 9)))
+        let reference = min(w, h * 16 / 9)
+        let countAtReference = CGFloat(columns(reference))
+        let widthAtReference = (max(0, reference - 32) - 12 * (countAtReference - 1)) / countAtReference
+        let desired = (min(196, max(72, preferredWidth)) * 1.4).rounded()
+        let target = widthAtReference + (desired - widthAtReference) * progress
+        let available = max(1, w - 32)
+        let responsive = Int(((available + 12) / max(12, target + 12)).rounded())
+        count = progress > 0 ? max(columns(w), responsive) : columns(w)
+        gap = 12 * scale
+        cardWidth = max(1, (available * scale - CGFloat(count - 1) * gap) / CGFloat(count))
+    }
+
     var columns: [GridItem] { Array(repeating: GridItem(.fixed(cardWidth), spacing: gap), count: count) }
 
     func destination(from index: Int, direction: MoveCommandDirection, total: Int) -> Int? {

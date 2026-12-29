@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // MARK: - Playback (source settings/PlaybackSettingsPage.kt)
@@ -15,6 +16,7 @@ struct PlaybackSettingsScreen: View {
     let onBack: () -> Void
     var subtitlesOnly = false
     @Environment(\.settingsLedger) private var ledger
+    @Environment(\.nuvioPlaybackSection) private var desktopSection
     var onOpenStreams: (() -> Void)? = nil
     /// Playback and debrid edits publish on their small domain stores, so only
     /// this screen re-renders (audit A1). Writes still pass through `Settings`.
@@ -34,8 +36,33 @@ struct PlaybackSettingsScreen: View {
     @State private var memoryRevision = 0
 
     var body: some View {
-        SettingsPageChrome(title: subtitlesOnly ? "Subtitles" : "Playback", onBack: onBack) {
-            if ledger != nil {
+        SettingsPageChrome(title: desktopSection?.title ?? (subtitlesOnly ? "Subtitles" : "Playback"), onBack: onBack) {
+            if let desktopSection {
+                switch desktopSection {
+                case .player: playerSection
+                case .streamSelection:
+                    streamSelectionSection
+                    StreamsSettingsScreen()
+                    if let onOpenStreams {
+                        SettingsGroup {
+                            SettingsNavigationRow(title: "Stream display", subtitle: "Size badges, placement and addon logos.",
+                                                  action: onOpenStreams)
+                        }
+                    }
+                case .upNext: nextEpisodeSection
+                case .skipSegments: skipSection
+                case .interface:
+                    interfaceSection
+                    keyboardSection
+                case .audio: audioSection
+                case .subtitles:
+                    subtitleLanguageSection
+                    subtitleRenderingSection
+                case .video: videoSection
+                case .buffer: decoderSection
+                case .p2p: torrentSection
+                }
+            } else if ledger != nil {
                 if subtitlesOnly {
                     ledgerSection(.style) { subtitleRenderingSection }
                     ledgerSection(.languages) { subtitleLanguageSection }
@@ -47,7 +74,10 @@ struct PlaybackSettingsScreen: View {
                     ledgerSection(.skip) { skipSection }
                     ledgerSection(.nextEpisode) { nextEpisodeSection }
                     ledgerSection(.torrents) { torrentSection }
-                    ledgerSection(.keyboard) { keyboardSection }
+                    ledgerSection(.keyboard) {
+                        interfaceSection
+                        keyboardSection
+                    }
                 }
             } else if subtitlesOnly {
                 subtitleLanguageSection
@@ -55,6 +85,7 @@ struct PlaybackSettingsScreen: View {
                 subtitleRenderingSection
             } else {
                 playerSection
+                interfaceSection
                 keyboardSection
                 torrentSection
                 streamSelectionSection
@@ -76,7 +107,8 @@ struct PlaybackSettingsScreen: View {
         }
         // One read when the page appears and on profile switch; nothing runs while hidden.
         .task(id: memoryRevision) {
-            guard subtitlesOnly || ledger == nil else { return }
+            if let desktopSection, desktopSection != .subtitles, desktopSection != .audio { return }
+            guard subtitlesOnly || ledger == nil || desktopSection != nil else { return }
             let shows = await RememberedTracksControl.count(for: settings.activeProfileID)
             if !Task.isCancelled, shows != rememberedShows { rememberedShows = shows }
         }
@@ -141,6 +173,57 @@ struct PlaybackSettingsScreen: View {
             .environment(\.settingsEditChapter, chapter).id(chapter)
     }
 
+    /// Nuvio's desktop "Player interface" rows (`PlaybackInterfaceSettings.kt`).
+    /// The player applies them; Android-only rows are left out.
+    private var interfaceSection: some View {
+        let external = settings.playback.externalPlayerEnabled
+        let ui = settings.playback.playerInterface
+        return SettingsSection(title: ledger == nil && desktopSection == nil ? "Player interface" : "Interface") {
+            SettingsGroup {
+                if desktopSection != nil { loadingOverlayRow }
+                SettingsSwitchRow(title: "Show loading status",
+                    subtitle: "Display step-by-step progress while the player is initializing.",
+                    isOn: interfaceField(\.showPlayerLoadingStatus))
+                SettingsSwitchRow(title: "Pause overlay",
+                    subtitle: "Show details overlay after 5 seconds while paused.",
+                    isOn: interfaceField(\.pauseOverlayEnabled))
+                SettingsSwitchRow(title: "Content warnings",
+                    subtitle: "Show guidance at playback start. This sends the title’s IMDb ID to Tiffara.",
+                    isOn: interfaceField(\.showParentalGuide))
+                SettingsSwitchRow(title: "Hold to speed",
+                    subtitle: "Press and hold on the video to temporarily boost playback speed.",
+                    isOn: interfaceField(\.holdToSpeedEnabled), enabled: !external)
+                if ui.holdToSpeedEnabled && !external {
+                    SettingsPreferencePicker("Hold speed", selection: Binding(
+                        get: { PlayerInterfacePreferences.clampHoldSpeed(settings.playback.playerInterface.holdToSpeedValue) },
+                        set: { value in
+                            let speed = PlayerInterfacePreferences.clampHoldSpeed(value)
+                            if settings.playback.playerInterface.holdToSpeedValue != speed {
+                                settings.playback.playerInterface.holdToSpeedValue = speed
+                            }
+                        })) {
+                        ForEach(PlayerInterfacePreferences.holdSpeeds, id: \.self) {
+                            Text(PlayerInterfacePreferences.speedLabel($0)).tag($0)
+                        }
+                    }
+                }
+                SettingsSwitchRow(title: "Show chapters",
+                    subtitle: "Mark the chapters of the video on the progress bar and list them in the player.",
+                    isOn: interfaceField(\.chaptersEnabled), enabled: !external)
+                SettingsSwitchRow(title: "Show chapter title",
+                    subtitle: "Show the name of the current chapter above the progress bar.",
+                    isOn: interfaceField(\.chapterTitleEnabled), enabled: !external && ui.chaptersEnabled)
+            }
+        }
+    }
+
+    private func interfaceField(_ keyPath: WritableKeyPath<PlayerInterfacePreferences, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { settings.playback.playerInterface[keyPath: keyPath] },
+            set: { if settings.playback.playerInterface[keyPath: keyPath] != $0 { settings.playback.playerInterface[keyPath: keyPath] = $0 } }
+        )
+    }
+
     private var keyboardSection: some View {
         SettingsControlSection(title: "Keyboard") {
             SettingsNavigationRow(title: "Player shortcuts") {
@@ -197,17 +280,25 @@ struct PlaybackSettingsScreen: View {
 
     // MARK: PLAYER
 
+    private var loadingOverlayRow: some View {
+        SettingsSwitchRow(title: "Show loading overlay",
+                          subtitle: "Display the loading state while the stream starts.",
+                          isOn: field(\.showLoadingOverlay))
+    }
+
+    private var preferCachedRow: some View {
+        SettingsSwitchRow(title: "Prefer cached streams", subtitle: "Prefer instantly playable debrid results.",
+                          isOn: Binding(get: { debridStore.settings.useCachedStreams },
+                                        set: { settings.debrid.useCachedStreams = $0 }))
+    }
+
     private var playerSection: some View {
         SettingsSection(title: ledger == nil ? "Starting playback" : "Start") {
             SettingsGroup {
                 SettingsPreferencePicker("Video sizing", selection: field(\.videoSizing)) {
                     ForEach(VideoSizing.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-                SettingsSwitchRow(
-                    title: "Show loading overlay",
-                    subtitle: "Display the loading state while the stream starts.",
-                    isOn: field(\.showLoadingOverlay)
-                )
+                if desktopSection == nil { loadingOverlayRow }
                 SettingsSwitchRow(
                     title: "Play inside Fastio",
                     subtitle: "Use the app's built-in libmpv window instead of a separate player process.",
@@ -230,16 +321,7 @@ struct PlaybackSettingsScreen: View {
                     subtitle: "Playback stays paused when you return.",
                     isOn: field(\.pauseOnLockOrDisplaySleep)
                 )
-                if ledger == nil {
-                    SettingsSwitchRow(
-                        title: "Prefer cached streams",
-                        subtitle: "Prefer instantly playable debrid results.",
-                        isOn: Binding(
-                            get: { debridStore.settings.useCachedStreams },
-                            set: { settings.debrid.useCachedStreams = $0 }
-                        )
-                    )
-                }
+                if ledger == nil && desktopSection == nil { preferCachedRow }
             }
         }
     }
@@ -331,14 +413,43 @@ struct PlaybackSettingsScreen: View {
 
     // MARK: SUBTITLE RENDERING
 
+    @State private var subtitleFormat = "Standard"
+    private var editingASS: Bool { subtitleFormat == "ASS/SSA" }
+
+    private var editedStyle: SubtitleStyle {
+        get { editingASS ? settings.playback.effectiveASSStyle : settings.playback.subtitleStyle }
+        nonmutating set {
+            guard newValue != editedStyle else { return }
+            var playback = settings.playback
+            if editingASS {
+                playback.assSubtitleStyle = newValue
+            } else {
+                if playback.assSubtitleStyle == nil { playback.assSubtitleStyle = playback.subtitleStyle }
+                playback.subtitleStyle = newValue
+            }
+            settings.playback = playback
+        }
+    }
+
     private var subtitleRenderingSection: some View {
         SettingsSection(title: ledger == nil ? "Subtitle rendering" : "Style") {
             SettingsGroup {
+                SettingsStaticRow(title: "Subtitle format", subtitle: nil, trailing: {
+                    SettingsSegmentedControl(options: ["Standard", "ASS/SSA"], selection: $subtitleFormat,
+                        label: { NuvioText.string($0) })
+                })
+                if editingASS {
+                    SettingsSwitchRow(
+                        title: "Customize ASS/SSA styling",
+                        subtitle: "Keep the file’s own styling unless you enable this. Size and delay always apply.",
+                        isOn: Binding(get: { editedStyle.customizeASS }, set: { editedStyle.customizeASS = $0 })
+                    )
+                }
                 SettingsSliderRow(
                     title: "Subtitle size",
                     value: Binding(
-                        get: { Double(settings.playback.subtitleStyle.fontSize) },
-                        set: { settings.playback.subtitleStyle.fontSize = Int($0) }
+                        get: { Double(editedStyle.fontSize) },
+                        set: { editedStyle.fontSize = Int($0) }
                     ),
                     range: 50...200,
                     step: 5
@@ -346,55 +457,87 @@ struct PlaybackSettingsScreen: View {
                 SettingsSliderRow(
                     title: "Vertical offset",
                     value: Binding(
-                        get: { settings.playback.subtitleStyle.bottomOffset },
-                        set: { settings.playback.subtitleStyle.bottomOffset = $0 }
+                        get: { editedStyle.bottomOffset },
+                        set: { editedStyle.bottomOffset = $0 }
                     ),
                     range: 0...200,
                     step: 5
                 ) { "\(Int($0))" }
-                SettingsSwitchRow(
-                    title: "Background",
-                    subtitle: "Draw a box behind subtitle text.",
-                    isOn: Binding(
-                        get: { settings.playback.subtitleStyle.backgroundEnabled },
-                        set: { settings.playback.subtitleStyle.backgroundEnabled = $0 }
+                if !editingASS || editedStyle.customizeASS {
+                    SettingsSwitchRow(
+                        title: "Background",
+                        subtitle: "Draw a box behind subtitle text.",
+                        isOn: Binding(
+                            get: { editedStyle.backgroundEnabled },
+                            set: { editedStyle.backgroundEnabled = $0 }
+                        )
                     )
-                )
-                if settings.playback.subtitleStyle.backgroundEnabled {
-                    SettingsSliderRow(
-                        title: "Background opacity",
-                        value: Binding(
-                            get: { settings.playback.subtitleStyle.backgroundOpacity },
-                            set: { settings.playback.subtitleStyle.backgroundOpacity = $0 }
-                        ),
-                        range: 0...1,
-                        step: 0.05
-                    ) { "\(Int($0 * 100))%" }
-                }
-                SettingsSwitchRow(
-                    title: "Outline",
-                    subtitle: "Outline subtitle text for contrast.",
-                    isOn: Binding(
-                        get: { settings.playback.subtitleStyle.outlineEnabled },
-                        set: { settings.playback.subtitleStyle.outlineEnabled = $0 }
+                    if editedStyle.backgroundEnabled {
+                        SettingsSliderRow(
+                            title: "Background opacity",
+                            value: Binding(
+                                get: { editedStyle.backgroundOpacity },
+                                set: { editedStyle.backgroundOpacity = $0 }
+                            ),
+                            range: 0...1,
+                            step: 0.05
+                        ) { "\(Int($0 * 100))%" }
+                    }
+                    SettingsSwitchRow(
+                        title: "Outline",
+                        subtitle: "Outline subtitle text for contrast.",
+                        isOn: Binding(
+                            get: { editedStyle.outlineEnabled },
+                            set: { editedStyle.outlineEnabled = $0 }
+                        )
                     )
-                )
-                if settings.playback.subtitleStyle.outlineEnabled {
-                    SettingsSliderRow(
-                        title: "Outline width",
-                        value: Binding(
-                            get: { settings.playback.subtitleStyle.outlineWidth },
-                            set: { settings.playback.subtitleStyle.outlineWidth = $0 }
-                        ),
-                        range: 0...4,
-                        step: 0.5
-                    ) { String(format: "%.1f", $0) }
+                    if editedStyle.outlineEnabled {
+                        SettingsSliderRow(
+                            title: "Outline width",
+                            value: Binding(
+                                get: { editedStyle.outlineWidth },
+                                set: { editedStyle.outlineWidth = $0 }
+                            ),
+                            range: 0...4,
+                            step: 0.5
+                        ) { String(format: "%.1f", $0) }
+                    }
+                    SettingsSwitchRow(
+                        title: "Drop shadow",
+                        subtitle: "Cast a shadow behind subtitle text.",
+                        isOn: Binding(
+                            get: { editedStyle.shadowEnabled },
+                            set: { if editedStyle.shadowEnabled != $0 { editedStyle.shadowEnabled = $0 } }
+                        )
+                    )
+                    if editedStyle.shadowEnabled {
+                        SettingsSliderRow(
+                            title: "Shadow opacity",
+                            value: Binding(
+                                get: { Double(editedStyle.shadowOpacity) },
+                                set: { let v = min(100, max(0, Int($0.rounded())))
+                                    if editedStyle.shadowOpacity != v { editedStyle.shadowOpacity = v } }
+                            ),
+                            range: 0...100,
+                            step: 5
+                        ) { "\(Int($0))%" }
+                        SettingsSliderRow(
+                            title: "Shadow size",
+                            value: Binding(
+                                get: { Double(editedStyle.shadowSize) },
+                                set: { let v = min(8, max(1, Int($0.rounded())))
+                                    if editedStyle.shadowSize != v { editedStyle.shadowSize = v } }
+                            ),
+                            range: 1...8,
+                            step: 1
+                        ) { "\(Int($0))" }
+                    }
                 }
                 SettingsSliderRow(
                     title: "Subtitle delay",
                     value: Binding(
-                        get: { settings.playback.subtitleStyle.delaySeconds },
-                        set: { settings.playback.subtitleStyle.delaySeconds = $0 }
+                        get: { editedStyle.delaySeconds },
+                        set: { editedStyle.delaySeconds = $0 }
                     ),
                     range: -10...10,
                     step: 0.1
@@ -440,6 +583,7 @@ struct PlaybackSettingsScreen: View {
                         step: 1
                     ) { "\(Int($0)) h" }
                 }
+                if desktopSection != nil { preferCachedRow }
                 if ledger != nil { streamSelectionLink }
 
             }
@@ -465,8 +609,35 @@ struct PlaybackSettingsScreen: View {
 
     // MARK: DECODER / BUFFERING
 
+    private var videoSection: some View {
+        SettingsSection(title: "Video") {
+            SettingsGroup {
+                SettingsPreferencePicker("Video sizing", selection: field(\.videoSizing)) {
+                    ForEach(VideoSizing.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                SettingsStaticRow(title: "Decoder priority", subtitle: "The built-in player tries supported hardware decoding first.") {
+                    Text("Automatic").foregroundStyle(Theme.ink2)
+                }
+                decodeThreadsRow
+            }
+        }
+    }
+
+    private var decodeThreadsRow: some View {
+        SettingsSliderRow(
+            title: "Decode threads",
+            subtitle: "Auto lets the player choose the number of threads for software decoding.",
+            value: Binding(
+                get: { Double(settings.playback.decodeThreads) },
+                set: { settings.playback.decodeThreads = Int($0) }
+            ),
+            range: 0...16,
+            step: 1
+        ) { $0 == 0 ? "Auto" : "\(Int($0))" }
+    }
+
     private var decoderSection: some View {
-        SettingsSection(title: ledger == nil ? "Decoder" : "Buffer", caption: ledger == nil ? "Buffer and cache" : nil) {
+        SettingsSection(title: desktopSection?.title ?? (ledger == nil ? "Decoder" : "Buffer"), caption: ledger == nil && desktopSection == nil ? "Buffer and cache" : nil) {
             SettingsGroup {
                 SettingsSwitchRow(
                     title: "Custom buffering",
@@ -570,16 +741,7 @@ struct PlaybackSettingsScreen: View {
                         ) { "\(Int($0)) MB" }
                     }
                 }
-                SettingsSliderRow(
-                    title: "Decode threads",
-                    subtitle: "0 keeps the player default; 1 is lean software decode.",
-                    value: Binding(
-                        get: { Double(settings.playback.decodeThreads) },
-                        set: { settings.playback.decodeThreads = Int($0) }
-                    ),
-                    range: 0...16,
-                    step: 1
-                ) { $0 == 0 ? "Auto" : "\(Int($0))" }
+                if desktopSection == nil { decodeThreadsRow }
             }
         }
     }
@@ -617,6 +779,23 @@ struct PlaybackSettingsScreen: View {
                     SettingsSwitchRow(title: "Allow a different release",
                         subtitle: "When a matching release is missing, use another eligible source.",
                         isOn: field(\.upNext.allowManualFallback))
+                }
+                if settings.playback.autoplayNextEpisode {
+                    SettingsSwitchRow(title: "Are you still watching?",
+                        subtitle: "Ask after consecutive auto-played episodes.",
+                        isOn: field(\.upNext.stillWatching))
+                    if settings.playback.upNext.stillWatching {
+                        SettingsSliderRow(
+                            title: "Episode threshold",
+                            value: Binding(
+                                get: { Double(settings.playback.upNext.stillWatchingThreshold) },
+                                set: { let v = StillWatching.clamp(Int($0.rounded()))
+                                    if settings.playback.upNext.stillWatchingThreshold != v { settings.playback.upNext.stillWatchingThreshold = v } }
+                            ),
+                            range: Double(StillWatching.thresholds.lowerBound)...Double(StillWatching.thresholds.upperBound),
+                            step: 1
+                        ) { "\(Int($0))" }
+                    }
                 }
                 SettingsSwitchRow(title: "Prefer the same release group",
                     subtitle: "Match the group and provider from the episode you just watched.", isOn: field(\.upNext.preferGroup))

@@ -6,7 +6,7 @@ struct SearchInspector: View {
     let play: () -> Void
     let open: () -> Void
     let openPerson: () -> Void
-    @Environment(\.screenIsActive) private var active
+    @Environment(\.artworkPhase) private var artwork
     @State private var backdropFailed = false
 
     var body: some View {
@@ -50,7 +50,7 @@ struct SearchInspector: View {
     /// rectangle. The poster may already be resident from the selected row.
     private var compactTitle: some View {
         HStack(spacing: 16) {
-            if active, let poster = state.item.poster.flatMap(URL.init(string:)) {
+            if artwork != .released, let poster = state.item.poster.flatMap(URL.init(string:)) {
                 let size = CGSize(width: 64, height: 96)
                 Theme.raised
                     .frame(width: size.width, height: size.height)
@@ -75,7 +75,7 @@ struct SearchInspector: View {
             .aspectRatio(16.0 / 9, contentMode: .fit)
             .overlay {
                 GeometryReader { geometry in
-                    if active {
+                    if artwork != .released {
                         CachedImage(url: state.item.background.flatMap(URL.init(string:)),
                                     targetSize: geometry.size, focus: UnitPoint(x: 0.5, y: 0.32),
                                     placeholder: { Theme.raised }, failure: {

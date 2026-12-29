@@ -3,6 +3,8 @@ import Foundation
 // MARK: - TMDB -> normalised enrichment
 
 enum TmdbMapping {
+    private static let crewJobs: Set<String> = ["Director", "Writer", "Screenplay", "Creator", "Story"]
+
     static func enrichment(
         details: TMDBDetailsResponse,
         collection: TMDBCollectionResponse?,
@@ -42,7 +44,8 @@ enum TmdbMapping {
         }
         out.extra = extra(details, mediaType: mediaType, tmdbID: tmdbID, modules: modules)
         if modules.contains(.basicInfo) {
-            out.localizedTitle = [details.title, details.name].compactMap { $0 }.first { !$0.isEmpty }
+            out.localizedTitle = details.title.flatMap { $0.isEmpty ? nil : $0 }
+                ?? details.name.flatMap { $0.isEmpty ? nil : $0 }
             out.overview = details.overview.flatMap { $0.isEmpty ? nil : $0 }
         }
         return out
@@ -61,13 +64,11 @@ enum TmdbMapping {
     }
 
     static func crew(_ credits: TMDBCredits?) -> [MetaCrewMember] {
-        let wanted: Set<String> = ["Director", "Writer", "Screenplay", "Creator", "Story"]
-        var seen = Set<String>()
+        struct Credit: Hashable { let id: Int; let job: String }
+        var seen = Set<Credit>()
         return (credits?.crew ?? []).compactMap { member in
-            guard let name = member.name, let job = member.job, wanted.contains(job) else { return nil }
-            let key = "\(member.id)-\(job)"
-            guard !seen.contains(key) else { return nil }
-            seen.insert(key)
+            guard let name = member.name, let job = member.job, crewJobs.contains(job),
+                  seen.insert(Credit(id: member.id, job: job)).inserted else { return nil }
             return MetaCrewMember(id: member.id, name: name, job: job)
         }
     }
@@ -162,7 +163,7 @@ enum TmdbMapping {
         let preferred = countries.first { $0.iso3166 == "US" }
             ?? countries.first { $0.iso3166 == "GB" }
             ?? countries.first
-        return preferred?.releaseDates?
+        return preferred?.releaseDates?.lazy
             .compactMap { $0.certification }
             .first { !$0.isEmpty }
     }

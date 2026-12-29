@@ -21,9 +21,7 @@ extension TastePeriod {
                 guard let item = taste.items[id], !included.contains(id), item.finished,
                       !item.eventOnly, !item.rejected, !item.snoozed, item.score > 0,
                       !item.title.language.isEmpty, !item.title.genres.isEmpty,
-                      !item.title.credits.contains(where: {
-                          $0.role != .banner && taste.controls.mutedPeople.contains($0.id)
-                      }) else { return nil }
+                      !taste.controls.mutes(item.title) else { return nil }
                 if let rating = taste.grouped[id]?.last(where: { $0.signal == .rating }), rating.value < 3 { return nil }
                 return item.title
             }
@@ -39,8 +37,10 @@ extension TastePeriod {
         guard !groups.isEmpty else { return [:] }
         var matches = [TitleID: TastePeriod]()
         for title in titles.values {
+            let item = taste.items[title.id]
             guard let samples = groups[title.language], !title.genres.isEmpty,
-                  taste.items[title.id]?.known != true, title.release.map({ $0 <= now }) == true else { continue }
+                  item?.known != true, item?.rejected != true, item?.snoozed != true, item?.resting != true,
+                  !taste.controls.mutes(title), title.release.map({ $0 <= now }) == true else { continue }
             let candidate = ContentSignature(title)
             var best: (period: TastePeriod, score: Double)?
             for sample in samples {
@@ -52,11 +52,9 @@ extension TastePeriod {
                 // sides have tags, require a shared one or strong embedding fit.
                 guard score >= 0.48, seed.keywords.isEmpty || candidate.keywords.isEmpty ||
                     !seed.keywords.isDisjoint(with: candidate.keywords) || score >= 0.64 else { continue }
-                if let best, best.score >= score { continue }
+                if let best, best.score > score || (best.score == score && best.period == .current) { continue }
                 best = (sample.period, score)
             }
-            // Eras and their samples are newest first, so ties favour a return
-            // to the current phase instead of preserving a stale association.
             matches[title.id] = best?.period
         }
         return matches

@@ -92,8 +92,20 @@ public struct CollectionFolderDefinition: Codable, Hashable, Identifiable, Senda
         set { fields["focusGifEnabled"] = .bool(newValue) }
     }
     func focusedArtworkURL(active: Bool, reduceMotion: Bool) -> URL? {
-        guard active, !reduceMotion, focusGIFEnabled, let url = URL(string: focusGIFURL),
-              ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard active, !reduceMotion, focusGIFEnabled else { return nil }
+        return Self.artURL(focusGIFURL)
+    }
+
+    var stillArtworkURL: URL? {
+        if let cover = Self.artURL(coverImageURL) { return cover }
+        guard coverEmoji.isEmpty, focusGIFEnabled else { return nil }
+        return Self.artURL(focusGIFURL)
+    }
+
+    private static func artURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host?.isEmpty == false else { return nil }
         return url
     }
     var coverEmoji: String {

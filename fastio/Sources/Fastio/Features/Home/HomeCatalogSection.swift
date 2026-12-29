@@ -1,4 +1,5 @@
 import FastioRecsBridge
+import Foundation
 import SwiftUI
 import Combine
 
@@ -94,9 +95,21 @@ extension MediaItem {
 @MainActor
 final class HomeRowCursor {
     private(set) var visible: Set<String> = []
+    private var posterRange: Range<Int>?
 
     func received(_ ids: [String]) {
+        posterRange = nil
         visible = Set(ids)
+    }
+
+    func received(_ range: Range<Int>, in items: [String]) {
+        posterRange = range
+        refresh(items)
+    }
+
+    func refresh(_ items: [String]) {
+        guard let posterRange else { return }
+        visible = Set(items[posterRange.clamped(to: items.indices)])
     }
 
     func page(in items: [String], from fallback: Int, direction: Int) -> Int? {
@@ -178,6 +191,71 @@ enum BrowseRowItems {
     }
 }
 
+/// A uniform shelf can derive the 60% threshold directly from its clip.
+/// Variable-width rows (including Top 10) keep SwiftUI's target tracking.
+struct HomeRowMeasurement: Equatable {
+    let edges: BrowseRowViewport
+    let posters: Range<Int>?
+
+    static func visiblePosters(left: CGFloat, right: CGFloat, count: Int) -> Range<Int> {
+        visibleRange(left: left, right: right, count: count, metrics: .legacy)
+    }
+
+    static func visibleRange(left: CGFloat, right: CGFloat, count: Int,
+                             metrics: NuvioPosterMetrics) -> Range<Int> {
+        guard left.isFinite, right.isFinite, right > left, count > 0 else { return 0..<0 }
+        let width = metrics.size.width
+        let step = metrics.step
+        guard right - left >= width * 0.6 else { return 0..<0 }
+        let first = ceil((left - width * 0.4) / step)
+        let end = floor((right - width * 0.6) / step) + 1
+        let lower = min(CGFloat(count), max(0, first))
+        return Int(lower)..<Int(min(CGFloat(count), max(lower, end)))
+    }
+}
+
+private struct HomeVariableTargets: ViewModifier {
+    let enabled: Bool
+    let visible: Bool
+    let cursor: HomeRowCursor
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onScrollTargetVisibilityChange(idType: String.self, threshold: 0.6) { ids in
+                if visible { cursor.received(ids) }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+
+private struct HomeRowEdgeMask: ViewModifier {
+    let enabled: Bool
+    let edges: BrowseRowViewport
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.mask {
+                HStack(spacing: 0) {
+                    if edges.leading {
+                        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 20)
+                    }
+                    Color.black
+                    if edges.trailing {
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 40)
+                    }
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
 struct HomeHorizontalRow<Content: View>: View {
     let id: String
     let itemIDs: [String]
@@ -186,14 +264,19 @@ struct HomeHorizontalRow<Content: View>: View {
     var spacing: CGFloat = 18
     var rowFocus: FocusState<String?>.Binding? = nil
     let trailingPadding: CGFloat?
+    let desktopOverdraw: CGFloat?
+    let backing: HomeShelfArtwork?
     @ViewBuilder var content: (FocusState<String?>.Binding) -> Content
     @FocusState private var localFocus: String?
     @State private var hovering = false
     @State private var scrollIndex = 0
     @State private var cursor: HomeRowCursor
+    @State private var desktopPan: NuvioShelfPan?
+    @Environment(\.nuvioDesktopScale) private var desktopScale
     private struct Start: Hashable { let row: String }
     @State private var edges = BrowseRowViewport(offset: 0, width: 1280, contentWidth: 0)
     @Environment(\.horizontalBrowseMemory) private var horizontalMemory
+    @Environment(\.homeScrollActivity) private var homeScroll
     @Environment(\.artworkIsVisible) private var tabVisible
     @Environment(\.screenIsActive) private var screenActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -203,13 +286,15 @@ struct HomeHorizontalRow<Content: View>: View {
     init(id: String, itemIDs: [String], sectionPadding: CGFloat = 24, spacing: CGFloat = 18,
          rowFocus: FocusState<String?>.Binding? = nil,
          releasesPosters: Bool = false, trailingPadding: CGFloat? = nil,
-         cursor: HomeRowCursor? = nil,
+         desktopOverdraw: CGFloat? = nil, cursor: HomeRowCursor? = nil, backing: HomeShelfArtwork? = nil,
          @ViewBuilder content: @escaping (FocusState<String?>.Binding) -> Content) {
         _cursor = State(initialValue: cursor ?? HomeRowCursor())
         self.id = id
         self.itemIDs = itemIDs
         self.releasesPosters = releasesPosters
         self.trailingPadding = trailingPadding
+        self.desktopOverdraw = desktopOverdraw
+        self.backing = backing
         self.sectionPadding = sectionPadding
         self.spacing = spacing
         self.rowFocus = rowFocus
@@ -229,46 +314,60 @@ struct HomeHorizontalRow<Content: View>: View {
                     cards
                 }
             }
-            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.6) { ids in
-                if visible { cursor.received(ids) }
-            }
+            .modifier(HomeVariableTargets(enabled: backing == nil, visible: visible, cursor: cursor))
+            .onScrollPhaseChange { _, phase in homeScroll?.update(phase, source: cursor) }
+            .onDisappear { homeScroll?.update(.idle, source: cursor) }
             .restoreHorizontalBrowseScroll(horizontalMemory, pageIndex: $scrollIndex, pageCount: itemIDs.count)
-            .padding(.vertical, -8)
-            .onScrollGeometryChange(for: BrowseRowViewport?.self) { geometry in
+            .padding(.vertical, desktopOverdraw == nil ? -8 : 0)
+            .onScrollGeometryChange(for: HomeRowMeasurement?.self) { geometry in
                 guard visible else { return nil }
-                return BrowseRowViewport(offset: geometry.contentOffset.x, width: geometry.containerSize.width,
-                                         contentWidth: geometry.contentSize.width)
+                let x = geometry.contentOffset.x
+                let width = geometry.containerSize.width
+                let viewport = BrowseRowViewport(offset: x, width: width, contentWidth: geometry.contentSize.width)
+                let range = backing == nil ? nil : HomeRowMeasurement.visibleRange(
+                    left: x + geometry.contentInsets.leading - sectionPadding,
+                    right: x + width - geometry.contentInsets.trailing - sectionPadding,
+                    count: itemIDs.count, metrics: backing?.metrics ?? .legacy)
+                return HomeRowMeasurement(edges: viewport, posters: range)
             } action: { _, updated in
-                if let updated, edges != updated { edges = updated }
-            }
-            .mask {
-                HStack(spacing: 0) {
-                    if edges.leading {
-                        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 20)
-                    }
-                    Color.black
-                    if edges.trailing {
-                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 40)
-                    }
+                guard let updated else { return }
+                if edges != updated.edges { edges = updated.edges }
+                if let range = updated.posters {
+                    cursor.received(range, in: itemIDs)
                 }
             }
+            .modifier(HomeRowEdgeMask(enabled: desktopScale == nil, edges: edges))
+            .onChange(of: desktopScale != nil && screenActive && visible, initial: true) { _, install in
+                if install && desktopPan == nil { desktopPan = NuvioShelfPan() }
+                else if !install, let desktopPan {
+                    desktopPan.install(nil)
+                    self.desktopPan = nil
+                }
+            }
+            // Crop the horizontal edges before undoing the hover inset.
+            // Otherwise the shelf mask clips the last line of the release year.
+            .padding(.vertical, -(desktopOverdraw ?? 0))
             .overlay(alignment: .leading) {
                 if hovering && edges.leading && !itemIDs.isEmpty {
-                    Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Previous titles") {
-                        page(-1, proxy: proxy)
-                    }.padding(.leading, 4)
+                    if let desktopScale { NuvioShelfArrow(next: false, scale: desktopScale) { page(-1, proxy: proxy) } }
+                    else {
+                        Droplet(icon: "chevron.left", size: 32, accessibilityTitle: "Previous titles") {
+                            page(-1, proxy: proxy)
+                        }.padding(.leading, 4)
+                    }
                 }
             }
             .overlay(alignment: .trailing) {
                 if hovering && edges.trailing && itemIDs.count > 1 {
-                    Droplet(icon: "chevron.right", size: 32, accessibilityTitle: "Next titles") {
-                        page(1, proxy: proxy)
-                    }.padding(.trailing, 8)
+                    if let desktopScale { NuvioShelfArrow(next: true, scale: desktopScale) { page(1, proxy: proxy) } }
+                    else {
+                        Droplet(icon: "chevron.right", size: 32, accessibilityTitle: "Next titles") {
+                            page(1, proxy: proxy)
+                        }.padding(.trailing, 8)
+                    }
                 }
             }
-            .onHover { if hovering != $0 { hovering = $0 } }
+            .onHomeHover { if hovering != $0 { hovering = $0 } }
             .onKeyPress(.leftArrow) { move(-1, proxy: proxy) }
             .onKeyPress(.rightArrow) { move(1, proxy: proxy) }
             .onChange(of: focus.wrappedValue) { previous, value in
@@ -279,6 +378,7 @@ struct HomeHorizontalRow<Content: View>: View {
                 scroll(to: value, proxy: proxy)
             }
             .onChange(of: itemIDs) { _, ids in
+                if backing != nil { cursor.refresh(ids) }
                 if scrollIndex >= ids.count && scrollIndex > 0 { scrollIndex = max(0, ids.count - 1) }
             }
         }
@@ -288,16 +388,24 @@ struct HomeHorizontalRow<Content: View>: View {
 
     private var cards: some View {
         LazyHStack(alignment: .top, spacing: spacing) { content(focus) }
-            .scrollTargetLayout()
+            .scrollTargetLayout(isEnabled: backing == nil)
+            .background {
+                if let backing { backing.allowsHitTesting(false).accessibilityHidden(true) }
+                if let desktopPan, let desktopScale {
+                    NuvioShelfPanAnchor(pan: desktopPan, scale: desktopScale, reduced: reduceMotion)
+                        .frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
             .padding(.leading, sectionPadding)
             .padding(.trailing, trailingPadding ?? edges.trailingPadding)
-            .padding(.vertical, 20)
+            .padding(.vertical, desktopOverdraw ?? 20)
             .id(Start(row: id))
     }
 
     private func page(_ step: Int, proxy: ScrollViewProxy) {
-        guard tabVisible ?? screenActive,
-              let next = cursor.page(in: itemIDs, from: scrollIndex, direction: step) else { return }
+        guard tabVisible ?? screenActive else { return }
+        if let desktopPan, desktopPan.page(step, leading: sectionPadding, trailing: trailingPadding ?? sectionPadding) { return }
+        guard let next = cursor.page(in: itemIDs, from: scrollIndex, direction: step) else { return }
         if scrollIndex != next { scrollIndex = next }
         scroll(to: itemIDs[next], proxy: proxy)
     }
@@ -315,7 +423,9 @@ struct HomeHorizontalRow<Content: View>: View {
     }
 
     private func scroll(to id: String, proxy: ScrollViewProxy) {
-        withAnimation(reduceMotion ? nil : Motion.sheet) {
+        // SwiftUI's proxy has no cancellation handle for a wheel event on
+        // another row. Only the native, interruptible reveals animate on Home.
+        withAnimation(reduceMotion || homeScroll != nil ? nil : Motion.sheet) {
             if itemIDs.first == id { proxy.scrollTo(Start(row: self.id), anchor: .leading) }
             else { proxy.scrollTo(id, anchor: .leading) }
         }
@@ -342,50 +452,203 @@ func homeFormatRelease(_ releaseInfo: String?, year: Int?) -> String? {
 
 // MARK: - One poster row (header + horizontal shelf)
 
+struct HomeShelfGeometry: Equatable {
+    static let posterWidth: CGFloat = 168
+    let width: CGFloat
+    let artHeight: CGFloat
+    let reservesLabel: Bool
+    let corner: CGFloat
+    let height: CGFloat
+    let step: CGFloat
+    let artOrigin: CGFloat
+
+    init(style: PosterCustomization, ranked: Bool = false, scale: CGFloat? = nil) {
+        let metrics = NuvioPosterMetrics(style: style, scale: scale)
+        width = ranked ? 150 : metrics.size.width
+        artHeight = ranked ? 225 : metrics.size.height
+        reservesLabel = !ranked && metrics.labels
+        corner = ranked ? Radius.artwork : metrics.radius
+        height = ranked ? 293 : metrics.height
+        step = ranked ? 168 : metrics.step
+        artOrigin = ranked ? 56 : metrics.header + metrics.headerGap + (metrics.top - metrics.overlap)
+    }
+}
+
+/// Probe one extra *permitted* title without scanning the entire catalogue
+/// when its page is long. Grid access through the header stays available.
+struct HomeShelfPreview {
+    let items: [MediaItem]
+    let hasOverflow: Bool
+
+    init<Items: Sequence>(_ source: Items, limit: Int, permits: (MediaItem) -> Bool) where Items.Element == MediaItem {
+        var preview = [MediaItem]()
+        preview.reserveCapacity(max(0, min(limit, source.underestimatedCount)))
+        var overflow = false
+        for item in source where permits(item) {
+            guard preview.count < limit else { overflow = true; break }
+            preview.append(item)
+        }
+        items = preview
+        hasOverflow = overflow
+    }
+}
+
+/// A visibility crossing only changes the priority sampled by outstanding
+/// image work. The row, gesture handlers and painted tiles stay mounted.
+struct HomeShelfDemand: ViewModifier {
+    let id: String
+    let first: Bool
+    @Environment(\.homeScrollActivity) private var page
+    @State private var demand = ArtworkDemand()
+
+    func body(content: Content) -> some View {
+        let track = !first && page != nil
+        content
+            .environment(\.artworkDemand, track ? demand : nil)
+            .background {
+                if track {
+                    HomeShelfMarker(id: id) { [demand] in demand.setVisible($0) }
+                }
+            }
+    }
+}
+
 struct HomeCatalogRowSection: View {
     let title: String
     let items: [MediaItem]
     var sectionPadding: CGFloat = 28
     var onSeeAll: (() -> Void)? = nil
+    var showSeeAll = true
     var onOpenDetails: ((MediaItem) -> Void)? = nil
     var onShuffle: (() -> Void)? = nil
     var onPlay: ((MediaItem) -> Void)? = nil
     var rowFocus: FocusState<String?>.Binding? = nil
     var rowID: String? = nil
     var recommendations: [RecsPage.Card] = []
+    @Environment(\.catalogCardStyle) private var style
+    @Environment(\.displayScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @Environment(\.artworkPhase) private var artworkPhase
+    @Environment(\.artworkDemand) private var demand
+    @Environment(\.artworkIsVisible) private var tabVisible
+    @Environment(\.screenIsActive) private var active
+    @VisibleArtworkRevision private var revision
+    @State private var effects = HomeShelfArtwork.Effects()
+    @State private var needsAnimationPlayer = false
 
     private var identity: String { rowID ?? title }
+    @State private var lane = HomePosterLane.Controller()
+    @State private var retained = false
+    @State private var paging = BrowseHorizontalScrollMemory()
+    @Environment(\.horizontalBrowseMemory) private var memory
+    @Environment(\.homeScrollActivity) private var page
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        if page == nil || voiceOver {
+            row
+        } else if style.artSource == .pictorium || style.templateRevision != nil {
+            row.modifier(HomeProviderArtworkWindow(id: identity))
+        } else if HomeShelfArtwork.supports(style) && !needsAnimationPlayer && direction == .leftToRight {
+            row.environment(\.horizontalBrowseMemory, memory ?? paging)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                if retained || rowFocus?.wrappedValue?.hasPrefix(identity + "/") == true {
+                    row.environment(\.horizontalBrowseMemory, memory ?? paging)
+                } else {
+                    Color.clear.frame(height: HomeShelfGeometry(style: style, scale: desktopScale).height)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .background(HomeShelfMarker(id: identity, window: .custom) { if retained != $0 { retained = $0 } })
+        }
+    }
+
+    private var row: some View {
+        let fast = !needsAnimationPlayer && direction == .leftToRight &&
+            HomeShelfArtwork.supports(style) && (recommendations.isEmpty || recommendations.count == items.count)
+        let metrics = NuvioPosterMetrics(style: style, scale: desktopScale)
+        let covered = artworkPhase?.forPane(selected: tabVisible, active: active) == .covered
+        let drawing = fast ? HomeShelfArtwork(
+            items: items, revision: covered ? ArtworkVisibility.shared.profileRevision : revision,
+            scale: scale, reduceMotion: reduceMotion,
+            diskOnly: !recommendations.isEmpty, effects: effects,
+            onAnimated: { if !needsAnimationPlayer { needsAnimationPlayer = true } },
+            metrics: metrics, covered: covered
+        ) : nil
+        return VStack(alignment: .leading, spacing: metrics.headerGap) {
             header
-            HomeHorizontalRow(id: identity, itemIDs: items.map { "\(identity)/\($0.homeShelfID)" },
-                              sectionPadding: sectionPadding, rowFocus: rowFocus, releasesPosters: true) { focus in
-                    ForEach(items.enumerated(), id: \.element.homeShelfID) { index, item in
-                        HomePosterCard(
-                            item: item,
-                            width: 168,
-                            onOpenDetails: onOpenDetails,
-                            onPlay: onPlay, rowFocus: focus, focusID: "\(identity)/\(item.homeShelfID)",
-                            recommendation: recommendations.indices.contains(index) ? recommendations[index] : nil,
-                            recommendationRow: identity, recommendationSlot: index
-                        )
-                        .id("\(identity)/\(item.homeShelfID)")
+            if let drawing, page != nil, !voiceOver {
+                HomePosterLane(artwork: drawing, id: identity, padding: sectionPadding,
+                               recommendations: recommendations, open: onOpenDetails, play: onPlay, controller: lane,
+                               membership: desktopScale != nil && drawing.revision != nil ? NuvioPosterMembership.shared.index : nil,
+                               showLibrary: style.showLibraryBadge)
+                    .frame(height: metrics.laneHeight)
+                    .background(HomeShelfMarker(id: identity, window: .row) { [lane, demand] near in
+                        ArtworkDemand.$current.withValue(demand) { lane.setVisible(near) }
+                    })
+                    .background(HomeShelfMarker(id: identity, window: .artwork) { [lane, demand] near in
+                        ArtworkDemand.$current.withValue(demand) { lane.prepareArtwork(near) }
+                    })
+                    .background {
+                        if !recommendations.isEmpty {
+                            HomeShelfMarker(id: identity, threshold: 0.5) { [lane] in lane.seen($0) }
+                        }
                     }
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let point): lane.track(point)
+                        case .ended: lane.track(nil)
+                        }
+                    }
+                    .overlay {
+                        HomePosterOverlay(controller: lane, items: items,
+                            previews: recommendations.isEmpty && (onOpenDetails != nil || onPlay != nil) ? style.previews : nil,
+                            scale: reduceMotion ? 1 : metrics.hoverScale, metrics: metrics)
+                    }
+                    .padding(.vertical, -metrics.overlap)
+                    .preference(key: HomeRowItemsKey.self, value: [identity: items.map { "\(identity)/\($0.homeShelfID)" }])
+            } else {
+                HomeHorizontalRow(id: identity, itemIDs: items.map { "\(identity)/\($0.homeShelfID)" },
+                                  sectionPadding: sectionPadding, spacing: metrics.spacing,
+                                  rowFocus: rowFocus, releasesPosters: true, trailingPadding: desktopScale == nil ? nil : sectionPadding,
+                                  desktopOverdraw: desktopScale == nil ? nil : metrics.top, backing: drawing) { focus in
+                        ForEach(items.enumerated(), id: \.element.homeShelfID) { index, item in
+                            let key = "\(identity)/\(item.homeShelfID)"
+                            HomePosterCard(
+                                item: item, width: metrics.size.width,
+                                onOpenDetails: onOpenDetails, onPlay: onPlay, rowFocus: focus, focusID: key,
+                                recommendation: recommendations.indices.contains(index) ? recommendations[index] : nil,
+                                recommendationRow: identity, recommendationSlot: index,
+                                shelfEffects: fast ? effects : nil
+                            )
+                            .id(key)
+                        }
+                }
+                .frame(height: metrics.rowHeight)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.artContext, false)
     }
 
-    private var header: some View {
-        RowHeader(title: title, action: onSeeAll) {
-            if let onShuffle {
-                Droplet(icon: "shuffle", size: 32, accessibilityTitle: "Shuffle \(title)", action: onShuffle)
-                    .help("Play a random title").disabled(items.isEmpty)
+    @ViewBuilder private var header: some View {
+        if let desktopScale {
+            NuvioShelfHeader(title: title, scale: desktopScale, onSeeAll: showSeeAll ? onSeeAll : nil,
+                             onTitleClick: onSeeAll,
+                             onShuffle: items.isEmpty ? nil : onShuffle)
+                .padding(.horizontal, sectionPadding)
+        } else {
+            RowHeader(title: title, action: onSeeAll) {
+                if let onShuffle {
+                    HomeShelfShuffle(title: title, action: onShuffle)
+                        .help("Play a random title").disabled(items.isEmpty)
+                }
             }
+            .padding(.horizontal, sectionPadding)
         }
-        .padding(.horizontal, sectionPadding)
     }
 }
 
@@ -393,7 +656,10 @@ struct HomeCatalogRowSection: View {
 
 struct HomeCatalogSectionView: View {
     let section: HomeCatalogSection
+    var pages: HomeCatalogPages? = nil
+    var firstShelf = true
     var sectionPadding: CGFloat = 28
+    var previewLimit = 18
     /// True when this section is the single ranked Top 10 shelf.
     var isTop10: Bool = false
     var onSeeAll: ((HomeCatalogSection) -> Void)? = nil
@@ -402,6 +668,7 @@ struct HomeCatalogSectionView: View {
     var onPlay: ((MediaItem) -> Void)? = nil
     var rowFocus: FocusState<String?>.Binding? = nil
 
+    @Environment(\.nuvioDesktopScale) private var desktopScale
     @StateObject private var loader = HomeCatalogLoader()
     @State private var retryID = 0
     @Environment(\.mountsBrowseContent) private var mounted
@@ -412,18 +679,21 @@ struct HomeCatalogSectionView: View {
     /// The catalog name already carries its type ("Popular movies."); a
     /// user-renamed shelf title is shown exactly as typed. The Top 10 shelf
     /// uses the spec §6 title in place of its plain one.
-    private var displayTitle: String { isTop10 ? "Top 10 this week." : section.title }
+    private var displayTitle: String {
+        if isTop10 { return "Top 10 this week." }
+        return desktopScale == nil ? section.title : section.desktopTitle(showType: settings.home.showTypeCaption) {
+            NuvioText.string($0)
+        }
+    }
 
     var body: some View {
         let visible = tabVisible ?? screenActive
-        let request = HomeCatalogShelfRequest(visible: visible && mounted, section: section,
-            profile: settings.activeProfileID, isTop10: isTop10,
-            hideUnreleased: settings.home.hideUnreleased, retryID: retryID)
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if let loaded = loader.items {
                 let home = settings.home
                 let now = Date()
-                let items = BrowseRowItems.preview(loaded, limit: isTop10 ? 10 : 18) { home.permits($0, now: now) }
+                let preview = HomeShelfPreview(loaded, limit: isTop10 ? 10 : previewLimit) { home.permits($0, now: now) }
+                let items = preview.items
                 if items.isEmpty {
                     if loader.isFilling { placeholderRow }
                     else { emptyRow(filtered: !loaded.isEmpty) }
@@ -436,12 +706,14 @@ struct HomeCatalogSectionView: View {
                         onOpenDetails: onOpenDetails,
                         onPlay: onPlay, rowFocus: rowFocus, rowID: section.id
                     )
+                    .modifier(HomeShelfDemand(id: section.id, first: firstShelf))
                 } else {
                     HomeCatalogRowSection(
                         title: displayTitle,
                         items: items,
                         sectionPadding: sectionPadding,
                         onSeeAll: onSeeAll.map { callback in { callback(section) } },
+                        showSeeAll: desktopScale == nil || preview.hasOverflow || loader.hasMore,
                         onOpenDetails: onOpenDetails,
                         onShuffle: onShuffle.map { action in
                             {
@@ -451,6 +723,7 @@ struct HomeCatalogSectionView: View {
                         },
                         onPlay: onPlay, rowFocus: rowFocus, rowID: section.id
                     )
+                    .modifier(HomeShelfDemand(id: section.id, first: firstShelf))
                 }
             } else if loader.failure != nil {
                 errorRow
@@ -458,34 +731,35 @@ struct HomeCatalogSectionView: View {
                 placeholderRow
             }
         }
-        .task(id: request) {
-            await loader.load(section, shelf: request)
-            guard !Task.isCancelled, request.visible, section.catalog.type == "movie",
-                  let owner = request.profile, let movies = loader.items else { return }
-            ForYouHost.shared.rememberShelfArtwork(movies, profile: owner)
+        .background {
+            HomeProviderGate(section: section, pages: pages, profile: settings.activeProfileID, top10: isTop10,
+                             hideUnreleased: settings.home.hideUnreleased, retryID: retryID, previewLimit: previewLimit,
+                             enabled: visible && mounted, loader: loader)
         }
         .environment(\.artContext, false)
     }
 
     private var placeholderRow: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HomeShimmer(corner: 4)
-                .frame(width: 128, height: 16)
-                .padding(.horizontal, sectionPadding)
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(0..<7, id: \.self) { _ in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HomeShimmer(corner: Radius.artwork).frame(width: 168, height: 252)
-                            HomeShimmer(corner: 4).frame(width: 120, height: 12)
-                        }
-                    }
+        let layout = HomeShelfGeometry(style: settings.posters, ranked: isTop10, scale: desktopScale)
+        let inset = sectionPadding
+        // No nested scroll view, focus tracking or image tasks while waiting
+        // on the provider. Reserve exactly the loaded shelf's vertical space.
+        return Canvas { context, size in
+            let fill = GraphicsContext.Shading.color(Theme.backgroundElevated)
+            context.fill(Path(roundedRect: CGRect(x: inset, y: 8, width: 128, height: 16),
+                              cornerRadius: 4), with: fill)
+            for x in stride(from: inset, to: size.width, by: layout.step) {
+                let art = CGRect(x: x, y: layout.artOrigin, width: layout.width, height: layout.artHeight)
+                context.fill(Path(roundedRect: art, cornerRadius: layout.corner), with: fill)
+                if layout.reservesLabel {
+                    let text = CGRect(x: x, y: art.maxY + 10, width: 120, height: 12)
+                    context.fill(Path(roundedRect: text, cornerRadius: 4), with: fill)
                 }
-                .padding(.horizontal, sectionPadding)
-                .padding(.vertical, 6)
             }
         }
+        .frame(height: layout.height)
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var errorRow: some View {
@@ -535,5 +809,52 @@ struct HomeCatalogSectionView: View {
                 .foregroundStyle(Theme.textTertiary)
         }
         .padding(.horizontal, sectionPadding)
+    }
+}
+
+/// Pictorium and private templates own their completed requests inside the
+/// card. Their covered phase pauses reads without reconstructing the row.
+private struct HomeProviderArtworkWindow: ViewModifier {
+    let id: String
+    @State private var near = false
+    @Environment(\.artworkPhase) private var phase
+    @Environment(\.artworkIsVisible) private var selected
+    @Environment(\.screenIsActive) private var active
+    @Environment(\.mountsBrowseContent) private var mounted
+
+    func body(content: Content) -> some View {
+        let visible = mounted && phase != .released && (selected ?? active)
+        content
+            .environment(\.artworkPhase, visible && near ? phase : .covered)
+            .environment(\.artworkIsVisible, visible)
+            .background(HomeShelfMarker(id: id, window: .artwork) { if near != $0 { near = $0 } })
+    }
+}
+
+/// Starting or cancelling a provider request must not reconstruct an
+/// already loaded shelf and its keyboard/hover handlers.
+private struct HomeProviderGate: View {
+    let section: HomeCatalogSection
+    let pages: HomeCatalogPages?
+    let profile: UUID?
+    let top10: Bool
+    let hideUnreleased: Bool
+    let retryID: Int
+    let previewLimit: Int
+    let enabled: Bool
+    let loader: HomeCatalogLoader
+    @State private var nearby = false
+
+    var body: some View {
+        let request = HomeCatalogShelfRequest(visible: enabled && nearby, section: section, profile: profile,
+                                              isTop10: top10, hideUnreleased: hideUnreleased, retryID: retryID,
+                                              previewLimit: previewLimit, pages: pages)
+        HomeShelfMarker(id: section.id, window: .row) { if nearby != $0 { nearby = $0 } }
+            .task(id: request) {
+                await loader.load(section, shelf: request)
+                guard !Task.isCancelled, request.visible, section.catalog.type == "movie",
+                      let owner = request.profile, let movies = loader.items else { return }
+                ForYouHost.shared.rememberShelfArtwork(movies, profile: owner)
+            }
     }
 }

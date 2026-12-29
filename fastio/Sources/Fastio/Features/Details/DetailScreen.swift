@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import WebKit
 
@@ -9,33 +10,39 @@ struct DetailScreen: View {
     let autoPlay: Bool
     let initialTab: DetailLowerTab
     let sources: DetailSourceRequest?
+    private let snapshotStreams: [ScoredStream]?
     @ObservedObject private var settings = Settings.shared
-    @State private var entryProfile = Settings.shared.activeProfileID
+    @State private var entryKey: DetailArtworkKey
     @State private var initialRouteValid = true
 
     init(item: MediaItem, autoPlay: Bool = false, initialTab: DetailLowerTab = .overview,
-         sources: DetailSourceRequest? = nil) {
+         sources: DetailSourceRequest? = nil, snapshotStreams: [ScoredStream]? = nil) {
         self.item = item
+        _entryKey = State(initialValue: DetailArtworkKey(item, profile: Settings.shared.activeProfileID))
         self.autoPlay = autoPlay
         self.initialTab = initialTab
         self.sources = sources
+        self.snapshotStreams = SnapshotHarness.isActive ? snapshotStreams : nil
     }
 
     var body: some View {
         let key = DetailArtworkKey(item, profile: settings.activeProfileID)
-        let useEntry = initialRouteValid && entryProfile == key.profile
+        let useEntry = initialRouteValid && entryKey == key
         GeometryReader { proxy in
             DetailPage(item: item, key: key, viewport: proxy.size, autoPlay: useEntry && autoPlay,
-                       initialTab: initialTab, sources: useEntry ? sources : nil)
+                       initialTab: initialTab, sources: useEntry ? sources : nil,
+                       snapshotStreams: useEntry ? snapshotStreams : nil)
                 .id(key)
+                .transition(.identity)
         }
-        .onChange(of: key.profile) { _, _ in
-            // A profile change must not replay the previous viewer's command.
+        .onChange(of: key) { _, _ in
+            // A replacement title or profile must not inherit the original route command.
             if initialRouteValid { initialRouteValid = false }
         }
         .background(DetailPalette.canvas.ignoresSafeArea())
         .navigationTitle(item.name)
         .pushedScreenChrome()
+        .nuvioImmersivePage()
         .modifier(ForYouDetailsDwell(item: item))
     }
 }
@@ -45,6 +52,7 @@ private struct DetailPage: View {
     let key: DetailArtworkKey
     let viewport: CGSize
     let sourceRequest: DetailSourceRequest?
+    let snapshotStreams: [ScoredStream]?
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var library = LibraryStore.shared
     @ObservedObject private var collections = CollectionStore.shared
@@ -57,11 +65,23 @@ private struct DetailPage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @Environment(\.screenIsActive) private var screenIsActive
+    @Environment(\.detailContentVisible) private var contentVisible
     @Environment(\.pushTitle) private var pushTitle
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @Environment(\.railWidth) private var railWidth
+    @State private var trailerMuted = true
+    @State private var trailerReady = false
+    @State private var trailerFinished = false
 
-    @State private var selectedSeason = -1
+    @State private var shuffleVisit = UUID()
+    @State private var chosenShuffleID: String?
     @State private var sheet: DetailSheet?
-    @State private var panel: DetailSourcePanel?
+    @State private var sourceNavigation = DetailSourcePresentation()
+    @State private var reveal: CGFloat = 0
+    @State private var scrollPosition = ScrollPosition()
+    @State private var userScrolling = false
+    @State private var restoring = false
+    @FocusState private var focusedControl: DetailFocus?
     @State private var panelOffered = false
     @State private var showingNewCollection = false
     @State private var newCollectionTitle = ""
@@ -87,16 +107,23 @@ private struct DetailPage: View {
     @State private var warming = false
 
     init(item: MediaItem, key: DetailArtworkKey, viewport: CGSize, autoPlay: Bool,
-         initialTab: DetailLowerTab, sources: DetailSourceRequest?) {
+         initialTab: DetailLowerTab, sources: DetailSourceRequest?, snapshotStreams: [ScoredStream]?) {
         self.item = item
         self.key = key
         self.viewport = viewport
         sourceRequest = sources
+        self.snapshotStreams = snapshotStreams
         _loader = StateObject(wrappedValue: MetaDetailLoader(item: item))
         _autoPlayPending = State(initialValue: autoPlay)
         _scrollTarget = State(initialValue: initialTab)
         _selectedSection = State(initialValue: initialTab == .cast ? .cast : (initialTab == .details ? .details : nil))
     }
+
+    private var selectedSeason: Int { sourceNavigation.selectedSeason }
+    private var panel: DetailSourcePanel? { sourceNavigation.panel }
+    private var modal: Bool { desktopScale != nil || !layout.docksPanel }
+    private var covered: Bool { modal && sourceNavigation.retained != nil }
+    private var restoreReady: Bool { restoring && screenIsActive && contentVisible && sourceNavigation.retained == nil }
 
     private var current: MediaItem { extra.enrichment.applying(to: loader.item) }
     private var isSeries: Bool { item.type == .series || item.type == .tv }
@@ -107,16 +134,28 @@ private struct DetailPage: View {
         isSeries && !mainSeasonVideos.isEmpty ? episodeSnapshot.regularWatched : episodeSnapshot.titleWatched
     }
     private var layout: DetailLayout {
-        let reserve = panel != nil || (!panelOffered && !autoPlayPending && !SnapshotHarness.isActive)
-        return DetailLayout(viewport: viewport, series: isSeries, reservePanel: reserve)
+        // The desktop source page covers this retained stack without resizing it.
+        let reserve = desktopScale == nil && (sourceNavigation.retained != nil || (!panelOffered && !autoPlayPending && !SnapshotHarness.isActive))
+        return DetailLayout(viewport: viewport, series: isSeries, reservePanel: reserve, desktopScale: desktopScale)
     }
     private var hasPlaybackTarget: Bool { !isSeries || sourceVideo != nil }
     private var isStarting: Bool { resume.startingKey != nil && resume.startingKey == watchEntry?.id }
     private var canUseReturn: Bool {
-        screenIsActive && sheet == nil && !showingNewCollection && (panel == nil || layout.docksPanel)
+        guard screenIsActive, !restoring, sheet == nil, !showingNewCollection,
+              sourceNavigation.retained == nil else { return false }
+        return focusedControl == nil || focusedControl == .play || focusedControl == .barPlay
     }
     private var target: DetailSourceTarget {
         DetailSourceTarget(item: current, video: sourceVideo, profile: key.profile)
+    }
+    // A history update from the player must not recycle a shared loader
+    // underneath the file list the user is still browsing.
+    private var discoveryVideo: Video? {
+        if let retained = sourceNavigation.retained, retained.sharesLoader { return retained.video }
+        return sourceVideo
+    }
+    private var discoveryTarget: DetailSourceTarget {
+        DetailSourceTarget(item: current, video: discoveryVideo, profile: key.profile)
     }
     private var playbackReady: Bool { metadataReady && preparedRevision == loader.episodeRevision }
 
@@ -125,25 +164,38 @@ private struct DetailPage: View {
             .onAppear { AppNavigator.shared.opened(item) }
             .onDisappear {
                 AppNavigator.shared.closed(item)
+                sourceNavigation.cancelResumeFallback()
                 suspendPage()
             }
             .onReceive(AppNavigator.shared.$backRequests.dropFirst()) { _ in
                 guard screenIsActive, AppNavigator.shared.openTitles.last?.id == item.id else { return }
-                goBack()
+                goBackImmediately()
             }
-            .onChange(of: screenIsActive) { _, active in
-                if !active { suspendPage() }
+            .onChange(of: contentVisible) { _, active in
+                if !active {
+                    sourceNavigation.scroll.hold()
+                    suspendPage()
+                } else if sourceNavigation.retained == nil {
+                    restoring = true
+                } else if !covered {
+                    // A docked classic drawer leaves the document interactive.
+                    scrollPosition.scrollTo(y: sourceNavigation.scroll.restore())
+                }
+            }
+            .onChange(of: covered) { _, nowCovered in
+                guard sourceNavigation.isOpen else { return }
+                if nowCovered { sourceNavigation.scroll.hold() }
+                else if contentVisible { scrollPosition.scrollTo(y: sourceNavigation.scroll.restore()) }
             }
             .onReceive(history.$entries.dropFirst()) { _ in
-                if screenIsActive { historyRevision &+= 1 }
+                if contentVisible { historyRevision &+= 1 }
             }
-            .onChange(of: target) { previous, _ in
-                guard screenIsActive, isSeries, let open = panel, open.followsTitle,
-                      open.video?.id == previous.videoID, open.video?.season == previous.season,
-                      open.video?.episode == previous.episode else { return }
-                let next = DetailSourcePanel(video: sourceVideo, explicit: true, followsTitle: true)
-                if panel != next { panel = next }
+            .onChange(of: target) { _, _ in
+                guard contentVisible, isSeries, let open = panel, open.followsTitle,
+                      open.video == nil, let sourceVideo else { return }
+                openSources(sourceVideo, explicit: true, startOver: open.startOver, followsTitle: true)
             }
+            .task(id: restoreReady) { if restoreReady { await restoreDetails() } }
             .onReceive(NotificationCenter.default.publisher(for: StreamSourceMemory.didRemember)
                 .receive(on: DispatchQueue.main)) { note in
                 guard screenIsActive, let request = rememberedRequest,
@@ -155,21 +207,46 @@ private struct DetailPage: View {
     }
 
     private var presentation: some View {
-        pageWithTasks
-            .overlay(alignment: .top) { scrollBar }
-            .overlay(alignment: .topLeading) {
-                BackDroplet(action: goBack)
-                    .background(.black.opacity(0.36), in: Circle())
-                    .artContext()
-                    .padding(.leading, layout.leading)
-                    .padding(.top, 18)
+        let picker = sourceOverlay
+        let width = StreamListView.width(in: viewport.width) + 32
+        return pageWithTasks
+            .overlay(alignment: .top) { scrollBar.environment(\.detailBar, true) }
+            .environment(\.detailFocus, $focusedControl)
+            .environment(\.detailRestoring, restoring || covered || sourceNavigation.moving != nil)
+            .disabled(covered)
+            .allowsHitTesting(!covered)
+            .accessibilityHidden(covered)
+            .transaction { transaction in
+                if sourceNavigation.moving != nil { transaction.animation = nil }
             }
-            .overlay { sourceOverlay }
-            .accessibilityAction(.escape, escape)
-            .onExitCommand { if screenIsActive { escape() } }
+            .modifier(DetailSourceSurface(progress: reveal, desktop: desktopScale != nil,
+                                          docked: layout.docksPanel, width: width,
+                                          mounted: sourceNavigation.retained != nil,
+                                          artwork: { backdrop($0) }, picker: { picker }))
+            .nuvioControllerContext(screenIsActive && desktopScale != nil ? (covered ? .modal : .detail) : [])
+            .overlay(alignment: .topLeading) {
+                if let desktopScale {
+                    NuvioDetailBackButton(scale: desktopScale, padding: layout.leading, back: goBack)
+                        .focused($focusedControl, equals: .back)
+                } else if !covered {
+                    BackDroplet(action: goBack)
+                        .focused($focusedControl, equals: .back)
+                        .background(.black.opacity(0.36), in: Circle())
+                        .artContext()
+                        .padding(.leading, layout.leading)
+                        .padding(.top, 18)
+                }
+            }
+            .accessibilityAction(.escape, goBackImmediately)
+            .onKeyPress(keys: [.escape], phases: .down) { _ in
+                guard screenIsActive, sourceNavigation.retained != nil else { return .ignored }
+                goBackImmediately()
+                return .handled
+            }
+            .onExitCommand { if screenIsActive { goBackImmediately() } }
             .background {
                 if screenIsActive {
-                    Button("Back", action: goBack)
+                    Button("Back", action: goBackImmediately)
                         .keyboardShortcut("[", modifiers: .command)
                         .hidden()
                 }
@@ -187,10 +264,30 @@ private struct DetailPage: View {
             }
     }
 
+    private var desktopLayout: NuvioHeroLayout? {
+        desktopScale.map {
+            NuvioHeroLayout(width: viewport.width, height: viewport.height, rail: railWidth,
+                            detailHeight: layout.heroHeight, desktopScale: $0)
+        }
+    }
+
+    private func backdrop(_ pose: DetailSourcePose) -> some View {
+        DetailArtwork(key: key, catalog: item.background, metadata: loader.item.background,
+                      localized: extra.enrichment.backdrop, poster: current.poster,
+                      allowPoster: metadataReady && (enrichmentReady || !extra.isTMDBConfigured),
+                      viewport: viewport, height: desktopLayout?.backdropHeight ?? layout.heroHeight + 60,
+                      panelSpace: layout.panelSpace, desktop: desktopLayout, mode: settings.metaScreen.backgroundMode,
+                      scroll: sourceNavigation.scroll, pose: pose, moving: sourceNavigation.moving != nil)
+            .id(key)
+            .transition(.identity)
+    }
+
     private struct EpisodeRequest: Equatable {
         let metadata: Int
         let history: Int
         let furthest: Bool
+        let shuffle: NuvioShowShuffle
+        let visit: UUID
     }
 
     private struct ExtraRequest: Equatable {
@@ -200,31 +297,34 @@ private struct DetailPage: View {
 
     private var pageWithTasks: some View {
         let request = EpisodeRequest(metadata: loader.episodeRevision, history: historyRevision,
-                                     furthest: settings.home.upNextFromFurthest)
+                                     furthest: settings.home.upNextFromFurthest,
+                                     shuffle: shuffle, visit: shuffleVisit)
         let extraKey = ExtraRequest(configuration: TmdbConfiguration(settings: enrichmentSettings.settings),
                                     retry: enrichmentRetry)
         return page
             .background {
-                if !SnapshotHarness.isActive, hasPlaybackTarget {
-                    DetailSourceMonitor(item: current, video: sourceVideo, target: target, retry: sourceRetry, loader: sources.loader) { next in
+                if !SnapshotHarness.isActive, !isSeries || discoveryVideo != nil {
+                    DetailSourceMonitor(item: current, video: discoveryVideo, target: discoveryTarget,
+                                        retry: sourceRetry, loader: sources.loader) { next in
                         if sourceStatus == nil && next.checking && !next.playable { return }
                         if sourceStatus != next { sourceStatus = next }
                     }
                 }
             }
-            .task(id: screenIsActive) { if screenIsActive { await stageEntry() } }
-            .task(id: screenIsActive ? metadataRetry : nil) {
-                if screenIsActive { await loadMetadata() }
+            .task(id: contentVisible) { if contentVisible { await stageEntry() } }
+            .task(id: screenIsActive && lowerReady) { if screenIsActive && lowerReady { await warmEntry() } }
+            .task(id: contentVisible ? metadataRetry : nil) {
+                if contentVisible { await loadMetadata() }
             }
-            .task(id: screenIsActive ? request : nil) {
-                if screenIsActive { await prepareEpisodes(request) }
+            .task(id: contentVisible ? request : nil) {
+                if contentVisible { await prepareEpisodes(request) }
             }
-            .task(id: screenIsActive && lowerReady ? extraKey : nil) {
-                if screenIsActive && lowerReady { await loadEnrichment() }
+            .task(id: contentVisible && lowerReady ? extraKey : nil) {
+                if contentVisible && lowerReady { await loadEnrichment() }
             }
-            .task(id: screenIsActive ? rememberedLookup : nil) { await lookupSelection() }
-            .task(id: screenIsActive ? episodeSnapshot.nextRelease : nil) {
-                if screenIsActive { await waitForRelease() }
+            .task(id: contentVisible ? rememberedLookup : nil) { await lookupSelection() }
+            .task(id: contentVisible ? episodeSnapshot.nextRelease : nil) {
+                if contentVisible { await waitForRelease() }
             }
             .onChange(of: readyToOffer, initial: true) { _, ready in
                 if ready { offerSources() }
@@ -235,39 +335,82 @@ private struct DetailPage: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    heroCopy
-                        .padding(.top, 72)
+                    if let desktopScale {
+                        NuvioDetailHero(item: current, scale: desktopScale, availableWidth: layout.copyWidth,
+                                        seasons: episodes.seasonCount, certification: extra.enrichment.extra.certification,
+                                        settings: settings.metaScreen, loading: !metadataReady) {
+                            actions
+                        }
+                        .padding(.top, 88 * desktopScale)
                         .frame(minHeight: layout.heroHeight, alignment: .bottomLeading)
+                        .overlay(alignment: .topTrailing) {
+                            NuvioDetailHeroTools(scale: desktopScale, muted: $trailerMuted,
+                                                 showMute: trailerReady && desktopTrailer != nil)
+                        }
+                    } else {
+                        heroCopy
+                            .padding(.top, 72)
+                            .frame(minHeight: layout.heroHeight, alignment: .bottomLeading)
+                    }
                     if lowerReady {
                         lowerContent.padding(.bottom, 64)
+                            .environment(\.nuvioDetailWidth, desktopScale == nil ? 0 : viewport.width)
+                            .environment(\.nuvioDetailGutter, desktopScale == nil ? 0 : layout.leading)
                     }
                 }
                 .padding(.leading, layout.leading)
                 .padding(.trailing, layout.trailing + layout.panelSpace)
+                .nuvioStickScrollTarget()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(alignment: .topLeading) {
-                    DetailArtwork(key: key, catalog: item.background, metadata: loader.item.background,
-                                  localized: extra.enrichment.backdrop, poster: current.poster,
-                                  allowPoster: metadataReady && (enrichmentReady || !extra.isTMDBConfigured),
-                                  viewport: viewport, height: layout.heroHeight + 60, panelSpace: layout.panelSpace)
+                    if let desktopLayout {
+                        NuvioDetailTrailer(layout: desktopLayout, trailer: desktopTrailer,
+                                           muted: trailerMuted, ready: $trailerReady, finished: $trailerFinished)
+                    }
                 }
             }
+            .scrollDisabled(covered)
+            .scrollPosition($scrollPosition)
+            .onScrollPhaseChange { _, phase in
+                userScrolling = phase == .interacting || phase == .decelerating
+            }
+            .onScrollGeometryChange(for: DetailScrollSample?.self) { geometry in
+                DetailScrollSample(geometry)
+            } action: { _, sample in
+                guard let sample, contentVisible else { return }
+                let memory = sourceNavigation.scroll
+                if let y = memory.record(sample.offset, maximum: sample.maximum, userInitiated: userScrolling) {
+                    scrollPosition.scrollTo(y: y)
+                }
+                let past = memory.offset > layout.heroHeight - 110
+                if pastHero != past { pastHero = past }
+            }
             .onChange(of: enrichmentReady) { _, ready in
-                guard ready, scrollTarget != .overview else { return }
-                proxy.scrollTo(scrollTarget, anchor: .top)
+                guard ready, !covered, !restoring, scrollTarget != .overview else { return }
+                // Leave room for the fixed desktop back control when a
+                // shortcut requests the Cast or Details section directly.
+                if let desktopScale {
+                    let y = min(0.45, (92 * desktopScale) / max(1, viewport.height))
+                    proxy.scrollTo(scrollTarget, anchor: UnitPoint(x: 0, y: y))
+                } else { proxy.scrollTo(scrollTarget, anchor: .top) }
                 scrollTarget = .overview
             }
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y > layout.heroHeight - 110
-            } action: { _, past in if pastHero != past { pastHero = past } }
             .scrollClipDisabled()
             .environment(\.customPosterSurface, .details)
             .artContext()
         }
     }
 
+    private var desktopTrailer: String? {
+        guard desktopScale != nil, screenIsActive, !reduceMotion, !pastHero, !trailerFinished,
+              settings.metaScreen.heroTrailer, sheet == nil, sourceNavigation.retained == nil,
+              !restoring, !SnapshotHarness.isActive,
+              !IsolatedRun.isActive else { return nil }
+        return extra.firstTrailer?.key
+    }
+
     @ViewBuilder private var scrollBar: some View {
-        if pastHero {
+        if pastHero && desktopScale == nil {
             DetailScrollBar(item: current, playLabel: playLabel,
                             playSubtitle: playSubtitle, source: splitSource, hasPlaybackTarget: hasPlaybackTarget,
                             showsActions: settings.metaScreen.isEnabled(.actions),
@@ -275,7 +418,6 @@ private struct DetailPage: View {
                             leading: layout.leading, trailing: layout.trailing, copyWidth: layout.copyWidth,
                             onPlay: primaryPlay, onSources: toggleSources)
                 .padding(.trailing, layout.panelSpace)
-                .id(target)
         }
     }
 
@@ -293,6 +435,10 @@ private struct DetailPage: View {
             do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
             lowerReady = true
         }
+    }
+
+    /// Preparing a player is only worth it for the window in use.
+    private func warmEntry() async {
         guard !SnapshotHarness.isActive, !Task.isCancelled else { return }
         do { try await Task.sleep(for: .milliseconds(96)) } catch { return }
         WarmPlayer.shared.prepare()
@@ -325,20 +471,38 @@ private struct DetailPage: View {
         let title = loader.item
         let rows = history.entries
         let old = episodes
-        let task = Task.detached(priority: .userInitiated) { () -> DetailEpisodeData? in
+        let marks = request.shuffle.enabled ? WatchedStore.shared.items : []
+        let task = Task.detached(priority: .userInitiated) { () -> (DetailEpisodeData, NuvioShufflePool?)? in
             guard !Task.isCancelled else { return nil }
             let next = DetailEpisodeData(item: title, history: rows, preferFurthest: request.furthest)
-            return next == old ? nil : next
+            if !request.shuffle.enabled && next == old { return nil }
+            let pool = request.shuffle.enabled
+                ? NuvioShufflePool(id: title.id, videos: title.videos ?? [], entries: rows, marks: marks) : nil
+            return (next, pool)
         }
-        let next = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        guard !Task.isCancelled, request.metadata == loader.episodeRevision,
+        let prepared = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        guard !Task.isCancelled, request.metadata == loader.episodeRevision, request.shuffle == shuffle,
               request.history == historyRevision, settings.activeProfileID == key.profile else { return }
-        if let next {
+        if let prepared {
+            var next = prepared.0
+            if let pool = prepared.1 {
+                if let resume = pool.resume { next.snapshot.selection = resume }
+                else {
+                    let video = NuvioShuffleSequence.select(pool: pool, id: item.id, settings: request.shuffle,
+                                                            surface: .detail, visit: request.visit,
+                                                            preferredID: chosenShuffleID).first
+                    next.snapshot.selection = DetailPlaybackSelection(video: video)
+                }
+            }
+            if next == old {
+                if preparedRevision != request.metadata { preparedRevision = request.metadata }
+                return
+            }
             episodes = next
             episodeDataRevision &+= 1
             if next.group(selectedSeason) == nil,
                let season = DetailEpisodeState.initialSeason(groups: next.groups, preferredVideo: next.snapshot.selection.video) {
-                selectedSeason = season
+                sourceNavigation.selectSeason(season)
             }
         }
         if preparedRevision != request.metadata { preparedRevision = request.metadata }
@@ -365,8 +529,25 @@ private struct DetailPage: View {
         metadataRetry &+= 1
     }
 
-    private func goBack() {
+    private var animateSources: Bool {
+        DetailSourcePresentation.shouldAnimate(reduced: reduceMotion, keyboard: NSApp?.currentEvent?.type == .keyDown,
+                                               snapshot: SnapshotHarness.isActive)
+    }
+
+    private func goBack() { back(animated: animateSources) }
+    private func goBackImmediately() { back(animated: false) }
+
+    private func back(animated: Bool) {
         if sheet != nil { sheet = nil; return }
+        if sourceNavigation.retained != nil {
+            closeSources(animated: animated)
+            return
+        }
+        guard !restoring else { return }
+        // Consume a pending automatic offer before dismiss starts to unwind.
+        panelOffered = true
+        autoPlayPending = false
+        sourceNavigation.cancelResumeFallback()
         dismiss()
     }
 
@@ -376,30 +557,85 @@ private struct DetailPage: View {
         pushTitle(related)
     }
 
-    private func escape() {
-        if sheet == nil, panel != nil { closeSources() } else { goBack() }
-    }
-
     private func openSources(_ video: Video?, explicit: Bool = false, startOver: Bool? = nil,
-                             followsTitle: Bool = false) {
-        if !panelOffered { panelOffered = true }
-        let next = DetailSourcePanel(video: video, explicit: explicit, startOver: startOver, followsTitle: followsTitle)
-        if panel != next { panel = next }
+                             followsTitle: Bool = false, origin: DetailFocus? = nil) {
+        guard settings.activeProfileID == key.profile else { return }
+        panelOffered = true
+        autoPlayPending = false
+        restoring = false
+        if scrollTarget != .overview, modal || origin != nil { scrollTarget = .overview }
+        let requested = DetailSourceTarget(item: current, video: video, profile: key.profile)
+        let shares = hasPlaybackTarget && requested == target && snapshotStreams == nil
+        let next = DetailSourcePanel(video: video, explicit: explicit, startOver: startOver,
+                                     followsTitle: followsTitle, sharesLoader: shares)
+        if modal { sourceNavigation.scroll.hold() }
+        let focus: DetailFocus?
+        switch focusedControl {
+        case .episodePlay(let id), .episodeMenu(let id):
+            focus = origin == .episode(id) ? focusedControl : origin
+        case .seasonMenu: focus = .seasonMenu
+        default: focus = origin ?? focusedControl
+        }
+        let move = sourceNavigation.open(next, target: requested, focus: focus,
+                                         animated: animateSources)
+        driveSources(move)
     }
 
     private func toggleSources() {
-        if panel == nil { openSources(sourceVideo, explicit: true, followsTitle: true) }
-        else { closeSources() }
+        if panel == nil {
+            openSources(sourceVideo, explicit: true, followsTitle: true,
+                        origin: pastHero && desktopScale == nil ? .barSources : .sources)
+        } else { closeSources() }
     }
 
-    private func closeSources() {
-        if !panelOffered { panelOffered = true }
-        if panel != nil { panel = nil }
+    private func closeSources() { closeSources(animated: animateSources) }
+
+    private func closeSources(animated: Bool) {
+        guard sourceNavigation.retained != nil else { return }
+        sourceNavigation.scroll.hold()
+        driveSources(sourceNavigation.close(animated: animated))
+    }
+
+    private func driveSources(_ move: DetailSourcePresentation.Move?) {
+        guard let move else { return }
+        if move.animated {
+            withAnimation(.smooth(duration: 0.22), completionCriteria: .removed) {
+                reveal = move.destination
+            } completion: {
+                finishSources(move)
+            }
+        } else {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                reveal = move.destination
+                finishSources(move)
+            }
+        }
+    }
+
+    private func finishSources(_ move: DetailSourcePresentation.Move) {
+        guard sourceNavigation.finish(move), !move.opening else { return }
+        restoring = true
+    }
+
+    private func restoreDetails() async {
+        // Focus may cause a native scroll-to-visible. Restore the exact point
+        // after that layout, retaining it while a player covers the window.
+        await BrowseMount.afterLayout()
+        guard !Task.isCancelled, restoreReady else { return }
+        if let focus = sourceNavigation.takeReturnFocus() { focusedControl = focus }
+        await BrowseMount.afterLayout()
+        guard !Task.isCancelled, restoreReady else { return }
+        let y = sourceNavigation.scroll.restore()
+        scrollPosition.scrollTo(y: y)
+        restoring = false
     }
 
     private var readyToOffer: Bool {
-        guard screenIsActive, !SnapshotHarness.isActive, entryReady, !panelOffered else { return false }
-        if autoPlayPending { return isSeries ? playbackReady : preparedRevision != nil }
+        guard contentVisible, entryReady, !panelOffered else { return false }
+        if SnapshotHarness.isActive { return snapshotStreams != nil && sourceRequest != nil && !autoPlayPending }
+        if autoPlayPending { return screenIsActive && !restoring && (isSeries ? playbackReady : preparedRevision != nil) }
         // Keep watching can supply a history key rather than an addon's actual
         // video ID. Resolve its season and episode before asking for files.
         if sourceRequest?.video != nil && isSeries { return playbackReady }
@@ -415,8 +651,9 @@ private struct DetailPage: View {
             else { openSources(nil, explicit: true, followsTitle: true) }
         } else if let sourceRequest {
             let video = sourceRequest.resolvedVideo(in: episodes) ?? sourceVideo
+            if let season = video?.season, episodes.group(season) != nil { sourceNavigation.selectSeason(season) }
             openSources(video, explicit: true, startOver: sourceRequest.startOver)
-        } else if layout.docksPanel && hasPlaybackTarget {
+        } else if desktopScale == nil && layout.docksPanel && hasPlaybackTarget {
             openSources(sourceVideo, explicit: true, followsTitle: true)
         } else {
             panelOffered = true
@@ -426,40 +663,62 @@ private struct DetailPage: View {
     private var sourceOverlay: some View {
         let width = StreamListView.width(in: viewport.width)
         let height = max(0, viewport.height - 32)
+        let interactive = sourceNavigation.isOpen && sourceNavigation.moving == nil
         return ZStack(alignment: .trailing) {
-            if let panel {
-                Group {
-                    if isSeries && panel.video == nil {
-                        DetailEpisodePrompt(item: current, groups: groups, loading: !playbackReady,
-                                            error: loader.errorMessage, retry: retryMetadata, close: closeSources,
-                                            choose: { openSources($0, explicit: true) })
-                            .frame(width: width, height: height)
-                    } else {
-                        let panelTarget = DetailSourceTarget(item: current, video: panel.video, profile: key.profile)
-                        let shares = hasPlaybackTarget && panelTarget == target
-                        StreamListView(item: current, video: panel.video, onClose: closeSources,
-                                       initialStartFromBeginning: panel.startOver, explicitSelection: panel.explicit,
-                                       sheetHeight: height, containerWidth: viewport.width,
-                                       originalLanguage: extra.enrichment.extra.originalLanguage,
-                                       episodeRuntime: panel.video.flatMap { episodeRuntimes[$0.id] },
-                                       loader: shares ? sources.loader : nil,
-                                       reloadShared: shares ? { sourceRetry &+= 1 } : nil)
-                            .id(DetailPanelIdentity(target: panelTarget, shared: shares, explicit: panel.explicit,
-                                                    startOver: panel.startOver))
+            if let panel = sourceNavigation.retained, let visit = sourceNavigation.visit {
+                if let desktopScale {
+                    let layout = NuvioSourceLayout(viewport: viewport, scale: desktopScale)
+                    NuvioSourceStage(item: current, video: panel.video, layout: layout) {
+                        picker(for: panel, visit: visit, size: layout.results.size, scale: desktopScale)
                     }
+                } else {
+                    picker(for: panel, visit: visit, size: CGSize(width: width, height: height), scale: nil)
+                        .padding(16)
                 }
-                .padding(16)
-                .transition(reduceMotion ? .identity : .move(edge: .trailing))
             }
         }
         .frame(width: viewport.width, height: viewport.height, alignment: .trailing)
-        .animation(reduceMotion || NSApp?.currentEvent?.type == .keyDown ? nil :
-            .spring(Spring(settlingDuration: 0.22, dampingRatio: 1)), value: panel != nil)
-        .allowsHitTesting(panel != nil)
+        .disabled(!interactive)
+        .allowsHitTesting(interactive)
+        .accessibilityHidden(!interactive)
+        .transaction { transaction in
+            if !interactive {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
+    }
+
+    @ViewBuilder private func picker(for panel: DetailSourcePanel, visit: DetailSourceVisit,
+                                     size: CGSize, scale: CGFloat?) -> some View {
+        if isSeries && panel.video == nil {
+            DetailEpisodePrompt(item: current, groups: groups, loading: !playbackReady,
+                                error: loader.errorMessage, retry: retryMetadata, close: closeSources,
+                                choose: { openSources($0, explicit: true) })
+                .frame(width: size.width, height: size.height)
+        } else {
+            let shares = panel.sharesLoader
+            StreamListView(item: current, video: panel.video, onClose: {
+                               if visit.active { closeSources() }
+                           },
+                           initialStartFromBeginning: panel.startOver, explicitSelection: panel.explicit,
+                           sheetHeight: size.height, containerWidth: scale == nil ? viewport.width : size.width,
+                           originalLanguage: extra.enrichment.extra.originalLanguage,
+                           episodeRuntime: panel.video.flatMap { episodeRuntimes[$0.id] },
+                           loader: shares ? sources.loader : nil,
+                           reloadShared: shares ? { sourceRetry &+= 1 } : nil,
+                           desktopSourceScale: scale, snapshotStreams: snapshotStreams, detailVisit: visit)
+                .id(DetailPanelIdentity(target: visit.target, shared: shares, explicit: panel.explicit,
+                                        startOver: panel.startOver))
+                .transition(.identity)
+        }
     }
 
     @ViewBuilder private func sheetContent(_ destination: DetailSheet) -> some View {
         switch destination {
+        case .shuffle:
+            NuvioEpisodeShuffleSheet(item: current, owner: .current, blur: settings.metaScreen.blurUnwatched,
+                allowManual: settings.streamSelection.autoplayMode != .manual, dismiss: { sheet = nil }, start: startShuffle)
         case .entity(let catalog):
             TMDBEntityCatalogScreen(catalog: catalog, initialMedia: current.type) { sheet = nil }
         case .person(let id):
@@ -520,7 +779,7 @@ private struct DetailPage: View {
     }
 
     private func lookupSelection() async {
-        guard screenIsActive, let lookup = rememberedLookup else { return }
+        guard contentVisible, let lookup = rememberedLookup else { return }
         let request = lookup.request
         let memory = await StreamSourceMemory.shared.selectedSource(itemID: request.itemID,
             mediaType: request.mediaType, profileID: request.profileID)
@@ -554,37 +813,44 @@ private struct DetailPage: View {
             DetailHeroFacts(item: current, details: extra.enrichment.extra, seasonCount: episodes.seasonCount,
                             episodeCount: episodes.episodeCount, showRating: settings.metaScreen.showOverallRatings,
                             director: extra.director)
+                .frame(height: 36, alignment: .bottomLeading)
                 .padding(.top, 14)
             if settings.metaScreen.isEnabled(.overview) {
-                if let description = current.description, !description.isEmpty {
-                    Text(description)
-                        .font(.system(size: 15)).lineSpacing(5)
-                        .foregroundStyle(DetailPalette.ink.opacity(0.92))
-                        .lineLimit(4)
-                        .frame(maxWidth: 540, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .help(description)
-                        .padding(.top, 12)
-                } else if !metadataReady {
-                    DetailLoadingShape().frame(maxWidth: 420).frame(height: 14).padding(.top, 12)
+                Group {
+                    if let description = current.description, !description.isEmpty {
+                        Text(description)
+                            .font(.system(size: 15)).lineSpacing(5)
+                            .foregroundStyle(DetailPalette.ink.opacity(0.92))
+                            .lineLimit(4)
+                            .frame(maxWidth: 540, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .help(description)
+                    } else if !metadataReady {
+                        DetailLoadingShape().frame(maxWidth: 420).frame(height: 14)
+                    } else {
+                        Color.clear.frame(height: 0)
+                    }
                 }
+                .frame(height: 90, alignment: .topLeading)
+                .padding(.top, 12)
             }
             if settings.metaScreen.isEnabled(.actions) {
-                actions.id(target).padding(.top, 24)
+                actions.padding(.top, 24)
             }
             if isSeries {
-                if settings.metaScreen.isEnabled(.episodes), let season = episodes.group(selectedSeason) {
-                    DetailEpisodeTimeline(episodes: season.episodes, snapshot: episodeSnapshot,
-                                          selectedID: (panel?.video ?? sourceVideo)?.id,
+                if settings.metaScreen.isEnabled(.episodes) {
+                    DetailEpisodeTimeline(episodes: episodes.group(selectedSeason)?.episodes ?? [], snapshot: episodeSnapshot,
+                                          selectedID: (panel?.video ?? sourceNavigation.selectedVideo ?? sourceVideo)?.id,
                                           availableWidth: layout.copyWidth) { video in
-                        openSources(video, explicit: true)
+                        openSources(video, explicit: true, origin: .timeline(video.id))
                     }
                     .padding(.top, 26)
                 }
             } else {
                 DetailRuntimeLine(entry: watchEntry, runtime: DetailFormatting.runtimeMinutes(current.runtime),
                                   isWatched: isWatched, availableWidth: layout.copyWidth, onStartOver: startOver)
+                    .frame(height: 41)
                     .padding(.top, 26)
             }
         }
@@ -607,7 +873,7 @@ private struct DetailPage: View {
             onSources: toggleSources,
             onSave: toggleSaved,
             onWatched: toggleWatched,
-            onShuffle: !seriesEpisodes.isEmpty ? { playRandomEpisode() } : nil,
+            onShuffle: canShuffle ? playRandomEpisode : nil, shuffleEnabled: shuffle.enabled,
             onTrailer: extra.firstTrailer.map { trailer in { playTrailer(trailer) } },
             onMarkEarlierSeasons: !hasEarlierUnwatched ? nil : { setEpisodesWatched(true, videos: earlierUnwatched) },
             onToggleSeasonWatched: !seasonVideos.isEmpty ? { toggleSeasonWatched() } : nil,
@@ -635,7 +901,9 @@ private struct DetailPage: View {
     }
 
     private var sectionKeys: [MetaSectionKey] {
-        settings.metaScreen.detailFlow(series: isSeries).filter { section in
+        let meta = settings.metaScreen
+        let keys = desktopScale == nil ? meta.detailFlow(series: isSeries) : meta.orderedKeys
+        return keys.filter { section in
             switch section {
             case .episodes: return isSeries
             case .cast: return !extra.enrichment.cast.isEmpty
@@ -644,15 +912,22 @@ private struct DetailPage: View {
             case .collection: return extra.enrichment.collection != nil
             case .moreLikeThis: return !extra.related.isEmpty
             case .comments: return !SnapshotHarness.isActive
-            case .actions, .overview, .production: return false
+            case .production: return desktopScale != nil && hasProduction
+            case .actions, .overview: return false
             }
         }
     }
 
     private var lowerContent: some View {
         let keys = sectionKeys
-        return LazyVStack(alignment: .leading, spacing: 52) {
-            if settings.metaScreen.usesTabs, let first = keys.first {
+        return LazyVStack(alignment: .leading, spacing: desktopScale.map { 24 * $0 } ?? 52) {
+            if let desktopScale {
+                ForEach(settings.metaScreen.desktopGroups(available: keys)) { group in
+                    NuvioSectionGroup(group: group, preferred: selectedSection, scale: desktopScale) { key in
+                        lowerSection(key)
+                    }
+                }
+            } else if settings.metaScreen.usesTabs, let first = keys.first {
                 // An existing explicit section preference remains usable.
                 let selected = selectedSection.flatMap { keys.contains($0) ? $0 : nil } ?? first
                 VStack(alignment: .leading, spacing: 20) {
@@ -684,6 +959,7 @@ private struct DetailPage: View {
                 HStack(spacing: 12) {
                     Text(error).font(FFont.body).foregroundStyle(DetailPalette.secondary)
                     PillButton(title: "Choose source", height: 32, action: chooseSource)
+                        .focused($focusedControl, equals: .retry)
                 }
             }
             if let error = loader.errorMessage {
@@ -694,10 +970,10 @@ private struct DetailPage: View {
                 }
             }
         }
-        .padding(.top, isSeries && settings.metaScreen.isEnabled(.episodes) ? 24 : 52)
+        .padding(.top, desktopScale == nil ? (isSeries && settings.metaScreen.isEnabled(.episodes) ? 24 : 52) : 0)
     }
 
-    private func chooseSource() { openSources(sourceVideo, explicit: true, followsTitle: true) }
+    private func chooseSource() { openSources(sourceVideo, explicit: true, followsTitle: true, origin: .retry) }
 
     @ViewBuilder private func lowerSection(_ section: MetaSectionKey) -> some View {
         switch section {
@@ -706,7 +982,7 @@ private struct DetailPage: View {
         case .cast:
             if !extra.enrichment.cast.isEmpty {
                 DetailCardGrid(title: "Cast", items: extra.enrichment.cast, columns: layout.columns,
-                               initialLimit: layout.columns) { person in
+                               initialLimit: layout.columns, desktopKind: .cast) { person in
                     DetailMediaCard(title: person.name, subtitle: person.character, url: person.profileURL,
                                     ratio: 4 / 5, placeholder: person.name.split(separator: " ").prefix(2)
                                         .compactMap(\.first).map(String.init).joined()) {
@@ -720,7 +996,8 @@ private struct DetailPage: View {
             if showsAbout { aboutSection.id(DetailLowerTab.details) }
         case .trailers:
             if !extra.rankedTrailers.isEmpty {
-                DetailCardGrid(title: "Trailers", items: extra.rankedTrailers, columns: max(1, layout.columns / 2)) { trailer in
+                DetailCardGrid(title: "Trailers", items: extra.rankedTrailers, columns: max(1, layout.columns / 2),
+                               desktopKind: .trailers) { trailer in
                     DetailMediaCard(title: trailer.name, subtitle: trailer.category == "Trailer" ? nil : trailer.category,
                                     url: URL(string: "https://img.youtube.com/vi/\(trailer.key)/hqdefault.jpg"),
                                     ratio: 16 / 9, isTrailer: true, fallbackURL: DetailArtworkChoice.url(current.background)) {
@@ -746,12 +1023,19 @@ private struct DetailPage: View {
             if !SnapshotHarness.isActive {
                 MetaCommentsSection(reviews: extra.comments, isLoading: extra.isLoadingComments,
                                     message: extra.commentsMessage, onRetry: { extra.requestCommentsRetry() })
-                    .task(id: screenIsActive ? extra.commentsRetry : nil) {
-                        guard screenIsActive else { return }
+                    .task(id: contentVisible ? extra.commentsRetry : nil) {
+                        guard contentVisible else { return }
                         await extra.loadComments(item: current)
                     }
             }
-        case .production, .actions, .overview:
+        case .production:
+            if hasProduction {
+                DetailAboutSection(item: current, extra: extra.enrichment.extra, crew: extra.enrichment.crew,
+                                   showProduction: true, showDetails: false,
+                                   onPerson: { sheet = .person($0) }, onBrowse: { sheet = .entity($0) },
+                                   title: "Production") { EmptyView() }
+            }
+        case .actions, .overview:
             EmptyView()
         }
     }
@@ -760,15 +1044,18 @@ private struct DetailPage: View {
         DetailSeriesSection(item: current, groups: groups, episodeSnapshot: episodeSnapshot,
                             selectedGroup: episodes.group(selectedSeason), dataRevision: episodeDataRevision,
                             contentWidth: layout.copyWidth,
-                            selectedSeason: $selectedSeason, seriesID: extra.enrichment.tmdbID,
-                            seasonPosters: extra.enrichment.seasonPosters, selectedVideo: panel?.video,
-                            onPlay: { openSources($0) },
-                            onChooseSource: { openSources($0, explicit: true) },
+                            selectedSeason: Binding(get: { selectedSeason }, set: sourceNavigation.selectSeason),
+                            filter: $sourceNavigation.episodeFilter,
+                            episodeScroll: sourceNavigation.episodeScroll, seriesID: extra.enrichment.tmdbID,
+                            seasonPosters: extra.enrichment.seasonPosters,
+                            selectedVideo: panel?.video ?? sourceNavigation.selectedVideo,
+                            onPlay: { openSources($0, origin: .episode($0.id)) },
+                            onChooseSource: { openSources($0, explicit: true, origin: .episode($0.id)) },
                             onRuntimes: { updates in
                                 let next = episodeRuntimes.merging(updates) { _, new in new }
                                 if next != episodeRuntimes { episodeRuntimes = next }
                             },
-                            onShuffle: seriesEpisodes.isEmpty ? nil : playRandomEpisode,
+                            onShuffle: canShuffle ? playRandomEpisode : nil,
                             onMarkSeason: seasonVideos.isEmpty ? nil : toggleSeasonWatched,
                             onMarkAll: seriesEpisodes.isEmpty ? nil : toggleAllWatched,
                             onMarkEarlier: hasEarlierUnwatched ? { setEpisodesWatched(true, videos: earlierUnwatched) } : nil,
@@ -777,11 +1064,16 @@ private struct DetailPage: View {
                             onRetry: retryMetadata)
     }
 
+    private var hasProduction: Bool {
+        let info = extra.enrichment.extra
+        return !extra.enrichment.crew.isEmpty || !info.companies.isEmpty || !info.networks.isEmpty ||
+            !info.countries.isEmpty || !info.languages.isEmpty
+    }
+
     private var showsAbout: Bool {
         let info = extra.enrichment.extra
         return (settings.metaScreen.isEnabled(.details) && info.hasTableData)
-            || (settings.metaScreen.isEnabled(.production) && (!extra.enrichment.crew.isEmpty || !info.companies.isEmpty
-                || !info.networks.isEmpty || !info.countries.isEmpty || !info.languages.isEmpty))
+            || (desktopScale == nil && settings.metaScreen.isEnabled(.production) && hasProduction)
             || (settings.metaScreen.showOverallRatings && ((current.rating ?? 0) > 0
                 || (settings.metaScreen.usesExternalRatings(enrichmentSettings.settings)
                     && (current.imdbID ?? info.imdbID) != nil
@@ -790,9 +1082,10 @@ private struct DetailPage: View {
 
     private var aboutSection: some View {
         DetailAboutSection(item: current, extra: extra.enrichment.extra, crew: extra.enrichment.crew,
-                           showProduction: settings.metaScreen.isEnabled(.production),
+                           showProduction: desktopScale == nil && settings.metaScreen.isEnabled(.production),
                            showDetails: settings.metaScreen.isEnabled(.details),
-                           onPerson: { sheet = .person($0) }, onBrowse: { sheet = .entity($0) }) {
+                           onPerson: { sheet = .person($0) }, onBrowse: { sheet = .entity($0) },
+                           title: desktopScale == nil ? "About" : "Details") {
             if settings.metaScreen.showOverallRatings {
                 let enabled = settings.metaScreen.usesExternalRatings(enrichmentSettings.settings)
                     ? settings.metaScreen.ratingProviders(enrichmentSettings.settings) : []
@@ -802,7 +1095,7 @@ private struct DetailPage: View {
                         .font(.system(size: 13, weight: .medium)).monospacedDigit()
                         .foregroundStyle(DetailPalette.ink)
                 }
-                if screenIsActive, !SnapshotHarness.isActive, !enabled.isEmpty,
+                if contentVisible, !SnapshotHarness.isActive, !enabled.isEmpty,
                    let imdbID = current.imdbID ?? extra.enrichment.extra.imdbID {
                     TitleRatingsRow(imdbID: imdbID, type: current.type, profile: key.profile, enabled: enabled)
                         .id(enabled)
@@ -908,9 +1201,49 @@ private struct DetailPage: View {
         setEpisodesWatched(!allEpisodesWatched, videos: seriesEpisodes)
     }
 
+    private var shuffle: NuvioShowShuffle {
+        guard desktopScale != nil else { return NuvioShowShuffle() }
+        return settings.metaScreen.shuffle(for: item.id, type: item.type)
+    }
+
+    private var canShuffle: Bool {
+        guard desktopScale != nil else { return !seriesEpisodes.isEmpty }
+        return settings.metaScreen.shuffleAvailable && (item.type == .series || item.type == .tv)
+            && (shuffle.enabled || !seriesEpisodes.isEmpty)
+    }
+
     private func playRandomEpisode() {
-        guard let video = seriesEpisodes.randomElement() else { return }
-        openSources(video)
+        guard desktopScale != nil else {
+            if let video = seriesEpisodes.randomElement() { openSources(video) }
+            return
+        }
+        guard canShuffle, key.profile == settings.activeProfileID else { return }
+        if shuffle.enabled {
+            var next = settings.metaScreen
+            next.shuffleShows[item.id] = NuvioShowShuffle(enabled: false, includeWatched: shuffle.includeWatched)
+            NuvioShuffleSequence.clear(id: item.id)
+            chosenShuffleID = nil
+            settings.metaScreen = next
+        } else { sheet = .shuffle }
+    }
+
+    private func startShuffle(_ video: Video, _ includeWatched: Bool, _ intent: NuvioEpisodeShuffleSheet.Start) {
+        guard settings.metaScreen.shuffleAvailable, key.profile == settings.activeProfileID,
+              key.profile != nil, !item.id.isEmpty, video.available != false else { return }
+        var next = settings.metaScreen
+        next.shuffleShows[item.id] = NuvioShowShuffle(enabled: true, includeWatched: includeWatched)
+        NuvioShuffleSequence.clear(id: item.id)
+        chosenShuffleID = video.id
+        shuffleVisit = UUID()
+        settings.metaScreen = next
+        sheet = nil
+        if intent == .manual {
+            openSources(video, explicit: true)
+        } else if let entry = episodeSnapshot.entry(for: video), !entry.isEffectivelyCompleted && entry.progress > 0 {
+            resumePlayback(entry, video: video, startOver: intent == .beginning, origin: .shuffle)
+        } else {
+            openSources(video, startOver: intent == .beginning ? true : nil)
+        }
     }
 
     // MARK: Playback entry
@@ -959,23 +1292,33 @@ private struct DetailPage: View {
         )
     }
 
+    private func resumePlayback(_ entry: WatchHistoryEntry, video: Video?, startOver: Bool, origin: DetailFocus) {
+        let request = sourceNavigation.beginResume()
+        resume.play(entry, startOver: startOver, item: current) {
+            guard sourceNavigation.consumeResumeFallback(request), key.profile == settings.activeProfileID else { return }
+            openSources(video, explicit: true, startOver: startOver, origin: origin)
+        }
+    }
+
     private func primaryPlay() {
+        guard !covered, !restoring, screenIsActive, !isStarting else { return }
+        if !panelOffered { panelOffered = true }
+        let origin: DetailFocus = pastHero && desktopScale == nil ? .barPlay : .play
         let selection = playbackSelection
         if let entry = selection.resumeEntry {
-            resume.play(entry, startOver: false, item: current,
-                        onMissingSource: { openSources(selection.video, explicit: true) })
+            resumePlayback(entry, video: selection.video, startOver: false, origin: origin)
             return
         }
         guard !isSeries || selection.video != nil else { return }
-        openSources(selection.video, startOver: isWatched ? true : nil)
+        openSources(selection.video, startOver: isWatched ? true : nil, origin: origin)
     }
 
     private func startOver() {
+        guard !covered, !restoring, screenIsActive, !isStarting else { return }
         if let entry = watchEntry {
-            resume.play(entry, startOver: true, item: current,
-                        onMissingSource: { openSources(nil, explicit: true, startOver: true) })
+            resumePlayback(entry, video: nil, startOver: true, origin: .startOver)
         } else {
-            openSources(nil, startOver: true)
+            openSources(nil, startOver: true, origin: .startOver)
         }
     }
 
@@ -999,16 +1342,8 @@ struct DetailSourceRequest: Hashable {
     }
 }
 
-private struct DetailSourcePanel: Equatable {
-    var video: Video?
-    /// Shown for browsing; nothing in it may start by itself.
-    var explicit = false
-    var startOver: Bool? = nil
-
-    var followsTitle = false
-}
-
 private enum DetailSheet: Identifiable {
+    case shuffle
     case person(Int)
     case entity(TMDBEntityCatalog)
     case related(MediaItem)
@@ -1018,6 +1353,7 @@ private enum DetailSheet: Identifiable {
 
     var id: String {
         switch self {
+        case .shuffle: return "shuffle"
         case .entity(let catalog): return "entity/\(catalog.id)"
         case .person(let id): return "person/\(id)"
         case .related(let item): return "related/\(item.id)"

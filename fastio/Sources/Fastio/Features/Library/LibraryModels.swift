@@ -20,6 +20,8 @@ public struct LibraryItem: Codable, Identifiable, Hashable, Sendable {
     public var posterShape: String       // "poster" / "landscape" / "square"
     public var listKeys: Set<String>     // collection ids this item belongs to
     public var savedAt: Date
+    /// A manual choice is independent of watched flags and collection IDs.
+    var status: LibraryWatchStatus? = nil
 
     public init(
         id: String,
@@ -72,7 +74,7 @@ public struct LibraryItem: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, type, name, poster, banner, logo, description
-        case releaseInfo, rating, genres, posterShape, listKeys, savedAt
+        case releaseInfo, rating, genres, posterShape, listKeys, savedAt, status
     }
 
     /// Tolerant decode: missing collections default to empty, missing dates to
@@ -91,6 +93,7 @@ public struct LibraryItem: Codable, Identifiable, Hashable, Sendable {
         genres = (try? c.decodeIfPresent([String].self, forKey: .genres)) ?? []
         posterShape = (try? c.decodeIfPresent(String.self, forKey: .posterShape)) ?? "poster"
         listKeys = (try? c.decodeIfPresent(Set<String>.self, forKey: .listKeys)) ?? []
+        status = try? c.decode(LibraryWatchStatus.self, forKey: .status)
         savedAt = (try? c.decode(Date.self, forKey: .savedAt)) ?? Date(timeIntervalSince1970: 0)
     }
 }

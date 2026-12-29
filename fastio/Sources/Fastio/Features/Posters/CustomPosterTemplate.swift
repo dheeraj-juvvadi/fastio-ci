@@ -184,6 +184,7 @@ private struct PrivatePosterImage<Fallback: View>: View {
     let size: CGSize
     let fallback: Fallback
     @Environment(\.displayScale) private var scale
+    @Environment(\.artworkPhase) private var artwork
     @State private var image: CGImageBox?
     @State private var failed = false
 
@@ -196,9 +197,11 @@ private struct PrivatePosterImage<Fallback: View>: View {
             }
             else if failed { fallback }
             else { Theme.raised }
-        }.task(id: url) {
+        }.task(id: artwork == .covered ? nil : url) {
+            guard artwork != .covered, image == nil, !failed, !Task.isCancelled else { return }
             do {
                 let data = try await PrivatePosterSession.bytes(url)
+                guard !Task.isCancelled else { return }
                 let key = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
                 let decoded = await ImagePipeline.shared.imageBox(from: data, cacheKey: key, targetSize: size, scale: scale)
                 guard !Task.isCancelled else { return }

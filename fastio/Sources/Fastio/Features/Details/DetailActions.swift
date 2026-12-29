@@ -16,6 +16,7 @@ struct DetailActionRow: View {
     var onSave: () -> Void = {}
     var onWatched: () -> Void = {}
     var onShuffle: (() -> Void)? = nil
+    var shuffleEnabled = false
     var onTrailer: (() -> Void)? = nil
     var onMarkEarlierSeasons: (() -> Void)? = nil
     var onToggleSeasonWatched: (() -> Void)? = nil
@@ -27,7 +28,15 @@ struct DetailActionRow: View {
     var onToggleCollection: (String) -> Void = { _ in }
     var onCreateCollection: () -> Void = {}
 
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+
     var body: some View {
+        if let desktopScale {
+            NuvioDetailActions(actions: self, scale: desktopScale)
+        } else { legacyButtons }
+    }
+
+    private var legacyButtons: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) { play; secondaryActions }
             VStack(alignment: .leading, spacing: 8) { play; secondaryActions }
@@ -88,7 +97,7 @@ struct DetailActionRow: View {
     }
 
     @ViewBuilder
-    private var overflowItems: some View {
+    var overflowItems: some View {
         Button(isSaved ? "Remove from library" : "Add to library", action: onSave)
         Button(isWatched ? "Mark unwatched" : "Mark watched", action: onWatched)
             .disabled(!watchedEnabled)
@@ -101,7 +110,10 @@ struct DetailActionRow: View {
             Button("New Collection…", action: onCreateCollection)
         }
         if let onTrailer { Button("Play trailer", action: onTrailer) }
-        if let onShuffle { Button("Play random episode", action: onShuffle) }
+        if let onShuffle {
+            Button(NuvioText.string(shuffleEnabled ? "Stop shuffle" : (Theme.isNuvio ? "Shuffle" : "Play random episode")),
+                   action: onShuffle)
+        }
         if let onMarkEarlierSeasons { Button("Mark earlier seasons watched", action: onMarkEarlierSeasons) }
         if let onToggleSeasonWatched { Button(seasonWatchedLabel, action: onToggleSeasonWatched) }
         if let onToggleAllWatched { Button(allWatchedLabel, action: onToggleAllWatched) }

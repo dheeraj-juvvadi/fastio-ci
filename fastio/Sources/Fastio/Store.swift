@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import CryptoKit
 import Darwin
+import Dispatch
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -303,6 +304,12 @@ public struct SubtitleStyle: Codable, Hashable, Sendable {
     public var letterSpacing: Double
     public var lineHeight: Double
     public var delaySeconds: Double
+    /// Nuvio 0.1.39 drop shadow (`shadowEnabled`, `shadowOpacity` %, `shadowSize`).
+    public var shadowEnabled = false
+    public var shadowOpacity = 75
+    public var shadowSize = 2
+    /// Nuvio 0.1.40 opt-in: apply this style to ASS/SSA subtitles too.
+    public var customizeASS = false
 
     public init(
         fontSize: Int = 100,
@@ -333,7 +340,36 @@ public struct SubtitleStyle: Codable, Hashable, Sendable {
     }
 }
 
+extension SubtitleStyle {
+    /// Every key is optional so styles saved before a field existed keep their
+    /// other values instead of resetting the whole style.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback
+        }
+        fontSize = value(.fontSize, fontSize)
+        backgroundEnabled = value(.backgroundEnabled, backgroundEnabled)
+        backgroundOpacity = value(.backgroundOpacity, backgroundOpacity)
+        textColorHex = value(.textColorHex, textColorHex)
+        outlineEnabled = value(.outlineEnabled, outlineEnabled)
+        outlineColorHex = value(.outlineColorHex, outlineColorHex)
+        outlineWidth = value(.outlineWidth, outlineWidth)
+        alignment = value(.alignment, alignment)
+        bottomOffset = value(.bottomOffset, bottomOffset)
+        letterSpacing = value(.letterSpacing, letterSpacing)
+        lineHeight = value(.lineHeight, lineHeight)
+        delaySeconds = value(.delaySeconds, delaySeconds)
+        shadowEnabled = value(.shadowEnabled, shadowEnabled)
+        shadowOpacity = min(100, max(0, value(.shadowOpacity, shadowOpacity)))
+        shadowSize = min(8, max(1, value(.shadowSize, shadowSize)))
+        customizeASS = value(.customizeASS, customizeASS)
+    }
+}
+
 public struct PlaybackSettings: Codable, Hashable, Sendable {
+    var desktopOptions = NuvioPlaybackOptions()
     var torrent = TorrentPreferences()
     var trackPreferences = PlaybackTrackPreferences()
     var playerShortcuts = PlayerShortcuts()
@@ -371,6 +407,9 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
     public var secondaryPreferredSubtitleLanguage: String
     public var secondaryPreferredAudioLanguage: String
     public var subtitleStyle: SubtitleStyle
+    /// Existing profiles inherit their saved style until the first ASS edit.
+    public var assSubtitleStyle: SubtitleStyle?
+    var effectiveASSStyle: SubtitleStyle { assSubtitleStyle ?? subtitleStyle }
 
     // MARK: Buffering / caching knobs (wired into the nvp player environment)
     //
@@ -412,6 +451,8 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
     public var animeSkipEnabled: Bool
     /// `preload_next_episode_sources`.
     public var upNext = UpNextPreferences()
+    /// Nuvio's desktop "Player interface" page; the player applies it.
+    public var playerInterface = PlayerInterfacePreferences()
     public var preloadNextEpisodeSources: Bool
     /// `stream_reuse_last_link_enabled` + cache duration.
     public var reuseLastLink: Bool
@@ -502,10 +543,11 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case desktopOptions
         case preferQuality, bufferingProfile, autoplayNextEpisode, alwaysResume
         case pauseOnLockOrDisplaySleep
         case theaterMode
-        case preferredSubtitleLanguage, preferredAudioLanguage, subtitleStyle
+        case preferredSubtitleLanguage, preferredAudioLanguage, subtitleStyle, assSubtitleStyle
         case secondaryPreferredSubtitleLanguage, secondaryPreferredAudioLanguage
         case cacheSeconds, cacheOnDisk, cacheDirectory, readAheadMB
         case connectionCount, maxConnections, chunkMB
@@ -513,6 +555,7 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
         case bufferEngineEnabled
         case skipSegmentsEnabled, skipIntroEnabled, skipRecap, skipOutro, animeSkipEnabled
         case upNext, preloadNextEpisodeSources, reuseLastLink, lastLinkCacheHours
+        case playerInterface
         case torrent, trackPreferences, videoSizing, playerShortcuts
         case streamAutoPlayTimeoutSeconds, externalPlayerEnabled, embeddedPlayerEnabled, showLoadingOverlay
         case showPreferredSubtitlesOnly, autoPlayStreams
@@ -522,6 +565,7 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
     /// carry only the original keys and must keep loading.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        desktopOptions = (try? c.decode(NuvioPlaybackOptions.self, forKey: .desktopOptions)) ?? NuvioPlaybackOptions()
         videoSizing = (try? c.decode(VideoSizing.self, forKey: .videoSizing)) ?? .fit
         playerShortcuts = (try? c.decode(PlayerShortcuts.self, forKey: .playerShortcuts)) ?? PlayerShortcuts()
         trackPreferences = (try? c.decode(PlaybackTrackPreferences.self, forKey: .trackPreferences)) ?? PlaybackTrackPreferences()
@@ -536,6 +580,7 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
         secondaryPreferredSubtitleLanguage = (try? c.decodeIfPresent(String.self, forKey: .secondaryPreferredSubtitleLanguage)) ?? ""
         secondaryPreferredAudioLanguage = (try? c.decodeIfPresent(String.self, forKey: .secondaryPreferredAudioLanguage)) ?? ""
         subtitleStyle = (try? c.decodeIfPresent(SubtitleStyle.self, forKey: .subtitleStyle)) ?? SubtitleStyle()
+        assSubtitleStyle = try? c.decodeIfPresent(SubtitleStyle.self, forKey: .assSubtitleStyle)
         cacheSeconds = (try? c.decodeIfPresent(Int.self, forKey: .cacheSeconds)) ?? 90
         cacheOnDisk = (try? c.decodeIfPresent(Bool.self, forKey: .cacheOnDisk)) ?? false
         cacheDirectory = (try? c.decodeIfPresent(String.self, forKey: .cacheDirectory)) ?? ""
@@ -553,6 +598,7 @@ public struct PlaybackSettings: Codable, Hashable, Sendable {
         skipOutro = (try? c.decodeIfPresent(Bool.self, forKey: .skipOutro)) ?? true
         animeSkipEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .animeSkipEnabled)) ?? false
         upNext = (try? c.decode(UpNextPreferences.self, forKey: .upNext)) ?? UpNextPreferences()
+        playerInterface = (try? c.decodeIfPresent(PlayerInterfacePreferences.self, forKey: .playerInterface)) ?? PlayerInterfacePreferences()
         preloadNextEpisodeSources = (try? c.decodeIfPresent(Bool.self, forKey: .preloadNextEpisodeSources)) ?? true
         reuseLastLink = (try? c.decodeIfPresent(Bool.self, forKey: .reuseLastLink)) ?? true
         lastLinkCacheHours = (try? c.decodeIfPresent(Int.self, forKey: .lastLinkCacheHours)) ?? 6
@@ -692,6 +738,15 @@ public enum TitleDisplayMode: String, Codable, CaseIterable, Sendable {
 }
 
 public struct AppearanceSettings: Codable, Hashable, Sendable {
+    /// Preserve the earlier Fastio controls and their wire format, independently
+    /// of the Desktop presentation and its profile-specific accent.
+    public var interfaceTheme: InterfaceTheme = .nuvio
+    public var desktopNavigationLayout: DesktopNavigationLayout = .sidebar
+    public var controllerNavigationSounds = true
+    public var controllerInputEnabled = true
+    var nuvio = NuvioPreferences()
+    /// Runtime context only. The active profile is already stored in AppData.
+    var appearanceProfileID: UUID?
     public var dockIcon: DockIconStyle = .standard
     public var customAccentColors: [String]?
     public var themePreset: String       // ThemePreset rawValue
@@ -710,8 +765,10 @@ public struct AppearanceSettings: Codable, Hashable, Sendable {
         navBarGlowEnabled: Bool = true,
         appLanguage: String = "en",
         rememberLastProfile: Bool = true,
-        titleDisplay: TitleDisplayMode = .logo
+        titleDisplay: TitleDisplayMode = .logo,
+        interfaceTheme: InterfaceTheme = .nuvio
     ) {
+        self.interfaceTheme = interfaceTheme
         self.themePreset = themePreset
         self.titleDisplay = titleDisplay
         self.amoledEnabled = amoledEnabled
@@ -723,11 +780,16 @@ public struct AppearanceSettings: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case dockIcon, customAccentColors, themePreset, titleDisplay, amoledEnabled, navBarStyle, navBarGlowEnabled, appLanguage
-        case rememberLastProfile
+        case rememberLastProfile, interfaceTheme, desktopNavigationLayout, controllerNavigationSounds, controllerInputEnabled, nuvio
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        interfaceTheme = (try? c.decode(InterfaceTheme.self, forKey: .interfaceTheme)) ?? .nuvio
+        desktopNavigationLayout = (try? c.decode(DesktopNavigationLayout.self, forKey: .desktopNavigationLayout)) ?? .sidebar
+        controllerNavigationSounds = (try? c.decode(Bool.self, forKey: .controllerNavigationSounds)) ?? true
+        controllerInputEnabled = (try? c.decode(Bool.self, forKey: .controllerInputEnabled)) ?? true
+        nuvio = (try? c.decode(NuvioPreferences.self, forKey: .nuvio)) ?? NuvioPreferences()
         dockIcon = (try? c.decode(DockIconStyle.self, forKey: .dockIcon)) ?? .standard
         customAccentColors = try? c.decode([String].self, forKey: .customAccentColors)
         themePreset = (try? c.decodeIfPresent(String.self, forKey: .themePreset)) ?? "crimson"
@@ -928,13 +990,18 @@ final class PersistenceWriter {
     private init() {}
 
     func schedule(_ document: AppData) {
+        schedule(document, immediately: false)
+    }
+
+    func schedule(_ document: AppData, immediately: Bool) {
         lock.lock()
         pending = document
         scheduled?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.drain() }
-        scheduled = item
+        scheduled = immediately ? nil : item
         lock.unlock()
-        queue.asyncAfter(deadline: .now() + 1.0, execute: item)
+        if immediately { queue.async(execute: item) }
+        else { queue.asyncAfter(deadline: .now() + 1.0, execute: item) }
     }
 
     /// Runs non-document work (per-profile history files) on the same serial
@@ -1005,7 +1072,9 @@ public final class Settings: ObservableObject {
         didSet {
             guard oldValue != activeProfileID else { return }
             AddonActivityCenter.switched(from: oldValue)
+            appearance.appearanceProfileID = activeProfileID
             loadActiveDomainSettings()
+            bindProfileDocuments(deferred: false)
         }
     }
     /// Structural profile data (addons, debrid, last-known playback). Watch
@@ -1017,7 +1086,11 @@ public final class Settings: ObservableObject {
     /// documents and existing call sites source compatible.
     public var appearance: AppearanceSettings {
         get { AppearanceStore.shared.settings }
-        set { AppearanceStore.shared.replace(newValue) }
+        set {
+            var value = newValue
+            value.appearanceProfileID = activeProfileID
+            AppearanceStore.shared.replace(value)
+        }
     }
     /// Last write failure, surfaced in the shell banner (audit B8).
     @Published public private(set) var lastError: String?
@@ -1030,11 +1103,15 @@ public final class Settings: ObservableObject {
     private var saveCancellable: AnyCancellable?
     private var playbackCancellable: AnyCancellable?
     private var appearanceCancellable: AnyCancellable?
+    /// False when the root could neither be read nor safely archived. A
+    /// fallback profile must not claim legacy data or replace that document.
+    let settingsAvailable: Bool
     /// Invalidates a stale background history read when the profile changes.
     private var historyLoadGeneration = 0
     /// True while the active profile's file is being read; live rows are not
     /// authoritative yet, so flushes must leave the file alone.
     private var pendingHistoryLoad = false
+    var launchHistoryReady: Bool { !pendingHistoryLoad }
     /// Captured by one-shot imports. Even switching away and back changes the generation.
     var stremioImportOwner: StremioImportOwner? {
         guard let profile = activeProfile, !pendingHistoryLoad,
@@ -1046,7 +1123,9 @@ public final class Settings: ObservableObject {
     private var pinFailures: [UUID: Int] = [:]
 
     private init() {
-        let loaded = Settings.loadFromDisk()
+        let document = Self.readDocument(at: StoreLocation.settingsFile)
+        settingsAvailable = document != nil
+        let loaded = document ?? AppData()
         var profiles = loaded.profiles
         var perProfile = loaded.perProfile
 
@@ -1090,17 +1169,28 @@ public final class Settings: ObservableObject {
             self.activeProfileID = loadedProfiles.first?.id
         }
         self.perProfile = perProfile
-        AppearanceStore.shared.replace(loaded.appearance)
-        Self.applyAppearance(loaded.appearance)
+        var initialAppearance = loaded.appearance
+        initialAppearance.appearanceProfileID = activeProfileID
+        AppearanceStore.shared.replace(initialAppearance)
+        Self.applyAppearance(initialAppearance)
+        #if canImport(AppKit)
+        Task { @MainActor in AppIconRestoration.shared.prepareForLaunch() }
+        #endif
 
         // Property observers do not fire during init, so seed the playback
         // index and every domain store explicitly.
         for (key, value) in perProfile { playbackByProfile[key] = value.playback }
         loadActiveDomainSettings()
+        // Offscreen fixtures read synchronously immediately after creating Settings.
+        bindProfileDocuments(deferred: StoreLocation.overrideDirectory == nil)
 
         // Migrate embedded/legacy rows to the active profile's file (never
         // overwriting an existing file), then read that file off-main.
-        if let key = self.activeProfileID?.uuidString {
+        if !settingsAvailable {
+            pendingHistoryLoad = true
+            WatchHistory.shared.setSavesSuspended(true)
+            lastError = "Could not read settings. Check folder permissions and reopen fastio."
+        } else if let key = self.activeProfileID?.uuidString {
             bootstrapWatchHistory(activeKey: key, embedded: migratedHistory)
         }
         applyPlayerEnvironment()
@@ -1134,7 +1224,15 @@ public final class Settings: ObservableObject {
             .dropFirst()
             .sink { [weak self] value in
                 Settings.applyAppearance(value)
-                self?.scheduleSave()
+                // The published getter still holds the previous value in willSet.
+                // Persist the value that the user just selected, even if idle.
+                guard let self, self.settingsAvailable else { return }
+                var snapshot = self.documentSnapshot()
+                // An updater can relaunch immediately after an icon change.
+                // Bypass the debounce while keeping the write off the main thread.
+                let changedIcon = snapshot.appearance.dockIcon != value.dockIcon
+                snapshot.appearance = value
+                PersistenceWriter.shared.schedule(snapshot, immediately: changedIcon)
             }
 
         // Crash durability is handled by `WatchHistory.save()` itself: every
@@ -1149,6 +1247,7 @@ public final class Settings: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 PlayerBridge.shared.flushProgress()
+                NuvioResumeSession.terminating()
                 TrackingScrobbleRuntime.shared.terminate()
             }
             self?.flushPersistence()
@@ -1224,11 +1323,30 @@ public final class Settings: ObservableObject {
         PlaybackStore.shared.replace(activePlaybackSettings())
         AddonStore.shared.replace(addonsForActiveProfile())
         DebridStore.shared.replace(activeProfileData.debrid)
-        let migrateLegacy = ProfileLibraryStorage.mayMigrate(to: activeProfileID)
-        LibraryStore.shared.syncProfile(activeProfileID, migrateLegacy: migrateLegacy)
-        CollectionStore.shared.syncProfile(activeProfileID, migrateLegacy: migrateLegacy)
-        LibraryDisplaySettings.shared.syncProfile(activeProfileID, migrateLegacy: migrateLegacy)
-        WatchedStore.shared.syncProfile(activeProfileID, migrateLegacy: migrateLegacy)
+    }
+
+    /// Only launch and a change of identity select files. Editing addons,
+    /// playback or Home must never repeat the legacy ownership check.
+    private func bindProfileDocuments(deferred: Bool) {
+        guard settingsAvailable else { return }
+        let batch = activeProfileID.map { ProfileLibraryBootstrap(profileID: $0, pending: LibraryStore.shared.pending) }
+        LibraryStore.shared.bind(batch)
+        CollectionStore.shared.bind(batch)
+        LibraryDisplaySettings.shared.bind(batch)
+        WatchedStore.shared.bind(batch)
+        guard let batch else { return }
+        if deferred {
+            batch.whenReady { Self.hydrateProfileDocuments($0) }
+        } else {
+            Self.hydrateProfileDocuments(batch)
+        }
+    }
+
+    private static func hydrateProfileDocuments(_ batch: ProfileLibraryBootstrap) {
+        LibraryStore.shared.hydrate(batch)
+        CollectionStore.shared.hydrate(batch)
+        LibraryDisplaySettings.shared.hydrate(batch)
+        WatchedStore.shared.hydrate(batch)
     }
 
     private func addonsForActiveProfile() -> [InstalledAddon] {
@@ -1265,6 +1383,9 @@ public final class Settings: ObservableObject {
         let key = id.uuidString
         IPTVStore.clearCredentials(profile: id)
         profiles.removeAll { $0.id == id }
+        if appearance.nuvio.profiles[id.uuidString] != nil {
+            appearance.nuvio.profiles.removeValue(forKey: id.uuidString)
+        }
         // Remembered per-show audio/subtitle choices and remembered stream
         // sources belong to the profile only.
         // Only a profile that really existed; never another profile's folder.
@@ -1329,16 +1450,15 @@ public final class Settings: ObservableObject {
     /// export. `WatchHistory.save()` already persists every tick; this only
     /// makes sure a pending write targets the active profile's file.
     public func stashActiveWatchHistory() {
-        guard let key = activeProfileID?.uuidString else { return }
-        WatchHistory.shared.fileURL = Settings.historyFile(profileKey: key)
-        guard !pendingHistoryLoad else { return }
+        guard let key = activeProfileID?.uuidString, !pendingHistoryLoad,
+              WatchHistory.shared.fileURL == Settings.historyFile(profileKey: key) else { return }
         writeHistorySnapshot(WatchHistory.shared.entries, profileKey: key)
     }
 
     /// Compatibility wrapper used by Settings (refresh) and backup restore.
     /// Reads off-main; embedded rows from an imported document still win.
     public func restoreActiveWatchHistory() {
-        guard let key = activeProfileID?.uuidString else { return }
+        guard settingsAvailable, let key = activeProfileID?.uuidString else { return }
         let url = Settings.historyFile(profileKey: key)
         historyLoadGeneration += 1
         let generation = historyLoadGeneration
@@ -1361,13 +1481,17 @@ public final class Settings: ObservableObject {
         // Do not expose the previous profile's resume position while this read is pending.
         Self.loadHistory([])
         PersistenceWriter.shared.enqueue {
-            let rows = WatchHistory.read(from: url)
+            let rows = Self.readHistory(at: url)
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       generation == self.historyLoadGeneration,
                       self.activeProfileID?.uuidString == key else { return }
+                guard let rows else {
+                    self.lastError = "Could not read watch history. The existing file is protected."
+                    return
+                }
                 WatchHistory.shared.fileURL = url
-                Self.loadHistory(rows ?? [])
+                Self.loadHistory(rows)
                 WatchHistory.shared.setSavesSuspended(false)
                 self.pendingHistoryLoad = false
             }
@@ -1380,6 +1504,16 @@ public final class Settings: ObservableObject {
         StoreLocation.directory
             .appendingPathComponent("history", isDirectory: true)
             .appendingPathComponent("\(profileKey.lowercased()).json")
+    }
+
+    /// A rescued or absent file can start empty. If it is still present or
+    /// inaccessible, keep saves suspended until an authoritative read succeeds.
+    static func readHistory(at file: URL) -> [WatchHistoryEntry]? {
+        if let rows = WatchHistory.read(from: file) { return rows }
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: file.path)
+            return nil
+        } catch { return ProfileLibraryStorage.isMissing(error) ? [] : nil }
     }
 
     /// One-time launch migration, all on the persistence queue. Embedded rows
@@ -1419,11 +1553,15 @@ public final class Settings: ObservableObject {
                 }
                 Self.renameLegacyHistory(global, to: migratedGlobal)
             }
-            let rows = WatchHistory.read(from: activeURL) ?? []
+            let rows = Self.readHistory(at: activeURL)
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       generation == self.historyLoadGeneration,
                       self.activeProfileID?.uuidString == activeKey else { return }
+                guard let rows else {
+                    self.lastError = "Could not read watch history. The existing file is protected."
+                    return
+                }
                 WatchHistory.shared.fileURL = activeURL
                 Self.loadHistory(rows)
                 WatchHistory.shared.setSavesSuspended(false)
@@ -1518,12 +1656,8 @@ public final class Settings: ObservableObject {
 
     // MARK: Appearance
 
-    /// Writes the appearance block into the frozen Theme statics. Called on
-    /// load and on every mutation, so changes apply live.
     public static func applyAppearance(_ appearance: AppearanceSettings) {
-        let accents = appearance.themePreset == "custom" ? CustomThemeColors.validated(appearance.customAccentColors ?? []) : []
-        Theme.apply(preset: ThemePreset(rawValue: appearance.themePreset) ?? .crimson, accents: accents)
-        Theme.amoledEnabled = appearance.amoledEnabled
+        Theme.apply(appearance)
     }
 
     /// Validates the PIN (if any) and switches profiles on success.
@@ -1774,11 +1908,13 @@ public final class Settings: ObservableObject {
     /// Synchronously writes settings + the active history snapshot. Wired to
     /// `NSApplication.willTerminateNotification` and used by backup export.
     public func flushPersistence() {
+        LibraryStore.shared.flushSaves()
+        guard settingsAvailable else { return }
         // While a profile file is being loaded the live rows still belong to
         // the previous profile; leave the new file untouched.
-        if let key = activeProfileID?.uuidString, !pendingHistoryLoad {
+        if let key = activeProfileID?.uuidString, !pendingHistoryLoad,
+           WatchHistory.shared.fileURL == Settings.historyFile(profileKey: key) {
             let rows = WatchHistory.shared.entries
-            WatchHistory.shared.fileURL = Settings.historyFile(profileKey: key)
             writeHistorySnapshotSync(rows, profileKey: key)
         }
         // Feed the freshest snapshot, then force it out (a pending debounce may
@@ -1788,32 +1924,39 @@ public final class Settings: ObservableObject {
     }
 
     private func scheduleSave() {
+        guard settingsAvailable else { return }
         PersistenceWriter.shared.schedule(documentSnapshot())
+    }
+
+    /// Pulls merge with the latest local playback choices, including edits
+    /// that have not yet reached the debounced settings document.
+    func profileRestoreSnapshot() -> AppData {
+        var stored = perProfile
+        for (key, playback) in playbackByProfile where stored[key]?.playback != playback {
+            stored[key]?.playback = playback
+        }
+        return AppData(profiles: profiles, activeProfileID: activeProfileID, perProfile: stored, appearance: appearance)
     }
 
     /// Builds the persisted document: per-profile history is stripped (rows
     /// live in `history/<uuid>.json`) and the freshest playback value from the
     /// domain store is folded in.
     private func documentSnapshot() -> AppData {
-        var stored: [String: ProfileData] = [:]
-        for (key, value) in perProfile {
-            var data = value
-            data.watchHistory = nil
-            if let playback = playbackByProfile[key] { data.playback = playback }
-            stored[key] = data
+        var snapshot = profileRestoreSnapshot()
+        for (key, value) in snapshot.perProfile where value.watchHistory != nil {
+            snapshot.perProfile[key]?.watchHistory = nil
         }
-        return AppData(
-            profiles: profiles,
-            activeProfileID: activeProfileID,
-            perProfile: stored,
-            appearance: appearance
-        )
+        return snapshot
     }
 
     static func loadFromDisk() -> AppData {
-        guard let raw = try? Data(contentsOf: StoreLocation.settingsFile) else {
-            return AppData()
-        }
+        readDocument(at: StoreLocation.settingsFile) ?? AppData()
+    }
+
+    static func readDocument(at file: URL, read: ProfileLibraryStorage.Reader = { try Data(contentsOf: $0) }) -> AppData? {
+        let raw: Data
+        do { raw = try read(file) }
+        catch { return ProfileLibraryStorage.isMissing(error) ? AppData() : nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
@@ -1821,9 +1964,10 @@ public final class Settings: ObservableObject {
         } catch {
             // Unreadable document: keep it aside rather than clobbering, and
             // start from defaults.
-            let backup = StoreLocation.settingsFile
-                .appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
-            try? FileManager.default.moveItem(at: StoreLocation.settingsFile, to: backup)
+            let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8))"
+            let backup = file.appendingPathExtension("corrupt-\(stamp)")
+            do { try FileManager.default.moveItem(at: file, to: backup) }
+            catch { return nil }
             print("[fastio] settings.json unreadable; moved to \(backup.lastPathComponent)")
             return AppData()
         }

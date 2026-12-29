@@ -2,7 +2,6 @@ import Foundation
 import Combine
 import Darwin
 import AppKit
-import CryptoKit
 
 // MARK: - Playback state
 //
@@ -76,6 +75,7 @@ struct PlaybackIdentity: Equatable, Sendable, Identifiable {
     var sourceCaptions: [AddonCaption] = []
     var scenePreview: ScenePreviewSheet? = nil
     var originalLanguage: String? = nil
+    var displayDetails: NuvioPlaybackDetails? = nil
     /// The `DebridLinkCache` key this playback resolved through, so a mid-play
     /// link refresh stores under the same key (season packs: by episode).
     var debridLinkKey: String? = nil
@@ -112,6 +112,12 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         var providerID: String? = nil
         var nextEpisode: NextEpisodePlan? = nil
         var durationSeconds: Double? = nil
+        /// Details can warm a debrid file before a session exists. This key
+        /// names the exact resolved file even when the addon gave no index.
+        var preparedCacheKey: String? = nil
+        var preparedWarm: PlaybackWarmTarget? = nil
+        /// Up next builds its direct-link key before handing the stream to play.
+        var directLinkDigest: String? = nil
     }
 
     /// Progress is never auto-resumed past this fraction of the runtime; a
@@ -121,6 +127,9 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     @Published private(set) var isRunning = false
     @Published private(set) var state: PlaybackState = .idle
     @Published private(set) var nowPlaying: PlaybackIdentity?
+    /// Captured at session creation. A later switch cannot transfer a
+    /// resume-on-launch prompt to the newly selected profile.
+    var playingProfileID: UUID? { isRunning ? daemonSession?.profileID : nil }
     /// Not @Published: a sample lands every second while a title plays, and
     /// publishing it redrew every view watching the player, the whole app
     /// shell included. Consumers subscribe to `telemetryPublisher` instead.
@@ -141,6 +150,35 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
     private let automaticStartup = AutomaticSourceStartup()
     private var sourceConfirmation: SourcePlaybackConfirmation?
+    private let openingWarm = PlaybackWarmSlot()
+    private var trackPrime: Task<Void, Never>?
+
+    /// A one-shot transfer from Resume or a verified season pack. The key
+    /// identifies the actual file, including the episode and resolver account.
+    struct PreparedLink: Sendable {
+        let resolveKey: String
+        let playbackKey: String
+        let scope: PlaybackSourceAttempt.Scope
+        let generation: UInt64
+        let entry: DebridLinkEntry
+        var byteKeys: ResolvedPlaybackFile.KeySpace = DebridLinkCache.shared.byteKeys
+
+        func matches(resolveKey: String, playbackKey: String, scope: PlaybackSourceAttempt.Scope,
+                     generation: UInt64) -> Bool {
+            self.generation == generation && self.scope == scope && self.resolveKey == resolveKey
+                && self.playbackKey == playbackKey && ResumePlaybackCoordinator.canReuse(entry, for: playbackKey)
+        }
+    }
+    private var preparedLink: PreparedLink?
+
+    /// Only the synchronous play call made by this closure may consume the
+    /// link. A retry or unrelated play can never inherit a previous response.
+    func withPreparedLink(_ link: PreparedLink?, start: () -> Void) {
+        if let link, link.generation != playGeneration || link.scope != .current { return }
+        preparedLink = link
+        defer { preparedLink = nil }
+        start()
+    }
 
     private(set) var playGeneration: UInt64 = 0
     private var resumeRepair: ResumeRepairAttempt?
@@ -158,6 +196,8 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
 
     private var daemonSession: (any PlaybackSessionControlling)?
     private var nextAdvanceGate = NextEpisodeAdvanceGate()
+    /// Consecutive automatic Up next advances ("Are you still watching?").
+    private(set) var stillWatching = StillWatchingStreak()
     private let nextSources = NextEpisodePrefetcher()
     private var nextTask: Task<Void, Never>?
     private let seasonPack: SeasonPackAdvance
@@ -169,20 +209,33 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     @Published var nextPicker: NextEpisodePlan?
     private var nextProfileObserver: AnyCancellable?
     private var activeTimeline: PlaybackTimeline?
-    private var timelineKey: String?
+    private var pendingTimeline: (key: String, timeline: PlaybackTimeline)?
 
     private let sessionHooks: PlaybackTestHooks
+    private let warmPlayer: WarmPlayer?
 
-    init(sessionHooks: PlaybackTestHooks = PlaybackTestHooks(), seasonPack: SeasonPackAdvance? = nil) {
+    init(sessionHooks: PlaybackTestHooks = PlaybackTestHooks(), seasonPack: SeasonPackAdvance? = nil,
+         warmPlayer: WarmPlayer? = nil) {
         self.sessionHooks = sessionHooks
+        self.warmPlayer = warmPlayer ?? (sessionHooks.events == nil ? WarmPlayer.shared : nil)
         self.seasonPack = seasonPack ?? SeasonPackAdvance()
-        nextProfileObserver = Settings.shared.$activeProfileID.removeDuplicates().dropFirst().sink { [weak self] _ in
-            self?.cancelUpNext()
-            if self?.resumeRepair != nil || self?.resumePicker != nil { self?.stop() }
+        nextProfileObserver = PlaybackSourceAttempt.Scope.observeChanges { [weak self] in
+            guard let self else { return }
+            pendingTimeline = nil
+            cancelUpNext()
+            stillWatching.reset()
+            if self.sessionHooks.events == nil {
+                PlaybackWarmer.shared.stopBrowsing()
+                ContinueWatchingPrefetcher.shared.cancel()
+                Task { await SpeculativeResolver.shared.cancelPending() }
+            }
+            if resumeRepair != nil || resumePicker != nil || (state == .launching && resolveTask != nil) { stop() }
         }
     }
 
     var playbackControlSample: PlaybackControlSample? { daemonSession?.playbackControlSample }
+
+    var agentSession: (any PlaybackSessionControlling)? { daemonSession }
 
     /// Test seam: fixture sessions (`PlaybackTestHooks.events`) are driven
     /// with mpv events through the active session.
@@ -208,6 +261,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         episode: Int? = nil,
         videoID: String? = nil,
         originalLanguage: String? = nil,
+        displayDetails: NuvioPlaybackDetails? = nil,
         startFromBeginning: Bool = false,
         resumeOverride: Bool? = nil,
         replacementPosition: Double? = nil,
@@ -218,10 +272,16 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         resumeRepair: ResumeRepairAttempt? = nil,
         onSourceConfirmed: (@MainActor (Stream) -> Void)? = nil
     ) {
+        let previousGeneration = playGeneration
+        let handoff = preparedLink
+        preparedLink = nil
+        let scope = PlaybackSourceAttempt.Scope.current
+        let selectedAttempt = PlaybackSourceAttempt(stream, scope: scope)
         let activityID = videoID ?? (episode == nil && source?.episode == nil ? itemID : nil)
         func configureCaptions(_ identity: inout PlaybackIdentity, for stream: Stream, releaseHints: Bool = true) {
+            identity.displayDetails = displayDetails
             identity.resumeMatchProfile = resumeMatchProfile
-            identity.sourceAttempt = PlaybackSourceAttempt(stream, scope: .current)
+            identity.sourceAttempt = releaseHints ? selectedAttempt : PlaybackSourceAttempt(stream, scope: scope)
             identity.releaseGroup = releaseHints ? EpisodeReleaseGroup(stream: stream, provider: source?.providerID) : nil
             identity.cloudCaptions = releaseHints ? cloudCaptions : nil
             identity.sourceCaptions = releaseHints ? stream.subtitles ?? [] : []
@@ -235,14 +295,51 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             .flatMap { $0.isFileURL ? $0 : nil }
         let torrentSettings = Settings.shared.playback.torrent
         let directTorrent = torrentSettings.enabled ? TorrentSource.identity(stream) : nil
-        if localURL == nil && stream.siloSelection == nil && directTorrent == nil { WarmPlayer.shared.touch() }
-        let generation = beginPlayGeneration()
+        let usesDaemon = localURL == nil && stream.siloSelection == nil && directTorrent == nil
+            && !Settings.shared.playback.externalPlayerEnabled
+            && (stream.behaviorHints?.proxyHeaders?.request?.isEmpty != false || !Settings.shared.playback.embeddedPlayerEnabled)
+        if usesDaemon { warmPlayer?.touch() }
+        // Before the new generation clears Up next: an automatic advance to
+        // exactly this episode extends the streak, anything else starts over.
+        stillWatching.began(StillWatchingStreak.key(itemID: itemID ?? source?.id,
+            season: season ?? source?.season, episode: episode ?? source?.episode))
+        let destination = WatchHistory.key(itemID: itemID ?? source?.id ?? "", season: season ?? source?.season,
+                                           episode: episode ?? source?.episode)
+        // Consume a picker intent once. An automatic retry carries its own
+        // timeline, while an independent replay of the same row starts fresh.
+        let pickerTimeline = pendingTimeline?.key == destination ? pendingTimeline?.timeline : nil
+        pendingTimeline = nil
+        let playTimeline = timeline ?? pickerTimeline ?? makeTimeline(playbackKey: destination)
+        activeTimeline = playTimeline
+        let generation = beginPlayGeneration(keeping: destination)
+        if sessionHooks.events == nil {
+            // TrackAutoSelector will still read the latest selection when it
+            // attaches. Prime its profile file while resolving the source.
+            if let profile = scope.profile, let id = itemID ?? source?.id,
+               (mediaType == .series || source?.type == "series"), Settings.shared.playback.rememberTrackChoices,
+               !Settings.shared.playback.externalPlayerEnabled {
+                let selectedSeason = season ?? source?.season
+                trackPrime = Task {
+                    guard !Task.isCancelled else { return }
+                    _ = await TrackChoiceMemory.shared.remembered(itemID: id, season: selectedSeason, profileID: profile)
+                }
+            }
+            if !usesDaemon || stream.behaviorHints?.proxyHeaders?.request?.isEmpty == false {
+                PlaybackWarmer.shared.stopBrowsing()
+                ContinueWatchingPrefetcher.shared.cancel()
+            } else {
+                PlaybackWarmer.shared.selecting(destination)
+                ContinueWatchingPrefetcher.shared.selecting(destination)
+            }
+            if stream.url != nil || !usesDaemon {
+                Task { await SpeculativeResolver.shared.cancelPending() }
+            }
+        }
         self.resumeRepair = resumeRepair
         if let onSourceConfirmed, let itemID {
             let key = WatchHistory.key(itemID: itemID, season: season, episode: episode)
-            let attempt = PlaybackSourceAttempt(stream, scope: .current)
-            sourceConfirmation = SourcePlaybackConfirmation(generation: generation, playbackKey: key, attempt: attempt) {
-                RejectedPlaybackSources.shared.confirmed(attempt)
+            sourceConfirmation = SourcePlaybackConfirmation(generation: generation, playbackKey: key, attempt: selectedAttempt) {
+                RejectedPlaybackSources.shared.confirmed(selectedAttempt)
                 onSourceConfirmed(stream)
             }
         }
@@ -251,7 +348,6 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             var retry: (() -> Bool)?
             let policy = Settings.shared.streamSelection
             if !plan.alternatives.isEmpty {
-                let scope = PlaybackSourceAttempt.Scope.current
                 retry = { [weak self] in
                     guard let self, isCurrentPlay(generation), PlaybackSourceAttempt.Scope.current == scope,
                           Settings.shared.streamSelection == policy, policy.retriesStartup else { return false }
@@ -262,8 +358,9 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
                     plan.alternatives.removeFirst(index + 1)
                     play(stream: next.stream, title: title, source: next.source, itemID: itemID,
                          mediaType: mediaType, poster: poster, season: season, episode: episode, videoID: videoID,
-                         originalLanguage: originalLanguage, startFromBeginning: startFromBeginning,
-                         resumeOverride: resumeOverride, replacementPosition: replacementPosition, startupFallback: plan, onSourceConfirmed: onSourceConfirmed)
+                         originalLanguage: originalLanguage, displayDetails: displayDetails, startFromBeginning: startFromBeginning,
+                         resumeOverride: resumeOverride, replacementPosition: replacementPosition,
+                         timeline: playTimeline, startupFallback: plan, onSourceConfirmed: onSourceConfirmed)
                     return true
                 }
             }
@@ -274,16 +371,14 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
                 fail("No matching source started within the selected time.")
             }
         }
-        let key = WatchHistory.key(itemID: itemID ?? source?.id ?? "", season: season, episode: episode)
-        if let timeline { activeTimeline = timeline; timelineKey = key }
-        else if timelineKey != key || activeTimeline == nil { _ = beginTimeline(playbackKey: key) }
-        activeTimeline?.record("source selected id=\(SHA256.hash(data: Data((stream.url ?? stream.infoHash ?? "unknown").utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()) size=\(stream.exactSizeBytes ?? 0) quick=\(quickStart != nil)")
+        playTimeline.record("source selected")
         // Local files have one policy regardless of remote-player preferences:
         // in-app decoding, no provider resolution, warming or source upgrade.
         if let localURL {
             var identity = makeIdentity(itemID: itemID, mediaType: mediaType, poster: poster,
                 season: season, episode: episode, title: title, source: source,
                 startFromBeginning: startFromBeginning, resumeOverride: resumeOverride, originalLanguage: originalLanguage, replacementPosition: replacementPosition)
+            identity.displayDetails = displayDetails
             identity.resumeMatchProfile = resumeMatchProfile
             beginPlayback(identity: identity)
             startDaemon(url: localURL.absoluteString, identity: identity, source: nil,
@@ -335,7 +430,11 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             resolveTask = Task {
                 do {
                     guard let conn = MediaServerStore.shared.connections.first(where: { $0.id == selected.connectionID && $0.enabled }),
-                          let token = SourceCredentialVault.read(conn.id.uuidString) else { throw SourceServiceError.authentication }
+                          let token = await Self.readServerToken(conn.id) else { throw SourceServiceError.authentication }
+                    guard isCurrentPlay(generation), !Task.isCancelled else { return }
+                    guard profile == Settings.shared.activeProfileID,
+                          MediaServerStore.shared.connections.contains(where: { $0 == conn && $0.enabled })
+                    else { throw SourceServiceError.authentication }
                     let lease = try await SiloAuthorization.shared.client(conn, token: token).prepare(selected)
                     guard isCurrentPlay(generation), !Task.isCancelled else { lease.stop(); return }
                     guard profile == Settings.shared.activeProfileID,
@@ -369,47 +468,51 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             activeTimeline?.record("link cached / addon URL")
             var resolved = source ?? fallbackSource(stream: stream, url: url)
             resolved?.infoHash = stream.infoHash
-            resolved?.fileIdx = stream.fileIdx
+            resolved?.fileIdx = stream.debridFileIdx
             resolved?.sizeBytes = stream.exactSizeBytes
             var identity = makeIdentity(
                 itemID: itemID, mediaType: mediaType, poster: poster,
                 season: season, episode: episode, title: title,
-                source: resolved, startFromBeginning: startFromBeginning, resumeOverride: resumeOverride, originalLanguage: originalLanguage, replacementPosition: replacementPosition
+                source: resolved, startFromBeginning: startFromBeginning, resumeOverride: resumeOverride,
+                originalLanguage: originalLanguage, replacementPosition: replacementPosition, linkStream: stream
             )
             identity.addonEventID = activityID
             configureCaptions(&identity, for: stream)
-            identity.partyRelease = PartyReleaseHint(hash: stream.infoHash, file: stream.fileIdx, bytes: stream.exactSizeBytes)
-            identity.sizeBytes = stream.exactSizeBytes
+            identity.partyRelease = PartyReleaseHint(hash: stream.infoHash, file: stream.debridFileIdx, bytes: stream.exactSizeBytes)
             if let quickStart, Settings.shared.playback.embeddedPlayerEnabled,
                let pickKey = identity.cacheKey, QuickStart.isLinkStream(stream),
-               let quickURL = quickStart.stream.url?.trimmingCharacters(in: .whitespacesAndNewlines) {
+               quickStart.stream.availability.canStartAutomatically,
+               !RejectedPlaybackSources.shared.excludes(quickStart.stream, scope: scope),
+               let quickURL = QuickStart.linkURL(quickStart.stream), quickURL != url {
                 var quickSource = quickStart.source ?? fallbackSource(stream: quickStart.stream, url: quickURL)
                 quickSource?.infoHash = quickStart.stream.infoHash
-                quickSource?.fileIdx = quickStart.stream.fileIdx
+                quickSource?.fileIdx = quickStart.stream.debridFileIdx
                 quickSource?.sizeBytes = quickStart.stream.exactSizeBytes
                 var quickIdentity = makeIdentity(
                     itemID: itemID, mediaType: mediaType, poster: poster,
                     season: season, episode: episode, title: title,
-                    source: quickSource, startFromBeginning: startFromBeginning, resumeOverride: resumeOverride, originalLanguage: originalLanguage, replacementPosition: replacementPosition
+                    source: quickSource, startFromBeginning: startFromBeginning, resumeOverride: resumeOverride,
+                    originalLanguage: originalLanguage, replacementPosition: identity.resumeSeconds, linkStream: quickStart.stream
                 )
                 quickIdentity.addonEventID = activityID
                 configureCaptions(&quickIdentity, for: quickStart.stream, releaseHints: false)
                 quickIdentity.partyRelease = nil // The automatic upgrade can change the cut during playback.
-                quickIdentity.sizeBytes = quickStart.stream.exactSizeBytes
                 if let quickKey = quickIdentity.cacheKey, quickKey != pickKey {
                     activeTimeline?.record("quick start; upgrade to \(stream.quality ?? "pick")")
+                    let torboxKey = torboxAPIKey()
+                    let quality = stream.quality
                     let upgrade = UpgradeTarget(url: url, cacheKey: pickKey,
-                                                sizeBytes: stream.exactSizeBytes, sourceAttempt: identity.sourceAttempt,
+                                                sizeBytes: identity.sizeBytes, sourceAttempt: identity.sourceAttempt,
                                                 scenePreview: identity.scenePreview,
-                                                label: stream.quality == "2160p" ? "4K" : (stream.quality ?? "your pick"),
+                                                label: quality == "2160p" ? "4K" : (quality ?? "your pick"),
                                                 resolveKey: UpgradeTarget.resolveKey(for: stream, season: identity.season,
                                                                                      episode: identity.episode,
-                                                                                     torboxKey: torboxAPIKey()))
+                                                                                     torboxKey: torboxKey))
                     beginPlayback(identity: quickIdentity)
                     startDaemon(
                         url: quickURL, identity: quickIdentity, source: quickSource,
                         torrentID: nil, fileID: nil,
-                        torboxKey: torboxAPIKey(), originProxy: originProxy(),
+                        torboxKey: torboxKey, originProxy: originProxy(),
                         sourceHint: colorHint(for: quickStart.stream), upgrade: upgrade
                     )
                     return
@@ -424,7 +527,11 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             )
             return
         }
-        if let hash = stream.infoHash?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
+        if let selection = stream.debridSelection(season: season ?? source?.season, episode: episode ?? source?.episode) {
+            var preview = source
+            preview?.infoHash = selection.hash
+            preview?.fileIdx = selection.fileIdx
+            preview?.sizeBytes = selection.sizeBytes
             var identity = makeIdentity(
                 itemID: itemID, mediaType: mediaType, poster: poster,
                 season: season, episode: episode, title: title,
@@ -432,19 +539,26 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             )
             identity.addonEventID = activityID
             configureCaptions(&identity, for: stream)
-            identity.partyRelease = PartyReleaseHint(hash: stream.infoHash, file: stream.fileIdx, bytes: stream.exactSizeBytes)
-            identity.sizeBytes = stream.exactSizeBytes
-            identity.cacheKey = NvpDaemonClient.cacheKey(hash: hash, fileIdx: stream.debridFileIdx, size: stream.exactSizeBytes)
+            identity.partyRelease = PartyReleaseHint(hash: selection.hash, file: selection.fileIdx, bytes: selection.sizeBytes)
+            identity.sizeBytes = selection.sizeBytes
+            // Until the provider confirms the file, an unindexed season pack
+            // has no byte identity. Never publish a provisional hash/-/-.
+            identity.cacheKey = nil
             beginPlayback(identity: identity)
             resolveTorrent(
-                hash: hash, title: title, identity: identity, previewSource: source,
-                fileIdx: stream.debridFileIdx, filename: stream.behaviorHints?.filename,
+                selection: selection, title: title, identity: identity, previewSource: preview,
                 torboxKey: torboxAPIKey(), originProxy: originProxy(),
-                sourceHint: colorHint(for: stream), generation: generation
+                sourceHint: colorHint(for: stream), generation: generation,
+                handoff: handoff, previousGeneration: previousGeneration
             )
             return
         }
         fail("This stream has neither a playable URL nor a torrent hash.")
+    }
+
+    nonisolated private static func readServerToken(_ id: UUID) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        return SourceCredentialVault.read(id.uuidString)
     }
 
     /// Warm a link the user is likely to play: nvp walks its redirect once,
@@ -461,43 +575,58 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         startFromBeginning: Bool = false
     ) {
         let scope = PlaybackSourceAttempt.Scope.current
-        guard !RejectedPlaybackSources.shared.excludes(stream, scope: scope),
+        guard stream.availability.canStartAutomatically, !RejectedPlaybackSources.shared.excludes(stream, scope: scope),
               !isRunning, !Settings.shared.playback.externalPlayerEnabled,
               !(Settings.shared.playback.torrent.enabled && TorrentSource.identity(stream) != nil),
-              (stream.behaviorHints?.proxyHeaders?.request ?? [:]).isEmpty,
-              let url = stream.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !url.isEmpty, URL(string: url) != nil else { return }
+              let url = QuickStart.linkURL(stream) else {
+            PlaybackWarmer.shared.submit(nil)
+            return
+        }
+        if var prepared = source?.preparedWarm {
+            let row = WatchHistory.key(itemID: itemID ?? source?.id ?? "", season: season ?? source?.season,
+                                       episode: episode ?? source?.episode)
+            guard prepared.scope == scope, prepared.playbackKey == row, prepared.url == url,
+                  prepared.key == source?.preparedCacheKey, nowPlaying?.cacheKey != prepared.key else {
+                PlaybackWarmer.shared.submit(nil)
+                return
+            }
+            if startFromBeginning { prepared.at = 0 }
+            PlaybackWarmer.shared.submit(prepared)
+            return
+        }
         var resolved = source ?? fallbackSource(stream: stream, url: url)
         resolved?.infoHash = stream.infoHash
-        resolved?.fileIdx = stream.fileIdx
+        resolved?.fileIdx = stream.debridFileIdx
         resolved?.sizeBytes = stream.exactSizeBytes
         let identity = makeIdentity(
             itemID: itemID, mediaType: mediaType, poster: nil,
             season: season, episode: episode, title: "",
             source: resolved, startFromBeginning: startFromBeginning,
-            resumeOverride: startFromBeginning ? nil : true
+            resumeOverride: startFromBeginning ? nil : true, linkStream: stream
         )
-        guard let key = identity.cacheKey, nowPlaying?.cacheKey != key else { return }
-        let at = identity.resumeSeconds
-        let duration = identity.durationSeconds
-        let size = stream.exactSizeBytes
-        Task {
-            let daemon = NvpDaemonClient.shared
-            guard await daemon.isAvailable(), PlaybackSourceAttempt.Scope.current == scope,
-                  !RejectedPlaybackSources.shared.excludes(stream, scope: scope) else { return }
-            await daemon.warm(key: key, url: url, at: at, durationSeconds: duration, sizeBytes: size)
+        guard let key = identity.cacheKey, nowPlaying?.cacheKey != key else {
+            PlaybackWarmer.shared.submit(nil)
+            return
         }
+        PlaybackWarmer.shared.submit(.init(kind: .details, scope: scope, key: key, url: url,
+            at: identity.resumeSeconds, durationSeconds: identity.durationSeconds, sizeBytes: identity.sizeBytes,
+            playbackKey: identity.key))
     }
 
-    private func cancelUpNext() {
+    private func cancelUpNext(keeping playbackKey: String? = nil) {
         continuingFromEOF = false
         nextTask?.cancel()
         nextTask = nil
+        if sessionHooks.events == nil, let choice = seasonPack.choice,
+           choice.plan.playbackKey != playbackKey, let key = seasonPack.issuedWarmKey {
+            let cutoff = ContinuousClock.now
+            Task { await NvpDaemonClient.shared.discardNext(key: key, issuedBefore: cutoff) }
+        }
         seasonPack.reset()
         if nextEpisodeReason != nil { nextEpisodeReason = nil }
-        nextSources.reset()
+        nextSources.reset(keeping: playbackKey)
         nextAdvanceGate = NextEpisodeAdvanceGate()
-        nextPicker = nil
+        if nextPicker != nil { nextPicker = nil }
     }
 
     /// A clicked Next still resolving survives the natural end that follows.
@@ -507,8 +636,10 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         if nextTask != nil { continuingFromEOF = true }
     }
 
-    private func playNextEpisode(identity: PlaybackIdentity, generation: UInt64) {
+    private func playNextEpisode(identity: PlaybackIdentity, generation: UInt64, automatic: Bool) {
         guard let plan = identity.nextEpisode, nextAdvanceGate.allow(plan, now: Date()) else { return }
+        stillWatching.advancing(to: StillWatchingStreak.key(itemID: plan.itemID, season: plan.season,
+                                                            episode: plan.episode), automatic: automatic)
         let scope = PlaybackSourceAttempt.Scope.current
         if let local = DownloadManager.shared.playableDownload(itemID: plan.itemID, mediaType: plan.mediaType,
                                                                season: plan.season, episode: plan.episode) {
@@ -519,7 +650,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             return
         }
         nextTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, isCurrentPlay(generation), scope == .current else { return }
             // Season pack first: the next file of the torrent already playing.
             if let choice = await seasonPack.awaitChoice(for: plan, scope: scope) {
                 guard !Task.isCancelled, isCurrentPlay(generation), PlaybackSourceAttempt.Scope.current == scope else { return }
@@ -528,12 +659,13 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
                     return
                 }
             }
-            await playNextDiscoveredSource(plan, prior: identity.releaseGroup, generation: generation, scope: scope)
+            await playNextDiscoveredSource(plan, prior: identity.releaseGroup, generation: generation, scope: scope,
+                                           originalLanguage: identity.originalLanguage)
         }
     }
 
     private func playNextDiscoveredSource(_ plan: NextEpisodePlan, prior: EpisodeReleaseGroup?, generation: UInt64,
-                                          scope: PlaybackSourceAttempt.Scope) async {
+                                          scope: PlaybackSourceAttempt.Scope, originalLanguage: String? = nil) async {
         guard !Task.isCancelled, isCurrentPlay(generation), PlaybackSourceAttempt.Scope.current == scope else { return }
         let choice = await nextSources.choice(plan, prior: prior)
         guard !Task.isCancelled, isCurrentPlay(generation), PlaybackSourceAttempt.Scope.current == scope else { return }
@@ -542,20 +674,25 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             if nextPicker != plan { nextPicker = plan }
             return
         }
-        var source = PlaybackSource(addonBase: row.addonBase, type: plan.mediaType, id: plan.itemID,
-            season: plan.season, episode: plan.episode, matchToken: nil, matchName: row.stream.name,
-            infoHash: row.stream.infoHash, fileIdx: row.stream.debridFileIdx, sizeBytes: row.stream.exactSizeBytes)
-        source.originalVideoID = plan.videoID
-        source.providerID = row.providerID
-        source.nextEpisode = plan.following
+        var source = Self.nextSource(row, plan: plan)
+        source.nextEpisode = plan.followingForPlayback(profileID: scope.profile)
         let video = plan.video
         let item = plan.item
         play(stream: row.stream, title: plan.title, source: source, itemID: plan.itemID, mediaType: .series,
              poster: plan.poster, season: plan.season, episode: plan.episode, videoID: plan.videoID,
-             startFromBeginning: true, onSourceConfirmed: { _ in
+             originalLanguage: originalLanguage, startFromBeginning: true, onSourceConfirmed: { _ in
                  guard let profile = scope.profile, PlaybackSourceAttempt.Scope.current == scope else { return }
                  Task { await StreamSourceMemory.shared.remember(row, item: item, video: video, profileID: profile) }
              })
+    }
+
+    nonisolated static func nextSource(_ row: ScoredStream, plan: NextEpisodePlan) -> PlaybackSource {
+        PlaybackSource(addonBase: row.addonBase, type: plan.mediaType, id: plan.itemID,
+            season: plan.season, episode: plan.episode, matchToken: nil, matchName: row.stream.name,
+            infoHash: row.stream.infoHash, fileIdx: row.stream.debridFileIdx, sizeBytes: row.stream.exactSizeBytes,
+            originalVideoID: plan.videoID, providerID: row.providerID,
+            durationSeconds: plan.video.runtime.flatMap { $0 > 0 ? Double($0) * 60 : nil },
+            directLinkDigest: ResolvedPlaybackFile.linkDigest(row.stream))
     }
 
     /// Plays the pack file through the ordinary torrent path: its link is in
@@ -569,23 +706,42 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         let stream = pack.stream(for: file, bingeGroup: prior?.name)
         // Peer-to-peer mode would stream the hash itself instead of the pack file.
         guard !(Settings.shared.playback.torrent.enabled && TorrentSource.identity(stream) != nil) else { return false }
+        var link: DebridLinkEntry
         do {
-            _ = try await seasonPack.link(for: choice)
+            let key = pack.linkKey(for: plan)
+            let prepared = await SpeculativeResolver.shared.preparedLink(for: key, playbackKey: plan.playbackKey)
+            guard !Task.isCancelled, isCurrentPlay(generation), PlaybackSourceAttempt.Scope.current == scope,
+                  seasonPack.ready(for: plan, scope: scope) != nil else { return false }
+            if let prepared, prepared.torrentID == pack.torrentID, prepared.fileID == file.id,
+               ResumePlaybackCoordinator.canReuse(prepared, for: plan.playbackKey) {
+                link = prepared
+            } else {
+                link = try await seasonPack.link(for: choice)
+            }
         } catch {
             return false
         }
         guard !Task.isCancelled, isCurrentPlay(generation), PlaybackSourceAttempt.Scope.current == scope,
               seasonPack.ready(for: plan, scope: scope) != nil else { return false }
+        // The verified pack and provider file prove the episode even for
+        // older links written before the cache included a playback key.
+        if link.playbackKey == nil { link.playbackKey = plan.playbackKey }
+        if link.sizeBytes == nil { link.sizeBytes = file.sizeBytes }
         var source = PlaybackSource(addonBase: nil, type: plan.mediaType, id: plan.itemID,
             season: plan.season, episode: plan.episode, matchToken: nil, matchName: file.name,
             infoHash: pack.hash, fileIdx: nil, sizeBytes: stream.exactSizeBytes)
         source.originalVideoID = plan.videoID
         source.providerID = prior?.provider
-        source.nextEpisode = plan.following
+        source.durationSeconds = plan.video.runtime.flatMap { $0 > 0 ? Double($0) * 60 : nil }
+        source.nextEpisode = plan.followingForPlayback(profileID: scope.profile)
         activeTimeline?.record("season pack next")
-        play(stream: stream, title: plan.title, source: source, itemID: plan.itemID, mediaType: .series,
-             poster: plan.poster, season: plan.season, episode: plan.episode, videoID: plan.videoID,
-             originalLanguage: originalLanguage, startFromBeginning: true)
+        let prepared = PreparedLink(resolveKey: pack.linkKey(for: plan), playbackKey: plan.playbackKey,
+                                    scope: scope, generation: generation, entry: link, byteKeys: seasonPack.byteKeys)
+        withPreparedLink(prepared) {
+            play(stream: stream, title: plan.title, source: source, itemID: plan.itemID, mediaType: .series,
+                 poster: plan.poster, season: plan.season, episode: plan.episode, videoID: plan.videoID,
+                 originalLanguage: originalLanguage, startFromBeginning: true)
+        }
         // After `play`: its new generation resets the advance state. A play
         // that already failed synchronously had its chance at the fallback;
         // arming now would hand this plan to some later failure.
@@ -594,18 +750,26 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     func stop() {
-        resumePicker = nil
+        pendingTimeline = nil
+        stopPreparation()
+        if sessionHooks.events == nil, isRunning {
+            PlaybackWarmer.shared.stopBrowsing()
+            ContinueWatchingPrefetcher.shared.cancel()
+            Task { await SpeculativeResolver.shared.cancelPending() }
+        }
+        if resumePicker != nil { resumePicker = nil }
         resumeRepair = nil
         resumeRefreshInFlight = false
         cancelUpNext()
+        stillWatching.reset()
         automaticStartup.cancel()
         playGeneration &+= 1
         resolveTask?.cancel()
         resolveTask = nil
         daemonSession?.stop()
         daemonSession = nil
-        failedIdentity = nil
-        engine.stop(reason: "stop requested")
+        if failedIdentity != nil { failedIdentity = nil }
+        if sessionHooks.events == nil { engine.stop(reason: "stop requested") }
         apply(state: .idle)
     }
 
@@ -615,11 +779,12 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         daemonSession?.flushProgress()
     }
 
-    private func beginPlayGeneration() -> UInt64 {
-        resumePicker = nil
+    private func beginPlayGeneration(keeping playbackKey: String? = nil) -> UInt64 {
+        stopPreparation()
+        if resumePicker != nil { resumePicker = nil }
         resumeRepair = nil
         resumeRefreshInFlight = false
-        cancelUpNext()
+        cancelUpNext(keeping: playbackKey)
         sourceConfirmation = nil
         automaticStartup.cancel()
         closeTorrent()
@@ -631,12 +796,18 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         resolveTask = nil
         daemonSession?.stopForReplacement()
         daemonSession = nil
-        failedIdentity = nil
+        if failedIdentity != nil { failedIdentity = nil }
         return playGeneration
     }
 
     private func isCurrentPlay(_ generation: UInt64) -> Bool {
         generation == playGeneration
+    }
+
+    private func stopPreparation() {
+        openingWarm.cancel()
+        trackPrime?.cancel()
+        trackPrime = nil
     }
 
     private func beginPlayback(identity: PlaybackIdentity) {
@@ -645,7 +816,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private func fail(_ message: String) {
-        engine.stop(reason: "failed: \(message)")
+        if sessionHooks.events == nil { engine.stop(reason: "failed: \(message)") }
         log("playback failed: \(message)")
         failedIdentity = nowPlaying
         telemetry = nil
@@ -696,14 +867,16 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private func apply(state newState: PlaybackState) {
+        if !newState.isActive || newState == .playing { stopPreparation() }
         if newState == .playing { resumeRepair = nil; resumeRefreshInFlight = false; seasonPack.clearFallback() }
         // A pack file that fails to start hands over to discovery once.
         if case .failed = newState, let fallback = seasonPack.takeFallback(scope: .current) {
             let generation = playGeneration
+            let originalLanguage = nowPlaying?.originalLanguage
             nextTask?.cancel()
             nextTask = Task { [weak self] in
                 await self?.playNextDiscoveredSource(fallback.plan, prior: fallback.prior, generation: generation,
-                                                     scope: fallback.scope)
+                                                     scope: fallback.scope, originalLanguage: originalLanguage)
             }
             return
         }
@@ -714,7 +887,16 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         if case .failed = newState, automaticStartup.failed() { return }
         if newState == .playing { automaticStartup.started() }
         if !newState.isActive {
-            if newState != .idle || !continuingFromEOF { cancelUpNext() }
+            // A finish that hands over to the next episode keeps the streak;
+            // any other end breaks the chain.
+            if newState != .idle || !continuingFromEOF {
+                cancelUpNext()
+                stillWatching.reset()
+                if sessionHooks.events == nil, isRunning {
+                    PlaybackWarmer.shared.stopBrowsing()
+                    ContinueWatchingPrefetcher.shared.cancel()
+                }
+            }
             automaticStartup.cancel()
             sourceConfirmation = nil
         }
@@ -728,10 +910,10 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             siloLease?.stop()
             siloLease = nil
             SubtitleSyncController.shared.detach()
-            isRunning = false
-            telemetry = nil
+            if isRunning { isRunning = false }
+            if telemetry != nil { telemetry = nil }
             if case .failed = newState { failedIdentity = nowPlaying }
-            nowPlaying = nil
+            if nowPlaying != nil { nowPlaying = nil }
         }
     }
 
@@ -761,7 +943,8 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         title: String,
         source: PlaybackSource?,
         startFromBeginning: Bool,
-        resumeOverride: Bool?, originalLanguage: String? = nil, replacementPosition: Double? = nil
+        resumeOverride: Bool?, originalLanguage: String? = nil, replacementPosition: Double? = nil,
+        linkStream: Stream? = nil
     ) -> PlaybackIdentity {
         let trimmedItemID = itemID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedItemID = (trimmedItemID?.isEmpty == false ? trimmedItemID : nil)
@@ -781,18 +964,14 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             startFromBeginning: startFromBeginning,
             resumeOverride: resumeOverride
         )
-        var cacheKey = NvpDaemonClient.cacheKey(
-            hash: source?.infoHash,
-            fileIdx: source?.fileIdx,
-            size: source?.sizeBytes
-        )
-        if cacheKey.isEmpty {
-            let fileIdentity = [resolvedItemID, source?.addonBase ?? "", source?.matchName ?? "",
-                source?.matchToken ?? "", source?.fileIdx.map(String.init) ?? "-",
-                source?.sizeBytes.map(String.init) ?? "-"].joined(separator: "|")
-            let digest = SHA256.hash(data: Data(fileIdentity.utf8)).map { String(format: "%02x", $0) }.joined()
-            cacheKey = NvpDaemonClient.cacheKey(hash: digest, fileIdx: source?.fileIdx, size: source?.sizeBytes)
-        }
+        // Only direct links have a file identity before resolution. Local,
+        // peer and leased transports bypass nvp's speculative byte cache.
+        let cacheKey = linkStream.map {
+            Self.byteCacheKey(itemID: resolvedItemID, season: resolvedSeason, episode: resolvedEpisode,
+                              source: source, linkStream: $0)
+        } ?? ""
+        let prepared = source?.preparedWarm
+        let sizeBytes = prepared?.key == cacheKey ? prepared?.sizeBytes : (linkStream?.exactSizeBytes ?? source?.sizeBytes)
         return PlaybackIdentity(
             itemID: resolvedItemID,
             mediaType: resolvedType,
@@ -803,12 +982,28 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             resumeSeconds: resume,
             cacheKey: cacheKey.isEmpty ? nil : cacheKey,
             nextEpisode: source?.nextEpisode,
-            sizeBytes: source?.sizeBytes,
+            sizeBytes: sizeBytes,
             durationSeconds: source?.durationSeconds, originalLanguage: originalLanguage
         )
     }
 
-    private func resumeSeconds(
+    /// Direct-link warms must agree with makeIdentity. An opaque show URL
+    /// or an unindexed pack must never give every episode the same key.
+    static func byteCacheKey(itemID: String, season: Int?, episode: Int?, source: PlaybackSource?,
+                             linkStream: Stream? = nil) -> String {
+        let playbackKey = WatchHistory.key(itemID: itemID, season: season, episode: episode)
+        if let prepared = source?.preparedWarm, prepared.scope == .current,
+           prepared.playbackKey == playbackKey, prepared.key == source?.preparedCacheKey,
+           linkStream.map({ QuickStart.linkURL($0) == prepared.url }) != false {
+            return prepared.key
+        }
+        let link = linkStream.flatMap(ResolvedPlaybackFile.linkDigest) ?? source?.directLinkDigest
+        return ResolvedPlaybackFile.direct(scope: .current, playbackKey: playbackKey,
+            hash: linkStream?.infoHash ?? source?.infoHash, fileIdx: linkStream?.debridFileIdx ?? source?.fileIdx,
+            sizeBytes: linkStream?.exactSizeBytes ?? source?.sizeBytes, linkDigest: link)?.cacheKey ?? ""
+    }
+
+    func resumeSeconds(
         itemID: String,
         season: Int?,
         episode: Int?,
@@ -832,47 +1027,46 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private func resolveTorrent(
-        hash: String,
+        selection: ResolvedPlaybackFile.Selection,
         title: String,
         identity: PlaybackIdentity,
         previewSource: PlaybackSource?,
-        fileIdx: Int?,
-        filename: String? = nil,
         torboxKey: String,
         originProxy: String?,
         sourceHint: String?,
-        generation: UInt64
+        generation: UInt64,
+        handoff: PreparedLink?,
+        previousGeneration: UInt64
     ) {
+        let hash = selection.hash
         guard let provider = Settings.shared.makeDebridProvider() else {
             fail("Torrent \(hash) has no playable URL and no debrid provider is configured.")
             return
         }
         log("resolving torrent \(hash) via \(provider.displayName)")
-        let cacheKey = DebridResolveKey.make(
-            hash: hash,
-            fileIdx: fileIdx,
-            season: identity.season,
-            episode: identity.episode, account: (provider as? TorBoxClient)?.cacheAccount
-        )
+        let cacheKey = selection.resolveKey(account: (provider as? TorBoxClient)?.cacheAccount)
         let scope = PlaybackSourceAttempt.Scope.current
         let isEpisode = identity.season != nil && identity.episode != nil
+        if let handoff, handoff.matches(resolveKey: cacheKey, playbackKey: identity.key, scope: scope,
+                                         generation: previousGeneration), isCurrentPlay(generation) {
+            activeTimeline?.record("resolved link handoff")
+            startResolved(entry: handoff.entry, identity: identity, previewSource: previewSource,
+                          torboxKey: torboxKey, originProxy: originProxy, sourceHint: sourceHint,
+                          selection: selection, linkKey: cacheKey, byteKeys: handoff.byteKeys)
+            return
+        }
         resolveTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, isCurrentPlay(generation), !Task.isCancelled, scope == .current else { return }
             do {
                 self.activeTimeline?.record("resolve begin")
-                await SpeculativeResolver.shared.finishPreparation(for: cacheKey)
+                let cached = await SpeculativeResolver.shared.cachedOrPrepared(for: cacheKey, playbackKey: identity.key)
                 guard self.isCurrentPlay(generation), !Task.isCancelled, PlaybackSourceAttempt.Scope.current == scope else { return }
-                let cached = await DebridLinkCache.shared.entry(for: cacheKey, playbackKey: identity.key)
-                guard self.isCurrentPlay(generation), !Task.isCancelled, PlaybackSourceAttempt.Scope.current == scope else { return }
-                if let entry = cached,
-                   let url = URL(string: entry.url),
-                   Date().timeIntervalSince(entry.mintedAt) < DebridLinkCache.linkLifetime {
+                if let entry = cached, ResumePlaybackCoordinator.canReuse(entry, for: identity.key) {
                     self.activeTimeline?.record("link cached")
                     self.startResolved(
-                        url: url.absoluteString, identity: identity, previewSource: previewSource,
-                        torrentID: entry.torrentID, fileID: entry.fileID,
+                        entry: entry, identity: identity, previewSource: previewSource,
                         torboxKey: torboxKey, originProxy: originProxy,
-                        sourceHint: sourceHint, hash: hash, linkKey: cacheKey, sizeBytes: entry.sizeBytes
+                        sourceHint: sourceHint, selection: selection, linkKey: cacheKey
                     )
                     return
                 }
@@ -905,11 +1099,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
                     torrentID = torrent.id
                     // An episode never falls back to "largest file": in a season
                     // pack that is some other episode.
-                    guard let file = await DebridFilePicker.resolve(
-                        files: torrent.files, fileIdx: fileIdx,
-                        season: identity.season, episode: identity.episode,
-                        sizeBytes: identity.sizeBytes, filename: filename
-                    ) else {
+                    guard let file = await selection.pick(in: torrent.files) else {
                         throw DebridError.unexpectedShape("torrent has no matching video file")
                     }
                     fileID = file.id
@@ -923,20 +1113,15 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
                 let resolved = try await provider.requestDownloadURL(torrentID: torrentID, fileID: fileID)
                 guard self.isCurrentPlay(generation), !Task.isCancelled, PlaybackSourceAttempt.Scope.current == scope else { return }
                 self.activeTimeline?.record("link requestdl")
-                await DebridLinkCache.shared.store(
-                    DebridLinkEntry(
-                        torrentID: torrentID, fileID: fileID,
-                        url: resolved.absoluteString, mintedAt: Date(),
-                        playbackKey: identity.key, sizeBytes: fileSize
-                    ),
-                    for: cacheKey
-                )
-                guard self.isCurrentPlay(generation), !Task.isCancelled, PlaybackSourceAttempt.Scope.current == scope else { return }
+                let entry = DebridLinkEntry(torrentID: torrentID, fileID: fileID,
+                    url: resolved.absoluteString, mintedAt: Date(), playbackKey: identity.key, sizeBytes: fileSize)
+                // Publish before opening. Encoding and disk I/O run independently.
+                await DebridLinkCache.shared.store(entry, for: cacheKey)
+                guard self.isCurrentPlay(generation), !Task.isCancelled, scope == .current else { return }
                 self.startResolved(
-                    url: resolved.absoluteString, identity: identity, previewSource: previewSource,
-                    torrentID: torrentID, fileID: fileID,
+                    entry: entry, identity: identity, previewSource: previewSource,
                     torboxKey: torboxKey, originProxy: originProxy,
-                    sourceHint: sourceHint, hash: hash, linkKey: cacheKey, packFiles: packFiles, sizeBytes: fileSize
+                    sourceHint: sourceHint, selection: selection, linkKey: cacheKey, packFiles: packFiles
                 )
             } catch {
                 guard self.isCurrentPlay(generation), !Task.isCancelled, PlaybackSourceAttempt.Scope.current == scope else { return }
@@ -946,51 +1131,66 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private func startResolved(
-        url: String,
+        entry: DebridLinkEntry,
         identity: PlaybackIdentity,
         previewSource: PlaybackSource?,
-        torrentID: String,
-        fileID: Int?,
         torboxKey: String,
         originProxy: String?,
         sourceHint: String?,
-        hash: String,
+        selection: ResolvedPlaybackFile.Selection,
         linkKey: String,
         packFiles: [DebridFile]? = nil,
-        sizeBytes: Int64? = nil
+        byteKeys: ResolvedPlaybackFile.KeySpace = DebridLinkCache.shared.byteKeys
     ) {
+        guard let url = QuickStart.linkURL(Stream(url: entry.url)) else {
+            fail("The stream link is invalid.")
+            return
+        }
         if Settings.shared.playback.externalPlayerEnabled, let link = URL(string: url) {
             ExternalPlayerLauncher.shared.open(link)
             apply(state: .idle)
             return
         }
         var identity = identity
+        let scope = identity.sourceAttempt?.scope ?? .current
+        guard scope == .current else { return }
+        let file = ResolvedPlaybackFile.provider(selection, scope: scope, playbackKey: identity.key,
+            torrentID: entry.torrentID, fileID: entry.fileID, providerSize: entry.sizeBytes,
+            entryPlaybackKey: entry.playbackKey, keys: byteKeys)
+        // A legacy link without file proof may still be opened explicitly,
+        // but must never adopt another episode's prepared torrent key.
+        let bytes = file ?? ResolvedPlaybackFile.direct(scope: scope, playbackKey: identity.key,
+            hash: selection.hash, fileIdx: selection.fileIdx, sizeBytes: entry.sizeBytes ?? selection.sizeBytes,
+            linkDigest: ResolvedPlaybackFile.linkDigest(Stream(url: url)))
         identity.debridLinkKey = linkKey
-        identity.debridFileBytes = sizeBytes.flatMap { $0 > 0 ? $0 : nil }
-        if let fileID, identity.season != nil, identity.episode != nil {
-            // `hash/-/-` would be one nvp cache entry for every episode of a
-            // pack. Name the resolved file instead (exact size, else digest).
-            if SeasonPackKeys.isFileAgnostic(identity.cacheKey) {
-                identity.cacheKey = SeasonPackKeys.byteCacheKey(hash: hash, torrentID: torrentID, fileID: fileID,
-                    sizeBytes: sizeBytes, account: DebridResolveKey.account(torboxKey))
-                if identity.sizeBytes == nil, let sizeBytes, sizeBytes > 0 { identity.sizeBytes = sizeBytes }
-                if nowPlaying?.cacheKey != identity.cacheKey || nowPlaying?.sizeBytes != identity.sizeBytes {
-                    nowPlaying = identity
-                }
-            }
-            seasonPack.prepare(identity: identity, hash: hash, torrentID: torrentID, fileID: fileID,
-                               files: packFiles, scope: .current)
+        identity.debridFileBytes = entry.sizeBytes.flatMap { $0 > 0 ? $0 : nil }
+        identity.cacheKey = bytes?.cacheKey
+        identity.sizeBytes = bytes?.sizeBytes
+        if nowPlaying != identity { nowPlaying = identity }
+        if let fileID = entry.fileID, identity.season != nil, identity.episode != nil {
+            seasonPack.prepare(identity: identity, hash: selection.hash, torrentID: entry.torrentID,
+                               fileID: fileID, files: packFiles, scope: scope)
         }
         startDaemon(
             url: url,
             identity: identity,
             source: Settings.shared.playback.embeddedPlayerEnabled ? previewSource : nil,
-            torrentID: torrentID,
-            fileID: fileID,
+            torrentID: entry.torrentID,
+            fileID: entry.fileID,
             torboxKey: torboxKey,
             originProxy: originProxy,
             sourceHint: sourceHint
         )
+    }
+
+    nonisolated static func openingTarget(identity: PlaybackIdentity, url: URL,
+                                          scope: PlaybackSourceAttempt.Scope) -> PlaybackWarmTarget? {
+        guard identity.sourceAttempt.map({ $0.scope == scope }) != false,
+              let key = identity.cacheKey, ResolvedPlaybackFile.isValidKey(key),
+              identity.resumeSeconds.isFinite, identity.resumeSeconds >= 0,
+              let link = QuickStart.linkURL(Stream(url: url.absoluteString)) else { return nil }
+        return PlaybackWarmTarget(kind: .opening, scope: scope, key: key, url: link, at: identity.resumeSeconds,
+            durationSeconds: identity.durationSeconds, sizeBytes: identity.sizeBytes, playbackKey: identity.key)
     }
 
     private func startDaemon(url: String, identity: PlaybackIdentity, source: PlaybackSource?,
@@ -998,6 +1198,14 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
                              originProxy: String?, sourceHint: String?, requestHeaders: [String: String] = [:],
                              upgrade: UpgradeTarget? = nil) {
         guard let target = URL(string: url) else { fail("The stream link is invalid."); return }
+        if sessionHooks.events == nil, !target.isFileURL, torrentToken == nil, siloLease == nil,
+           requestHeaders.isEmpty, let warm = Self.openingTarget(identity: identity, url: target, scope: .current) {
+            PlaybackWarmer.shared.stopBrowsing(keeping: warm)
+            ContinueWatchingPrefetcher.shared.cancel(keeping: warm)
+            // Start the head/index request in parallel with mpv and its
+            // renderer. A cache miss or a busy daemon never delays open.
+            openingWarm.start(warm)
+        }
         let configuration = engine.playbackConfiguration(title: identity.title, originalLanguage: identity.originalLanguage)
         let generation = playGeneration
         let onStartupPlaceholder: @MainActor () -> Bool = { [weak self] in
@@ -1005,10 +1213,10 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         }
         let onState: @MainActor (PlaybackState) -> Void = { [weak self] state in
             guard let self, self.isCurrentPlay(generation) else { return }
-            if state == .playing, requestHeaders.isEmpty {
+            if state == .playing, requestHeaders.isEmpty, self.sessionHooks.events == nil {
+                let standalone = self.daemonSession as? DaemonPlaybackSession
                 SubtitleSyncController.shared.attach(mediaURL: target, session: generation,
-                    socketPath: target.isFileURL || Settings.shared.playback.embeddedPlayerEnabled
-                        ? NvpDaemonClient.embeddedMpvSocketPath : NvpDaemonClient.mpvSocketPath)
+                    socketPath: standalone?.playerSocketPath ?? NvpDaemonClient.embeddedMpvSocketPath)
             }
             self.apply(state: state)
         }
@@ -1016,6 +1224,9 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             guard let self, self.isCurrentPlay(generation) else { return }
             if self.sourceConfirmation?.observe(sample, generation: generation, scope: .current) == true {
                 self.sourceConfirmation = nil
+                if let key = identity.debridLinkKey {
+                    DebridLinkCache.shared.confirmed(key: key, playbackKey: identity.key, url: target.absoluteString)
+                }
             }
             self.telemetry = sample
             self.siloLease?.update(sample)
@@ -1042,13 +1253,25 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         }
         let onNext: @MainActor () -> Void = { [weak self] in
             guard let self, self.isCurrentPlay(generation) else { return }
-            if !target.isFileURL { self.playNextEpisode(identity: identity, generation: generation) }
+            if !target.isFileURL { self.playNextEpisode(identity: identity, generation: generation, automatic: false) }
+        }
+        let onAutoNext: @MainActor () -> Void = { [weak self] in
+            guard let self, self.isCurrentPlay(generation), !target.isFileURL else { return }
+            self.playNextEpisode(identity: identity, generation: generation, automatic: true)
         }
         let onNextAtEnd: @MainActor () -> Void = { [weak self] in
             guard let self, self.isCurrentPlay(generation), !target.isFileURL else { return }
             self.continuingFromEOF = true
-            self.playNextEpisode(identity: identity, generation: generation)
+            self.playNextEpisode(identity: identity, generation: generation, automatic: true)
         }
+        let onStillWatching: @MainActor (StillWatching.Outcome) -> Void = { [weak self] outcome in
+            guard let self, self.isCurrentPlay(generation) else { return }
+            switch outcome {
+            case .kept: self.stillWatching.answered()
+            case .exited: self.stop()
+            }
+        }
+        let streak = stillWatching.count
         let onAnotherSource: @MainActor () -> Void = { [weak self] in
             guard let self, self.isCurrentPlay(generation) else { return }
             self.automaticStartup.cancel()
@@ -1068,6 +1291,9 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
                 requestHeaders: requestHeaders, torrentToken: torrentToken, onState: onState, onTelemetry: onTelemetry,
                 onNext: onNext, onNextAtEnd: onNextAtEnd, onStartupPlaceholder: onStartupPlaceholder, onAnotherSource: onAnotherSource, upgrade: upgrade, hooks: sessionHooks)
             session.onNaturalEnd = onNaturalEnd
+            session.onAutoNext = onAutoNext
+            session.onStillWatching = onStillWatching
+            session.autoplayStreak = streak
             daemonSession = session
             session.start()
             return
@@ -1076,23 +1302,53 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             torrentID: torrentID, fileID: fileID, torboxKey: torboxKey,
             properties: configuration.properties, script: configuration.script, timeline: activeTimeline,
             requestHeaders: requestHeaders, onState: onState, onTelemetry: onTelemetry,
-            onNext: onNext, onNextAtEnd: onNextAtEnd, onStartupPlaceholder: onStartupPlaceholder, onAnotherSource: onAnotherSource)
+            onNext: onNext, onNextAtEnd: onNextAtEnd, onStartupPlaceholder: onStartupPlaceholder, onAnotherSource: onAnotherSource,
+            hooks: sessionHooks)
         session.onNaturalEnd = onNaturalEnd
+        session.onAutoNext = onAutoNext
+        session.onStillWatching = onStillWatching
+        session.autoplayStreak = streak
         daemonSession = session
         session.start()
     }
 
-    func beginTimeline(playbackKey: String) -> PlaybackTimeline {
-        let timeline = PlaybackTimeline { message in
-            Task { @MainActor in PlayerBridge.shared.log(message) }
+    /// A failed remembered-source lookup may open the picker for the same tap.
+    /// An already consumed or dismissed picker can never donate its clock.
+    func beginPickerTimeline(playbackKey: String) -> UUID {
+        let prior = pendingTimeline?.key == playbackKey ? pendingTimeline?.timeline : nil
+        return beginTimeline(playbackKey: playbackKey, intentID: prior?.id ?? UUID(),
+                             startedAt: prior?.startedAt ?? .now).id
+    }
+
+    func dismissPickerTimeline(_ id: UUID) {
+        if pendingTimeline?.timeline.id == id { pendingTimeline = nil }
+    }
+
+    func beginTimeline(playbackKey: String, intentID: UUID = UUID(),
+                       startedAt: ContinuousClock.Instant = .now) -> PlaybackTimeline {
+        if !Settings.shared.playback.externalPlayerEnabled {
+            warmPlayer?.prepare()
+            engine.prepareConfiguration()
         }
-        activeTimeline = timeline
-        timelineKey = playbackKey
+        if sessionHooks.events == nil {
+            PlaybackWarmer.shared.selecting(playbackKey)
+            ContinueWatchingPrefetcher.shared.selecting(playbackKey)
+        }
+        let timeline = makeTimeline(playbackKey: playbackKey, intentID: intentID, startedAt: startedAt)
+        pendingTimeline = (playbackKey, timeline)
         return timeline
     }
 
+    private func makeTimeline(playbackKey: String, intentID: UUID = UUID(),
+                              startedAt: ContinuousClock.Instant = .now) -> PlaybackTimeline {
+        let logger = sessionHooks.events == nil ? engine : nil
+        let previous = pendingTimeline?.key == playbackKey ? pendingTimeline?.timeline : activeTimeline
+        return PlaybackTimeline(playbackKey: playbackKey, reusing: previous,
+                                intentID: intentID, startedAt: startedAt) { message in logger?.log(message) }
+    }
+
     func streamsReady(playbackKey: String) {
-        if timelineKey == playbackKey { activeTimeline?.record("streams ready") }
+        if pendingTimeline?.key == playbackKey { pendingTimeline?.timeline.record("streams ready") }
     }
 
     private func colorHint(for stream: Stream) -> String? {
@@ -1122,7 +1378,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private func log(_ message: String) {
-        engine.log(message)
+        if sessionHooks.events == nil { engine.log(message) }
     }
 
     private func urlEncoded(_ value: String) -> String {
@@ -1146,20 +1402,18 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
 
 // MARK: - Player engine
 //
-// Owns the rotating log handle and resolves the mpv flags the daemon-backed
-// session needs. Nothing here touches the main actor.
-//
-final class PlayerEngine {
+// Log state is confined to logQueue. Playback preferences are captured on
+// the main actor and the configuration can be prepared on a worker thread.
+final class PlayerEngine: @unchecked Sendable {
     private let logQueue = DispatchQueue(label: "com.fastio.player.log")
     private var logHandle: FileHandle?
     private var logBytes: UInt64 = 0
 
     private static let logMaxBytes: UInt64 = 5 * 1024 * 1024
     private static let scriptPath = "/tmp/fastio/scripts/fastio_osc.lua"
-    private static let fallbackBinPaths = "/opt/homebrew/bin:/usr/local/bin"
     private static let logFileName = "player.log"
 
-    private static let timestampFormatter: ISO8601DateFormatter = {
+    private lazy var timestampFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         return formatter
@@ -1172,53 +1426,89 @@ final class PlayerEngine {
         log("stop requested (\(reason))")
     }
 
-    private func resolveScriptPath() -> String? {
+    // The app bundle and packaged fallback do not change between plays.
+    // Share one lookup across preparation, language changes and cold starts.
+    private static let resolvedScriptPath: String? = {
         var candidates: [String] = []
         if let resources = Bundle.main.resourceURL?.path {
             candidates.append(resources + "/fastio_osc.lua")
         }
-        candidates.append(Self.scriptPath)
+        candidates.append(PlayerEngine.scriptPath)
         return candidates.first { FileManager.default.fileExists(atPath: $0) }
+    }()
+
+    private struct Options: Equatable, Sendable {
+        let playback: PlaybackSettings
+        let device: [String]
+        let original: String?
     }
 
-    private func mpvExtraArguments(title: String, resumeSeconds: Double) -> String {
-        let playback = Settings.shared.playback
-        var parts = ["--force-media-title=\(singleToken(title))"]
-        if resumeSeconds >= 1 {
-            parts.append(String(format: "--start=%.3f", resumeSeconds))
+    private struct Configuration: Sendable {
+        let options: Options
+        let properties: [String: String]
+        let script: String?
+    }
+
+    @MainActor private var configuration: Configuration?
+    @MainActor private var preparing: Options?
+
+    @MainActor func prepareConfiguration() {
+        let options = Options(playback: Settings.shared.playback, device: Locale.preferredLanguages, original: nil)
+        guard configuration?.options != options, preparing != options else { return }
+        preparing = options
+        Task { [weak self] in
+            let ready = await Task.detached(priority: .userInitiated) { Self.makeConfiguration(options) }.value
+            guard let self, preparing == options else { return }
+            configuration = ready
+            preparing = nil
         }
-        let style = playback.subtitleStyle
-        parts.append(String(format: "--sub-scale=%.2f", Double(style.fontSize) / 100))
-        parts.append("--sub-color=\(Self.mpvColor(style.textColorHex, alpha: 1))")
-        let backAlpha = style.backgroundEnabled ? style.backgroundOpacity : 0
-        parts.append("--sub-back-color=\(Self.mpvColor("#000000", alpha: backAlpha))")
-        parts.append(String(format: "--sub-border-size=%.2f", style.outlineEnabled ? style.outlineWidth : 0))
-        parts.append("--sub-border-color=\(Self.mpvColor(style.outlineColorHex, alpha: 1))")
-        let subPos = Int((100 - style.bottomOffset / 2).rounded())
-        parts.append("--sub-pos=\(min(100, max(0, subPos)))")
-        parts.append(String(format: "--sub-delay=%.2f", style.delaySeconds))
-        if let script = resolveScriptPath() {
-            parts.append("--script=\(script)")
-            parts.append("--osc=no")
-            // Our OSC shows seek progress; hide mpv's white OSD seek bar.
-            parts.append("--osd-bar=no")
+    }
+
+    @MainActor func playbackConfiguration(title: String, originalLanguage: String? = nil) -> (properties: [String: String], script: String?) {
+        let options = Options(playback: Settings.shared.playback, device: Locale.preferredLanguages, original: originalLanguage)
+        let ready: Configuration
+        if let configuration, configuration.options == options {
+            ready = configuration
         } else {
-            log("OSC script not found; keeping mpv's built-in controls")
+            preparing = nil
+            ready = Self.makeConfiguration(options)
+            configuration = ready
+            if ready.script == nil { log("OSC script not found; keeping mpv's built-in controls") }
         }
-        return parts.joined(separator: " ")
+        var properties = ready.properties
+        properties["force-media-title"] = singleToken(title)
+        return (properties, ready.script)
     }
 
-    func playbackConfiguration(title: String, originalLanguage: String? = nil) -> (properties: [String: String], script: String?) {
-        var properties: [String: String] = [:]
-        for argument in mpvExtraArguments(title: title, resumeSeconds: 0).split(separator: " ") {
-            guard argument.hasPrefix("--"), let separator = argument.firstIndex(of: "=") else { continue }
-            let name = String(argument[argument.index(argument.startIndex, offsetBy: 2)..<separator])
-            let value = String(argument[argument.index(after: separator)...])
-            if name != "script", name != "start" { properties[name] = value }
+    private static func makeConfiguration(_ options: Options) -> Configuration {
+        let playback = options.playback
+        let style = playback.subtitleStyle
+        let backAlpha = style.backgroundEnabled ? style.backgroundOpacity : 0
+        let shadow = SubtitleRendering.shadow(for: style)
+        let subPos = Int((100 - style.bottomOffset / 2).rounded())
+        var properties: [String: String] = [
+            "sub-scale": String(format: "%.2f", Double(style.fontSize) / 100),
+            "sub-color": mpvColor(style.textColorHex, alpha: 1),
+            "sub-back-color": shadow?.color ?? mpvColor("#000000", alpha: backAlpha),
+            "sub-border-size": String(format: "%.2f", shadow?.outlineSize ?? (style.outlineEnabled ? style.outlineWidth : 0)),
+            "sub-border-color": shadow?.outlineColor ?? mpvColor(style.outlineColorHex, alpha: 1),
+            "sub-pos": String(min(100, max(0, subPos))),
+            "sub-delay": String(format: "%.2f", style.delaySeconds)
+        ]
+        if let shadow {
+            properties["sub-shadow-offset"] = String(format: "%.2f", shadow.offset)
+            properties["sub-blur"] = String(format: "%.2f", shadow.blur)
         }
-        properties.merge(Settings.shared.playback.videoSizing.playerProperties) { _, sizing in sizing }
-        properties.merge(PlaybackTrackPreferences.options(Settings.shared.playback, original: originalLanguage)) { _, preference in preference }
-        return (properties, resolveScriptPath())
+        properties["sub-ass-override"] = SubtitleRendering.assOverride(for: playback.effectiveASSStyle)
+        let script = resolvedScriptPath
+        if script != nil {
+            properties["osc"] = "no"
+            properties["osd-bar"] = "no"
+        }
+        properties.merge(playback.videoSizing.playerProperties) { _, sizing in sizing }
+        properties.merge(PlaybackTrackPreferences.options(playback, device: options.device,
+                                                           original: options.original)) { _, preference in preference }
+        return Configuration(options: options, properties: properties, script: script)
     }
 
     private static func mpvColor(_ hex: String, alpha: Double) -> String {
@@ -1239,7 +1529,7 @@ final class PlayerEngine {
     func log(_ message: String) {
         logQueue.async { [weak self] in
             guard let self else { return }
-            let stamp = Self.timestampFormatter.string(from: Date())
+            let stamp = self.timestampFormatter.string(from: Date())
             self.writeLogOnQueue("[\(stamp)] \(message)\n")
         }
     }
@@ -1319,18 +1609,22 @@ final class MpvIPC: @unchecked Sendable {
     func start(deadline: Date, observePlayback: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
+            var retryMicros: useconds_t = 5_000
             while !self.isStopped() && Date() < deadline {
                 if let connected = MpvIPC.connectOnce(path: self.path) {
                     guard self.install(connected) else {
                         Darwin.close(connected)
                         return
                     }
-                    if observePlayback { self.sendObserves() }
+                    if observePlayback { self.send(Self.playbackObserves) }
                     if !self.isStopped() { self.onReady?() }
                     self.readLoop()
                     return
                 }
-                usleep(120_000)
+                // A just-spawned player usually binds during the first few
+                // milliseconds. Back off to the old cadence for a slow one.
+                usleep(retryMicros)
+                retryMicros = min(120_000, retryMicros * 2)
             }
             if !self.isStopped() { self.onClose?() }
         }
@@ -1351,6 +1645,41 @@ final class MpvIPC: @unchecked Sendable {
         // command. In particular a bare JSON array is treated as its name.
         guard let data = try? JSONSerialization.data(withJSONObject: ["command": values]) else { return }
         send(data)
+    }
+
+    struct Setup: Sendable {
+        let payload: Data
+    }
+
+    /// Encode off the main actor while the daemon starts mpv. Every line is
+    /// still a separate JSON command, and the IPC writer sends one batch.
+    static func prepareSetup(properties: [String: String], headers: [String: String],
+                             title: String, hasNext: Bool) async -> Setup {
+        var commands: [[Any]] = properties.map { ["set_property", $0.key, $0.value] }
+        commands.append(["observe_property", 8104, "user-data/fastio-sub-style"])
+        if hasNext { commands.append(["observe_property", 8103, "user-data/fastio-next-still"]) }
+        let fields = headers.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }
+        commands.append(["set_property", "http-header-fields", fields])
+        // Create the window while the stream opens so the OSC can show the
+        // loading state before the first frame.
+        commands.append(["set_property", "force-window", "immediate"])
+        commands.append(["set_property", "keep-open", "yes"])
+        commands.append(["script-message", "fastio-meta", title])
+        return Setup(payload: encode(commands))
+    }
+
+    func configure(_ setup: Setup) {
+        if !setup.payload.isEmpty { send(setup.payload) }
+    }
+
+    private static func encode(_ batch: [[Any]]) -> Data {
+        var result = Data()
+        for values in batch {
+            guard let data = try? JSONSerialization.data(withJSONObject: ["command": values]) else { continue }
+            if !result.isEmpty { result.append(0x0A) }
+            result.append(data)
+        }
+        return result
     }
 
     func close() {
@@ -1383,7 +1712,7 @@ final class MpvIPC: @unchecked Sendable {
         return stopped ? -1 : fd
     }
 
-    private func sendObserves() {
+    private static let playbackObserves: Data = {
         let observes: [[Any]] = [
             ["observe_property", 1, "playback-time"],
             ["observe_property", 2, "duration"],
@@ -1399,8 +1728,8 @@ final class MpvIPC: @unchecked Sendable {
             ["observe_property", 12, "aid"],
             ["observe_property", 13, "sid"]
         ]
-        for observe in observes { command(observe) }
-    }
+        return encode(observes)
+    }()
 
     private func send(_ payload: Data) {
         writeLock.lock()
@@ -1450,14 +1779,12 @@ final class MpvIPC: @unchecked Sendable {
         while let newline = buffer.firstIndex(of: 0x0A) {
             let lineData = buffer.subdata(in: buffer.startIndex..<newline)
             buffer.removeSubrange(buffer.startIndex..<buffer.index(after: newline))
-            guard !lineData.isEmpty, let line = String(data: lineData, encoding: .utf8) else { continue }
-            handle(line: line)
+            if !lineData.isEmpty { handle(data: lineData) }
         }
     }
 
-    private func handle(line: String) {
-        guard let data = line.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+    private func handle(data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         if let event = object["event"] as? String, event == "end-file" || event == "playback-restart" {
             onEvent?(event, object["reason"] as? String)
             return

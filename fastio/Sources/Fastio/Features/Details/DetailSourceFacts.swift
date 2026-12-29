@@ -1,13 +1,13 @@
 import SwiftUI
 
 enum DetailPalette {
-    static let canvas = Color(hex: "0A0A0A")
-    static let raised = Color(hex: "171717")
-    static let ink = Color(hex: "EDEDED")
-    static let secondary = Color(hex: "A1A1A1")
-    static let muted = Color(hex: "8A8A8A")
-    static let line = Color.white.opacity(0.08)
-    static let progress = Color(hex: "F04A2F")
+    static var canvas: Color { Theme.isNuvio ? Theme.canvas : Color(hex: "0A0A0A") }
+    static var raised: Color { Theme.isNuvio ? Theme.surface : Color(hex: "171717") }
+    static var ink: Color { Theme.isNuvio ? Theme.ink : Color(hex: "EDEDED") }
+    static var secondary: Color { Theme.isNuvio ? Theme.ink2 : Color(hex: "A1A1A1") }
+    static var muted: Color { Theme.isNuvio ? Theme.ink3 : Color(hex: "8A8A8A") }
+    static var line: Color { Theme.isNuvio ? Theme.line : Color.white.opacity(0.08) }
+    static var progress: Color { Theme.isNuvio ? Theme.accent : Color(hex: "F04A2F") }
 }
 
 struct DetailSourceFacts: Sendable {

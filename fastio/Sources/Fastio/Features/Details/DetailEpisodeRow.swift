@@ -14,12 +14,21 @@ struct DetailEpisodeRow: View {
     let onToggleWatched: () -> Void
     let previousAction: () -> PreviousEpisodeAction?
 
+    var onMarkSeason: (() -> Void)? = nil
+    var seasonWatched = false
+    var ratings: NuvioEpisodeRatings = .hide
+    @Environment(\.nuvioDesktopScale) private var desktopScale
     @State private var hovered = false
-    @FocusState private var rowFocused: Bool
-    private enum ActionFocus: Hashable { case watched, play, more }
-    @FocusState private var actionFocus: ActionFocus?
+    @Environment(\.detailFocus) private var pageFocus
+    @FocusState private var localFocus: DetailFocus?
+    @FocusState private var watchFocused: Bool
 
-    private var active: Bool { hovered || rowFocused || actionFocus != nil }
+    private var focus: FocusState<DetailFocus?>.Binding { pageFocus ?? $localFocus }
+    private var rowFocused: Bool { focus.wrappedValue == .episode(video.id) }
+    private var active: Bool {
+        hovered || rowFocused || watchFocused || focus.wrappedValue == .episodePlay(video.id)
+            || focus.wrappedValue == .episodeMenu(video.id)
+    }
     private var title: String { video.title ?? "Episode" }
     private var watchAction: String { isWatched ? "Mark unwatched" : "Mark watched" }
 
@@ -27,7 +36,9 @@ struct DetailEpisodeRow: View {
         let date: String? = DetailFormatting.releaseDate(video.released)
         let minutes: Int? = duration.flatMap { Int(exactly: ($0 / 60).rounded()) }
         let runtime: String? = DetailFormatting.episodeRuntime(minutes)
-        return [date, runtime].compactMap { $0 }.joined(separator: " · ")
+        let rating = desktopScale != nil && ratings.shows(watched: isWatched)
+            ? video.rating.map { String(format: "IMDb %.1f", $0) } : nil
+        return [date, rating, runtime].compactMap { $0 }.joined(separator: " · ")
     }
 
     var body: some View {
@@ -46,7 +57,7 @@ struct DetailEpisodeRow: View {
         .overlay(alignment: .bottom) {
             if !selected && !active { Rectangle().fill(DetailPalette.line).frame(height: 1).padding(.leading, 128) }
         }
-        .onHover { hovered = $0 }
+        .onHomeHover { if hovered != $0 { hovered = $0 } }
     }
 
     private func row(stillWidth: CGFloat, statusWidth: CGFloat, minimumCopy: CGFloat) -> some View {
@@ -102,7 +113,7 @@ struct DetailEpisodeRow: View {
             rowContent(stillWidth: stillWidth, minimumCopy: minimumCopy)
         }
         .buttonStyle(.plain)
-        .focused($rowFocused)
+        .focused(focus, equals: .episode(video.id))
         .focusEffectDisabled()
         .fFocusRing(RoundedRectangle(cornerRadius: 12), isFocused: rowFocused)
         .accessibilityLabel(episodeLabel)
@@ -114,6 +125,12 @@ struct DetailEpisodeRow: View {
         .onKeyPress(.return) { onSelect(); return .handled }
         .accessibilityAction(named: Text(watchAction), onToggleWatched)
         .onKeyPress(.space) { onToggleWatched(); return .handled }
+        .nuvioSecondary(hovered: hovered, focused: rowFocused, size: CGSize(width: stillWidth, height: stillWidth * 9 / 16)) {
+            NuvioPosterOptions.episode(video: video, image: video.thumbnail ?? fallbackImage,
+                                       watched: isWatched, blurred: blurred, previous: previousAction(),
+                                       toggle: onToggleWatched, seasonWatched: seasonWatched,
+                                       season: onMarkSeason, manual: onSelect)
+        }
         .contextMenu { menuItems }
     }
 
@@ -122,9 +139,9 @@ struct DetailEpisodeRow: View {
             if active {
                 HStack(spacing: 0) {
                     iconButton("checkmark", label: watchAction, size: statusWidth / 3, action: onToggleWatched)
-                        .focused($actionFocus, equals: .watched)
+                        .focused($watchFocused)
                     iconButton("play.fill", label: "Play", size: statusWidth / 3, action: onPlay)
-                        .focused($actionFocus, equals: .play)
+                        .focused(focus, equals: .episodePlay(video.id))
                     menu(size: statusWidth / 3)
                 }
             } else {
@@ -201,7 +218,7 @@ struct DetailEpisodeRow: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .focused($actionFocus, equals: .more)
+        .focused(focus, equals: .episodeMenu(video.id))
         .accessibilityLabel("Episode actions")
         .help("Episode actions")
     }

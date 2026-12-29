@@ -11,6 +11,7 @@ struct PlayerMenuView: View {
     /// surface used by Reduce Transparency without changing system preferences.
     var opaqueBackground = false
     @FocusState private var focusedTab: PlayerMenuTab?
+    @State private var hoveredTab: PlayerMenuTab?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -18,15 +19,16 @@ struct PlayerMenuView: View {
     static let tabHeight: CGFloat = 46
     static let rowHeight: CGFloat = 44
     static let footerRowHeight: CGFloat = 38
-    static let footerHeight: CGFloat = 10 + 3 * footerRowHeight
 
     var body: some View {
         GeometryReader { proxy in
             if let payload = model.payload {
                 let size = proxy.size
                 let rows = model.rows
-                let panel = panelRect(payload, in: size, rowCount: rows.count)
-                let button = buttonRect(payload, in: size)
+                let anchor = model.buttonFrame(in: size)
+                let panel = Self.panelRect(payload, in: size, rowCount: rows.count, tab: model.tab,
+                                           showsOutline: showsOutline, anchor: anchor)
+                let button = anchor ?? buttonRect(payload, in: size)
                 let shape = reduceMotion || model.expanded ? panel : button
                 // Reduce Motion keeps the full panel stationary and fades it.
                 let radius: CGFloat = reduceMotion || model.expanded ? 18 : button.height / 2
@@ -34,13 +36,15 @@ struct PlayerMenuView: View {
                     // A click anywhere else folds the menu away.
                     Color.black.opacity(0.001)
                         .contentShape(Rectangle())
-                        .onTapGesture { model.close() }
+                        .onTapGesture(coordinateSpace: .local) { model.tapOutside(at: $0) }
                     glass(radius)
                         .frame(width: shape.width, height: shape.height)
                         .offset(x: shape.minX, y: shape.minY)
                         .opacity(model.expanded ? 1 : 0)
                     content(payload, panel: panel, rows: rows)
                         .frame(width: panel.width, height: panel.height, alignment: .top)
+                        .contentShape(Rectangle())
+                        .allowsHitTesting(model.contentVisible && model.isPresented)
                         .opacity(model.contentVisible ? 1 : 0)
                         .blur(radius: reduceMotion || model.contentVisible ? 0 : 6)
                         .mask(alignment: .topLeading) {
@@ -51,6 +55,7 @@ struct PlayerMenuView: View {
                         .offset(x: panel.minX, y: panel.minY)
                 }
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .accessibilityAction(.escape) { model.close() }
             }
         }
         .onExitCommand { model.close() }
@@ -69,15 +74,17 @@ struct PlayerMenuView: View {
 
     // MARK: Geometry
 
-    /// The panel's bottom-right corner sits just above the dock's button
-    /// row; it never grows over the dock or past the top of the video.
-    private func panelRect(_ payload: PlayerMenuPayload, in size: CGSize, rowCount: Int) -> CGRect {
-        let width = min(model.tab == .speed ? 176.0 : 360.0, max(0, size.width - 16))
-        let tabs = model.tab == .speed ? 0 : Self.tabHeight
-        let footer = footerHeight
-        let right = min(size.width - 8, max(width + 8, payload.right * size.width))
-        let bottom = min(size.height - 8, max(120, payload.bottom * size.height))
-        let chrome = Self.pad * 2 + tabs + footer
+    /// Nuvio has real native button frames. The classic OSC supplies its own
+    /// anchor fractions. Both keep the last control above the seek surface.
+    static func panelRect(_ payload: PlayerMenuPayload, in size: CGSize, rowCount: Int,
+                          tab: PlayerMenuTab, showsOutline: Bool, anchor: CGRect?) -> CGRect {
+        let width = min(tab == .speed ? 176.0 : 360.0, max(0, size.width - 16))
+        let tabs = tab == .speed ? 0 : Self.tabHeight
+        let desired = anchor.map { $0.midX + width / 2 } ?? (payload.right * size.width)
+        let right = min(size.width - 8, max(width + 8, desired))
+        let bottom = anchor == nil ? min(size.height - 8, max(120, payload.bottom * size.height))
+            : max(0, NuvioPlayerMetrics(size).seekTarget.minY - 8)
+        let chrome = Self.pad * 2 + tabs + footerHeight(for: tab, showsOutline: showsOutline)
         let rows = min(6.5, CGFloat(max(1, rowCount))) * Self.rowHeight
         let height = max(0, min(chrome + rows, bottom - 16))
         return CGRect(x: right - width, y: bottom - height, width: width, height: height)
@@ -158,26 +165,36 @@ struct PlayerMenuView: View {
         let on = model.tab == value || (value == .sub && model.tab == .secondary)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button { model.switchTab(value) } label: {
-            Text(title)
-                .font(.jbs(14, .semibold))
-                .foregroundStyle(on ? Theme.ink : Theme.ink2)
+            Text(NuvioText.string(title))
+                .font(.jbs(14, .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                .foregroundStyle(on && Theme.isNuvio ? Color.black : on ? Theme.ink : Theme.ink2)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(on ? Color.white.opacity(0.12) : .clear, in: shape)
+                .background(on ? Color.white.opacity(Theme.isNuvio ? 1 : 0.12)
+                            : hoveredTab == value ? Theme.fill2 : .clear, in: shape)
                 .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hoveredTab = value } else if hoveredTab == value { hoveredTab = nil }
+        }
         .focused($focusedTab, equals: value).focusEffectDisabled()
         .fFocusRing(shape, isFocused: focusedTab == value)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     private var footerHeight: CGFloat {
-        switch model.tab {
-        case .sub: return Self.footerHeight
+        Self.footerHeight(for: model.tab, showsOutline: showsOutline)
+    }
+
+    static func footerHeight(for tab: PlayerMenuTab, showsOutline: Bool) -> CGFloat {
+        switch tab {
+        case .sub: return 10 + (showsOutline ? 5 : 3) * Self.footerRowHeight
         case .secondary, .audio: return 10 + 2 * Self.footerRowHeight
         case .speed: return 0
         }
     }
+
+    private var showsOutline: Bool { Theme.isNuvio && model.supportsOutline }
 
     private func footer(_ payload: PlayerMenuPayload) -> some View {
         let sizes: [Double] = [0.8, 1.0, 1.25]
@@ -208,6 +225,17 @@ struct PlayerMenuView: View {
                     PlayerMenuChip(title: "Shadow", on: !payload.boxed) { model.setBoxed(false) }
                     PlayerMenuChip(title: "Box", on: payload.boxed) { model.setBoxed(true) }
                 }
+                if showsOutline {
+                    footerRow("Outline") {
+                        Toggle(NuvioText.string("Outline"), isOn: Binding(
+                            get: { model.outlineEnabled }, set: { model.setOutlineEnabled($0) }
+                        ))
+                        .toggleStyle(.switch).controlSize(.small).labelsHidden().tint(Theme.accent)
+                    }
+                    outlineWidthRow
+                        .disabled(!model.outlineEnabled)
+                        .opacity(model.outlineEnabled ? 1 : 0.5)
+                }
             }
             footerRow(audio ? "Audio sync" : "Timing") {
                 PlayerMenuChip(title: "−", on: false, accessibilityTitle: audio
@@ -231,6 +259,7 @@ struct PlayerMenuView: View {
                     Toggle("Stereo downmix", isOn: Binding(get: { payload.stereoDownmix },
                                                           set: { model.setStereoDownmix($0) }))
                         .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                        .tint(Theme.isNuvio ? Theme.accent : .accentColor)
                 }
             }
         }
@@ -239,15 +268,49 @@ struct PlayerMenuView: View {
         .overlay(alignment: .top) { Rectangle().fill(Theme.fill2).frame(height: 1).padding(.horizontal, 8) }
     }
 
+    private var outlineWidthRow: some View {
+        let range = PlayerSubtitleOutline.range
+        let step = PlayerSubtitleOutline.step
+        let value = model.outlineWidth
+        let formatted = String(format: "%.1f", value)
+        return HStack(spacing: 5) {
+            Text(NuvioText.string("Outline width"))
+                .font(NuvioDesktop.font(13)).foregroundStyle(Theme.ink2)
+                .lineLimit(2).minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            PlayerMenuChip(title: "−", on: false, accessibilityTitle: "Decrease outline width") {
+                model.nudgeOutlineWidth(-step)
+            }
+            .buttonRepeatBehavior(.enabled).disabled(value <= range.lowerBound)
+            Slider(value: Binding(get: { model.outlineWidth }, set: { model.setOutlineWidth($0) }),
+                   in: range, step: step) {
+                Text(NuvioText.string("Outline width"))
+            }
+            .controlSize(.small).labelsHidden().tint(Theme.accent)
+            .frame(minWidth: 48, idealWidth: 80, maxWidth: 86)
+            .accessibilityValue(formatted)
+            PlayerMenuChip(title: "+", on: false, accessibilityTitle: "Increase outline width") {
+                model.nudgeOutlineWidth(step)
+            }
+            .buttonRepeatBehavior(.enabled).disabled(value >= range.upperBound)
+            Text(formatted).font(NuvioDesktop.font(14, .semibold)).monospacedDigit()
+                .foregroundStyle(Theme.ink).frame(width: 30, alignment: .trailing)
+                .accessibilityHidden(true)
+        }
+        .padding(.leading, 32).padding(.trailing, 10)
+        .frame(height: Self.footerRowHeight)
+    }
+
     private func footerRow<Controls: View>(
         _ label: String, @ViewBuilder controls: () -> Controls
     ) -> some View {
         HStack(spacing: 4) {
-            Text(label).font(FFont.body).foregroundStyle(Theme.ink)
+            Text(NuvioText.string(label)).font(FFont.body).foregroundStyle(Theme.ink)
+                .lineLimit(2).minimumScaleFactor(0.85)
             Spacer(minLength: 8)
             controls()
         }
-        .padding(.leading, 36).padding(.trailing, 10)
+        .padding(.leading, Theme.isNuvio ? 16 : 36).padding(.trailing, 10)
         .frame(height: Self.footerRowHeight)
     }
 }
@@ -265,7 +328,7 @@ private struct PlayerMenuLink: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: "chevron.left").opacity(back ? 1 : 0).frame(width: 14)
-                Text(name).font(FFont.body).foregroundStyle(Theme.ink).lineLimit(1).layoutPriority(1)
+                Text(NuvioText.string(name)).font(FFont.body).foregroundStyle(Theme.ink).lineLimit(1).layoutPriority(1)
                 Spacer(minLength: 0)
                 if let detail { Text(detail).lineLimit(1) }
                 if !back { Image(systemName: "chevron.right") }
@@ -281,6 +344,7 @@ private struct PlayerMenuLink: View {
         .focused($focused).focusEffectDisabled()
         .fFocusRing(shape, isFocused: focused)
         .onHover { hovering = $0 }
+        .fMotion(Motion.tap, value: hovering)
         .accessibilityLabel(back ? "Back from \(name)" : [name, detail].compactMap { $0 }.joined(separator: ", "))
     }
 }
@@ -296,25 +360,29 @@ private struct PlayerMenuRow: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let labels = [entry.name, entry.meta, lastUsed ? "Last used" : nil].compactMap { $0 }.filter { !$0.isEmpty }
+        let selected = Theme.isNuvio && entry.selected
+        let detail = selected ? Color.black.opacity(0.7) : Theme.ink2
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark")
                     .font(FFont.caption.weight(.bold))
                     .opacity(entry.selected ? 1 : 0)
                     .frame(width: 14)
-                HStack(spacing: 6) {
+                let layout = Theme.isNuvio ? AnyLayout(VStackLayout(alignment: .leading, spacing: 1))
+                                           : AnyLayout(HStackLayout(spacing: 6))
+                layout {
                     Text(entry.name).font(.jbs(14)).lineLimit(1).layoutPriority(1)
                     if let meta = entry.meta, !meta.isEmpty {
-                        Text(meta).font(FFont.caption).lineLimit(1).foregroundStyle(Theme.ink2)
+                        Text(meta).font(FFont.caption).lineLimit(1).foregroundStyle(detail)
                     }
                 }
                 Spacer(minLength: 0)
-                if lastUsed { Text("Last used").font(FFont.caption).lineLimit(1).foregroundStyle(Theme.ink2) }
+                if lastUsed { Text("Last used").font(FFont.caption).lineLimit(1).foregroundStyle(detail) }
             }
-            .foregroundStyle(entry.id == nil ? Theme.ink2 : Theme.ink)
+            .foregroundStyle(selected ? Color.black : entry.id == nil ? Theme.ink2 : Theme.ink)
             .padding(.horizontal, 12)
             .frame(height: PlayerMenuView.rowHeight)
-            .background(entry.selected ? Theme.fill2 : hovering ? Theme.fill : .clear, in: shape)
+            .background(selected ? Color.white : entry.selected ? Theme.fill2 : hovering ? Theme.fill : .clear, in: shape)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -339,12 +407,12 @@ private struct PlayerMenuChip: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(FFont.caption.weight(.semibold))
-                .foregroundStyle(on ? Theme.canvas : Theme.ink2)
-                .padding(.horizontal, 12)
+            Text(NuvioText.string(title))
+                .font(.jbs(Theme.isNuvio ? 13 : 12, .semibold)).lineLimit(1).minimumScaleFactor(0.85)
+                .foregroundStyle(on ? (Theme.isNuvio ? Color.black : Theme.canvas) : Theme.ink2)
+                .padding(.horizontal, Theme.isNuvio ? 9 : 12)
                 .frame(minWidth: 32, minHeight: 32)
-                .background(on ? Theme.ink : hovering ? Theme.fill2 : Theme.fill, in: Capsule())
+                .background(on ? (Theme.isNuvio ? Color.white : Theme.ink) : hovering ? Theme.fill2 : Theme.fill, in: Capsule())
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)

@@ -28,6 +28,12 @@ extension Stream {
         if let hinted = behaviorHints?.fileIdx, hinted >= 0 { return hinted }
         return nil
     }
+
+    func debridSelection(season: Int?, episode: Int?) -> ResolvedPlaybackFile.Selection? {
+        guard let infoHash else { return nil }
+        return .init(hash: infoHash, fileIdx: debridFileIdx, season: season, episode: episode,
+                     sizeBytes: exactSizeBytes, filename: behaviorHints?.filename)
+    }
 }
 
 /// Why Up next picked its source (internal: telemetry and tests). The Up next
@@ -102,8 +108,12 @@ struct DebridEpisodePack: Equatable, Sendable {
 
     /// The nvp byte-cache key playback of `file` will use.
     func byteCacheKey(for file: DebridFile) -> String {
-        SeasonPackKeys.byteCacheKey(hash: hash, torrentID: torrentID, fileID: file.id,
-                                    sizeBytes: file.sizeBytes, account: account)
+        if let size = file.sizeBytes, size > 0, files.contains(where: { $0.id != file.id && $0.sizeBytes == size }) {
+            return DebridResolveKey.mediaCacheKey(hash: hash, torrentID: torrentID, fileID: file.id,
+                                                   account: account, sizeBytes: size)
+        }
+        return SeasonPackKeys.byteCacheKey(hash: hash, torrentID: torrentID, fileID: file.id,
+                                           sizeBytes: file.sizeBytes, account: account)
     }
 }
 
@@ -112,6 +122,7 @@ enum SeasonPackKeys {
     /// With an exact size it is the key an addon row with that size produces
     /// (same bytes, shared warm cache); without one, a per-file digest.
     static func byteCacheKey(hash: String, torrentID: String, fileID: Int, sizeBytes: Int64?, account: String) -> String {
+        guard let hash = ResolvedPlaybackFile.normalizedHash(hash), !torrentID.isEmpty, fileID >= 0 else { return "" }
         if let sizeBytes, sizeBytes > 0 {
             return NvpDaemonClient.cacheKey(hash: hash, fileIdx: nil, size: sizeBytes)
         }
@@ -206,12 +217,24 @@ final class SeasonPackAdvance {
     private var warmTask: Task<Void, Never>?
     private var lastWarm: (playbackKey: String, at: Date)?
     private var warmed: String?
+    private(set) var issuedWarmKey: String?
     /// The last verified file list, so the next episode of the same pack needs
     /// no second `mylist` read. In memory only.
     private var knownFiles: (account: String, torrentID: String, hash: String, files: [DebridFile])?
 
     init(dependencies: Dependencies? = nil) {
         deps = dependencies ?? .live
+    }
+
+    var byteKeys: ResolvedPlaybackFile.KeySpace { deps.linkCache.byteKeys }
+
+    private func byteCacheKey(for choice: Choice, providerSize: Int64?) -> String? {
+        let plan = choice.plan
+        guard let selected = choice.pack.stream(for: choice.file).debridSelection(
+            season: plan.season, episode: plan.episode) else { return nil }
+        return ResolvedPlaybackFile.provider(selected, scope: choice.scope, playbackKey: plan.playbackKey,
+            torrentID: choice.pack.torrentID, fileID: choice.file.id, providerSize: providerSize,
+            entryPlaybackKey: plan.playbackKey, keys: byteKeys)?.cacheKey
     }
 
     /// True while a lookup started for this playback is still reading the pack.
@@ -227,6 +250,7 @@ final class SeasonPackAdvance {
         warmTask?.cancel()
         warmTask = nil
         lastWarm = nil
+        issuedWarmKey = nil
         // `warmed` and `knownFiles` survive on purpose: Next resets the player
         // before it plays the warmed file of the same pack.
     }
@@ -245,6 +269,7 @@ final class SeasonPackAdvance {
         warmTask?.cancel()
         warmTask = nil
         lastWarm = nil
+        issuedWarmKey = nil
         epoch &+= 1
         let epoch = epoch
         lookupFinished = false
@@ -303,8 +328,7 @@ final class SeasonPackAdvance {
         let key = choice.pack.linkKey(for: choice.plan)
         if let entry = await deps.linkCache.entry(for: key, playbackKey: choice.plan.playbackKey),
            entry.torrentID == choice.pack.torrentID, entry.fileID == choice.file.id,
-           URL(string: entry.url) != nil,
-           deps.now().timeIntervalSince(entry.mintedAt) < DebridLinkCache.linkLifetime {
+           ResumePlaybackCoordinator.canReuse(entry, for: choice.plan.playbackKey, now: deps.now()) {
             return entry
         }
         let url = try await deps.mint(choice.pack.torrentID, choice.file.id)
@@ -346,11 +370,17 @@ final class SeasonPackAdvance {
                     entry = await deps.preMint(key, choice.pack.torrentID, target.file.id,
                                                target.plan.playbackKey, entry != nil)
                 }
-                guard index == 0, let entry, !Task.isCancelled, let owner = self, owner.epoch == epoch else { continue }
-                let byteKey = choice.pack.byteCacheKey(for: target.file)
-                let marker = byteKey + String(entry.url.suffix(8))
+                guard index == 0, let entry, !Task.isCancelled, let owner = self, owner.epoch == epoch,
+                      deps.currentScope() == scope, deps.account() == choice.pack.account,
+                      entry.torrentID == choice.pack.torrentID, entry.fileID == target.file.id,
+                      entry.sizeBytes == nil || target.file.sizeBytes == nil || entry.sizeBytes == target.file.sizeBytes,
+                      ResumePlaybackCoordinator.canReuse(entry, for: target.plan.playbackKey, now: deps.now()),
+                      let byteKey = owner.byteCacheKey(for: choice, providerSize: entry.sizeBytes) else { continue }
+                let marker = byteKey + PlaybackSourceAttempt.measurementTag(url: entry.url, scope: scope)
+                owner.issuedWarmKey = byteKey
+                let size = entry.sizeBytes.flatMap { $0 > 0 ? $0 : nil } ?? target.file.sizeBytes
                 if owner.warmed != marker,
-                   await deps.warm(byteKey, entry.url, durationSeconds, target.file.sizeBytes),
+                   await deps.warm(byteKey, entry.url, durationSeconds, size),
                    owner.epoch == epoch {
                     owner.warmed = marker
                 }

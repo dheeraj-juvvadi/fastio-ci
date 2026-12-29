@@ -3,7 +3,7 @@ import Combine
 
 // MARK: - Watched store (port of features/watched/WatchedRepository.kt)
 //
-// One JSON document at ~/Library/Application Support/fastio/watched.json.
+// One JSON document per profile under profiles/<uuid>/watched.json.
 // Records are keyed by "type:id:season:episode"; re-marking the same key
 // replaces it in place. `watchedKeys` is the fast lookup set the poster badges
 // and library filters consume.
@@ -13,17 +13,33 @@ public final class WatchedStore: ObservableObject {
 
     @Published public private(set) var items: [WatchedItem] = []
 
-    public static var fileURL = ProfileLibraryStorage.file("watched", profileID: nil)
+    private let document = ProfileLibraryDocument("watched", empty: [WatchedItem](), key: \.watched)
+    var currentFile: URL { document.file }
+    var isHydrated: Bool { document.isHydrated }
+    public static var fileURL: URL {
+        get { shared.currentFile }
+        set { shared.open(newValue, migrateLegacy: false) }
+    }
 
-    private init() { load() }
+    func bind(_ batch: ProfileLibraryBootstrap?) {
+        document.bind(batch)
+        if !items.isEmpty { items = [] }
+    }
+
+    @discardableResult
+    func hydrate(_ batch: ProfileLibraryBootstrap? = nil) -> Bool {
+        document.hydrate(batch) { items = $0 }
+    }
 
     public func syncProfile(_ profileID: UUID?, migrateLegacy: Bool) {
-        let file = ProfileLibraryStorage.file("watched", profileID: profileID)
-        guard Self.fileURL != file else { return }
-        ProfileLibraryStorage.prepare(file, legacyName: "watched", migrateLegacy: migrateLegacy)
-        Self.fileURL = file
-        items = []
-        load()
+        guard let profileID else { bind(nil); return }
+        open(ProfileLibraryStorage.file("watched", profileID: profileID), migrateLegacy: migrateLegacy)
+    }
+
+    private func open(_ file: URL, migrateLegacy: Bool) {
+        document.open(file, migrateLegacy: migrateLegacy) { rows in
+            items = rows.sorted { $0.markedAt > $1.markedAt }
+        }
     }
 
     // MARK: Lookup
@@ -68,6 +84,7 @@ public final class WatchedStore: ObservableObject {
     /// record for the title.
     @discardableResult
     public func toggle(_ item: MediaItem) -> Bool {
+        guard hydrate() else { return false }
         let watched = isPosterWatched(id: item.id, type: item.type.rawValue)
         if watched {
             unmark(itemID: item.id, type: item.type.rawValue)
@@ -78,6 +95,7 @@ public final class WatchedStore: ObservableObject {
     }
 
     public func mark(_ item: MediaItem) {
+        guard hydrate() else { return }
         items.removeAll { $0.itemID == item.id }
         items.append(
             WatchedItem(
@@ -96,6 +114,7 @@ public final class WatchedStore: ObservableObject {
     }
 
     public func unmark(itemID: String, type: String) {
+        guard hydrate() else { return }
         let previous = items.first { $0.itemID == itemID }
         items.removeAll { $0.itemID == itemID }
         WatchHistory.shared.setWatched(false, itemID: itemID, mediaType: MediaType(rawValue: type) ?? .movie,
@@ -108,6 +127,7 @@ public final class WatchedStore: ObservableObject {
     }
 
     public func remove(id: String) {
+        guard hydrate() else { return }
         if let item = items.first(where: { $0.id == id }) {
             WatchHistory.shared.remove(id: WatchHistory.key(itemID: item.itemID, season: item.season, episode: item.episode))
         }
@@ -116,6 +136,7 @@ public final class WatchedStore: ObservableObject {
     }
 
     public func clear() {
+        guard hydrate() else { return }
         items = []
         save()
     }
@@ -123,27 +144,20 @@ public final class WatchedStore: ObservableObject {
     // MARK: Persistence
 
     private func save() {
+        guard isHydrated else { return }
         do {
             try FileManager.default.createDirectory(
-                at: Self.fileURL.deletingLastPathComponent(),
+                at: currentFile.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(items.sorted { $0.markedAt > $1.markedAt })
-            try data.write(to: WatchedStore.fileURL, options: .atomic)
+            try data.write(to: currentFile, options: .atomic)
         } catch {
             print("[fastio] watched store save failed: \(error.localizedDescription)")
         }
     }
 
-    private func load() {
-        guard let raw = try? Data(contentsOf: WatchedStore.fileURL) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        do { items = try decoder.decode([WatchedItem].self, from: raw) }
-        catch { ProfileLibraryStorage.preserveUnreadable(Self.fileURL) }
-        items.sort { $0.markedAt > $1.markedAt }
-    }
 }

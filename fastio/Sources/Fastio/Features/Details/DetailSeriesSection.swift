@@ -8,6 +8,8 @@ struct DetailSeriesSection: View {
     let dataRevision: Int
     let contentWidth: CGFloat
     @Binding var selectedSeason: Int
+    @Binding var filter: DetailEpisodeFilter
+    let episodeScroll: DetailScrollMemory
     let seriesID: Int?
     let seasonPosters: [Int: String]
     let selectedVideo: Video?
@@ -26,7 +28,17 @@ struct DetailSeriesSection: View {
 
     private var history: WatchHistory { .shared }
     @Environment(\.screenIsActive) private var screenIsActive
-    @FocusState private var focusedEpisodeID: String?
+    @Environment(\.detailContentVisible) private var contentVisible
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.detailFocus) private var pageFocus
+    @Environment(\.detailRestoring) private var restoring
+    @FocusState private var localFocus: DetailFocus?
+    private var focus: FocusState<DetailFocus?>.Binding { pageFocus ?? $localFocus }
+    private var focusedEpisodeID: String? {
+        guard case .episode(let id) = focus.wrappedValue else { return nil }
+        return id
+    }
     @State private var filteredEpisodes = [Video]()
     @State private var displayedQuery: SearchRequest?
     @State private var seasonRemaining: Int?
@@ -37,10 +49,6 @@ struct DetailSeriesSection: View {
     @State private var enteringEpisode = false
     @State private var seasonInput = ""
     @State private var episodeInput = ""
-    @State private var episodeQuery = ""
-    @State private var showsSearch = false
-    @State private var showsWatched = false
-    @FocusState private var searchFocused: Bool
 
     private struct SeasonRequest: Hashable {
         let id: Int?
@@ -57,7 +65,7 @@ struct DetailSeriesSection: View {
 
     private var searchRequest: SearchRequest {
         SearchRequest(revision: dataRevision, season: selectedSeason, localized: loadedEpisodeRequest == episodeRequest,
-                      query: episodeQuery.trimmingCharacters(in: .whitespacesAndNewlines))
+                      query: filter.query.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private var episodeRequest: SeasonRequest {
@@ -92,28 +100,28 @@ struct DetailSeriesSection: View {
 
     private func duration(for video: Video) -> Double? {
         if let watched = episodeSnapshot.entry(for: video)?.durationSeconds, watched.isFinite, watched > 1, watched / 60 < Double(Int.max) { return watched }
-        guard loadedEpisodeRequest == episodeRequest, let number = video.episode,
-              let minutes = localizedEpisodes[number]?.runtime, minutes > 0 else { return nil }
-        return Double(minutes) * 60
+        if loadedEpisodeRequest == episodeRequest, let number = video.episode,
+           let minutes = localizedEpisodes[number]?.runtime, minutes > 0 { return Double(minutes) * 60 }
+        return video.runtime.map { Double($0) * 60 }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             toolbar
-            if showsSearch {
-                TextField("Find an episode in this season", text: $episodeQuery)
+            if filter.showsSearch {
+                TextField("Find an episode in this season", text: $filter.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .padding(.horizontal, 14).frame(height: 36)
                     .background(.white.opacity(0.06), in: Capsule())
-                    .focused($searchFocused)
+                    .focused(focus, equals: .episodeSearch)
                     .accessibilityLabel("Search episodes by name, number or release date")
             }
             rows
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: screenIsActive ? episodeRequest : nil) {
-            guard screenIsActive, let seriesID, selectedSeason >= 0, loadedEpisodeRequest != episodeRequest else { return }
+        .task(id: contentVisible ? episodeRequest : nil) {
+            guard contentVisible, let seriesID, selectedSeason >= 0, loadedEpisodeRequest != episodeRequest else { return }
             let request = episodeRequest
             let client = TmdbClient(settings: enrichmentSettings.settings)
             let result = try? await client.episodeMetadata(seriesID: seriesID, season: request.season)
@@ -121,12 +129,8 @@ struct DetailSeriesSection: View {
             loadedEpisodeRequest = request
             localizedEpisodes = result ?? [:]
         }
-        .task(id: screenIsActive ? searchRequest : nil) {
-            if screenIsActive { await prepareSeason() }
-        }
-        .onChange(of: selectedSeason) { _, _ in
-            if showsWatched { showsWatched = false }
-            if !episodeQuery.isEmpty { episodeQuery = "" }
+        .task(id: contentVisible ? searchRequest : nil) {
+            if contentVisible { await prepareSeason() }
         }
     }
 
@@ -171,12 +175,12 @@ struct DetailSeriesSection: View {
     private var toolbarActions: some View {
         HStack(spacing: 4) {
             Button {
-                showsSearch.toggle()
-                if showsSearch { searchFocused = true } else { episodeQuery = "" }
+                filter.showsSearch.toggle()
+                if filter.showsSearch { focus.wrappedValue = .episodeSearch } else { filter.query = "" }
             } label: {
                 Image(systemName: "magnifyingglass")
                     .frame(width: 34, height: 34)
-                    .background(.white.opacity(showsSearch ? 0.12 : 0), in: Circle())
+                    .background(.white.opacity(filter.showsSearch ? 0.12 : 0), in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -204,6 +208,7 @@ struct DetailSeriesSection: View {
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
+            .focused(focus, equals: .seasonMenu)
             .accessibilityLabel("Season actions")
             .help("Season actions")
             .popover(isPresented: $enteringEpisode) {
@@ -280,23 +285,28 @@ struct DetailSeriesSection: View {
                 }
             }
             .font(.system(size: 13)).foregroundStyle(DetailPalette.secondary)
-        } else if !searchRequest.query.isEmpty && displayedQuery != searchRequest {
+        } else if !searchRequest.query.isEmpty &&
+                    (displayedQuery?.query != searchRequest.query || displayedQuery?.season != selectedSeason) {
             DetailLoadingShape().frame(maxWidth: 260).frame(height: 24)
         } else if matchingEpisodes.isEmpty {
             HStack {
                 Text("No matching episodes.").foregroundStyle(DetailPalette.secondary)
-                Button("Clear search") { episodeQuery = "" }
+                Button("Clear search") { filter.query = "" }
             }
         } else {
-            let searching = !episodeQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let shouldGroup = !searching && !watchedPrefix.isEmpty
-            let shouldCollapse = shouldGroup && !showsWatched && !selectedInPrefix
+            let searching = !filter.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let horizontal = desktopScale == nil
+                ? settings.activeProfileData.meta?.episodeStyle == .horizontal
+                : settings.metaScreen.episodeStyle == .horizontal
+            let shouldGroup = !searching && !watchedPrefix.isEmpty && (!horizontal || desktopScale == nil)
+            let shouldCollapse = shouldGroup && !filter.showsWatched && !selectedInPrefix
             if shouldGroup {
                 watchedDisclosure
             }
             let shown = matchingEpisodes.dropFirst(shouldCollapse ? watchedPrefix.count : 0)
-            if settings.activeProfileData.meta?.episodeStyle == .horizontal {
-                episodeCards(shown)
+            if horizontal {
+                if let desktopScale { desktopEpisodeCards(shown, scale: desktopScale) }
+                else { episodeCards(shown) }
             } else {
                 episodeRows(shown)
             }
@@ -313,7 +323,41 @@ struct DetailSeriesSection: View {
                                  selected: video.id == selectedVideo?.id, duration: duration(for: video),
                                  remaining: secondsLeft(video), onSelect: { onChooseSource(video) },
                                  onPlay: { onPlay(video) }, onToggleWatched: { toggleWatched(video) },
-                                 previousAction: { previousAction(before: video) })
+                                 previousAction: { previousAction(before: video) }, onMarkSeason: onMarkSeason,
+                                 seasonWatched: isSeasonWatched, ratings: settings.metaScreen.episodeRatings)
+            }
+        }
+    }
+
+    private func desktopEpisodeCards(_ shown: ArraySlice<Video>, scale: CGFloat) -> some View {
+        let metrics = EpisodeCardMetrics.desktop(width: contentWidth, scale: scale,
+                                                 radius: settings.posters.desktopCornerRadius)
+        let meta = settings.metaScreen
+        let next = selectedVideo?.id ?? episodeSnapshot.nextUpBySeason[selectedSeason]?.id
+        return ScrollViewReader { proxy in
+            NuvioDetailRail(scale: scale, spacing: metrics.contentPadding + 2 * scale, height: metrics.height,
+                            scrollbar: true, episodeScroll: episodeScroll) {
+                ForEach(shown) { base in
+                    let video = displayVideo(base)
+                    let watched = isWatched(video)
+                    EpisodeCard(video: video, fallbackImage: item.background ?? seasonPosters[selectedSeason] ?? item.poster,
+                                progress: progress(for: video), isWatched: watched, metrics: metrics,
+                                blurred: meta.blurUnwatched && !watched,
+                                isNextUp: video.id == next, isFocused: focusedEpisodeID == video.id,
+                                durationSeconds: duration(for: video),
+                                onPlay: { onPlay(video) }, onPlayManually: { onChooseSource(video) },
+                                onToggleWatched: { toggleWatched(video) }, previousAction: { previousAction(before: video) },
+                                onMarkSeason: onMarkSeason, seasonWatched: isSeasonWatched, ratings: meta.episodeRatings)
+                        .focused(focus, equals: .episode(video.id))
+                        .id(video.id)
+                }
+            }
+            .onChange(of: focusedEpisodeID) { _, id in
+                guard screenIsActive, !restoring, let id else { return }
+                withAnimation(NuvioDesktop.tween(240, reduced: reduceMotion)) { proxy.scrollTo(id, anchor: .center) }
+            }
+            .onChange(of: next, initial: true) { _, target in
+                if screenIsActive, !restoring, let target, filter.query.isEmpty { proxy.scrollTo(target, anchor: .leading) }
             }
         }
     }
@@ -328,19 +372,20 @@ struct DetailSeriesSection: View {
                         EpisodeCard(video: video, fallbackImage: seasonPosters[selectedSeason] ?? item.background ?? item.poster,
                                     progress: progress(for: video), isWatched: isWatched(video), metrics: metrics,
                                     blurred: settings.metaScreen.blurUnwatched && !isWatched(video),
-                                    isNextUp: video.id == episodeSnapshot.nextUpBySeason[selectedSeason]?.id,
+                                    isNextUp: video.id == (selectedVideo?.id ?? episodeSnapshot.nextUpBySeason[selectedSeason]?.id),
                                     isFocused: focusedEpisodeID == video.id, durationSeconds: duration(for: video),
                                     onPlay: { onPlay(video) }, onPlayManually: { onChooseSource(video) },
                                     onToggleWatched: { toggleWatched(video) }, previousAction: { previousAction(before: video) })
-                            .focused($focusedEpisodeID, equals: video.id)
+                            .focused(focus, equals: .episode(video.id))
                             .id(video.id)
                     }
                 }
                 .padding(.vertical, 12)
             }
+            .modifier(DetailSourceScroll(memory: episodeScroll, active: !restoring, axis: .horizontal))
             .frame(height: metrics.height + 24)
             .onChange(of: focusedEpisodeID) { _, id in
-                if let id { proxy.scrollTo(id, anchor: .center) }
+                if !restoring, let id { proxy.scrollTo(id, anchor: .center) }
             }
         }
     }
@@ -349,12 +394,12 @@ struct DetailSeriesSection: View {
         let first = watchedPrefix.first?.episode ?? 1
         let last = watchedPrefix.last?.episode ?? first
         let selectedWatched = selectedInPrefix
-        return Button { showsWatched.toggle() } label: {
+        return Button { filter.showsWatched.toggle() } label: {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark")
                 Text(first == last ? "E\(first) watched" : "E\(first) to E\(last) watched")
                 Spacer()
-                Text(showsWatched || selectedWatched ? "Hide" : "Show")
+                Text(filter.showsWatched || selectedWatched ? "Hide" : "Show")
                     .fontWeight(.medium)
                     .foregroundStyle(DetailPalette.ink)
             }
