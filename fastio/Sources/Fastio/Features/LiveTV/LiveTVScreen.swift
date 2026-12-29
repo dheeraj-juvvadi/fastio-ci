@@ -285,7 +285,7 @@ struct ProfileLiveTV: View {
 private enum LiveTVStage: Int, CaseIterable, Comparable {
     // Each stage mounts one more small view type on its own run-loop turn,
     // so first-mount type and AppKit setup never lands in a single turn.
-    case canvas = -1, title, metadata, header, controls, hero, strip, grid, rows
+    case canvas = -1, title, metadata, header, controls, search, editor, field, strip, grid, rows
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
@@ -401,9 +401,8 @@ private struct VisibleLiveTV: View {
                                         })
         } else { status = nil }
         let header = LiveTVSourceHeader(label: label, controls: controls, status: status)
-        // Mount the picture with the add button, leaving the next turn for
-        // AppKit's text editor. Neither the search field nor the guide waits
-        // an extra turn, and the picture gets its final dimensions earlier.
+        // Mount the picture before the search slot, native editor and its
+        // first display. Each has a separate layout boundary on cold entry.
         guard stage >= .controls, source != nil else { return LiveTVPage(title: title, header: header) }
         return LiveTVPage(title: title, header: header, listings: LiveTVListings(
             store: store, playback: playback, filters: filters, clock: clock,
@@ -514,9 +513,9 @@ private struct LiveTVListings: View {
         } else {
             LiveTVIdlePicture(layout: picture)
         }
-        if stage >= .hero {
+        if stage >= .search {
             LiveTVChannelSearch(index: index, favoriteCount: stage >= .strip ? index.favoriteCount(marks) : 0,
-                                showsGroups: stage >= .strip, filters: filters)
+                                stage: stage, filters: filters)
         }
         if stage >= .grid {
             LiveTVFilteredGuide(index: index, guide: store.guide, favorites: marks, playingID: playing?.id,
@@ -860,20 +859,21 @@ private struct LiveTVHero: View {
 private struct LiveTVChannelSearch: View {
     let index: IPTVChannelIndex
     let favoriteCount: Int
-    let showsGroups: Bool
+    let stage: LiveTVStage
     @Bindable var filters: LiveTVFilters
 
     var body: some View {
         // Preserve the field's editing identity when groups load or change.
         HStack(spacing: 16) {
-            if showsGroups {
+            if stage >= .strip {
                 LiveTVGroupStrip(index: index, favoriteCount: favoriteCount,
                                  group: filters.group, favorites: filters.favorites, filters: filters)
                     .frame(maxWidth: .infinity)
             } else {
                 Spacer(minLength: 0)
             }
-            LiveTVFindField(query: $filters.query)
+            LiveTVFindField(query: $filters.query,
+                            phase: stage == .search ? .slot : stage == .editor ? .prepare : .mounted)
         }
         .frame(height: 36)
     }

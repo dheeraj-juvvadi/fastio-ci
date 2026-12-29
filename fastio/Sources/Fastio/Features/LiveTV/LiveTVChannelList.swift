@@ -56,9 +56,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         private var viewportHeight: CGFloat = 0
         private(set) var selectedSlot: Int?
         private var attachedSlots = 0..<0
-        // A filtered result also has to resize and reveal the suspended
-        // document. Leave room for that work and the active field editor.
-        private var rowsPerLayout: Int { model?.resetKey.needsFiltering == true ? 2 : 4 }
+        private static let rowsPerLayout = 2
         private var preparedCount: Int?
         private var continuation: Task<Void, Never>?
         var slots: Range<Int> {
@@ -153,12 +151,9 @@ struct LiveTVChannelList: NSViewRepresentable {
                 select(nil)
                 if changedSource { discardRows() }
                 else { finishBatch() }
-                if next.count > rowsPerLayout {
-                    // Reveal one actionable result with the document resize.
-                    // Small viewports that fit in a batch remain synchronous.
-                    let revealing = document.isHidden && next.resetKey.needsFiltering && attachedSlots.count > rowsPerLayout
-                    preparedCount = revealing ? 1 : rowsPerLayout
-                }
+                // Mount one actionable row with the initial scroll geometry.
+                // Opening and replacing results share the same drawing budget.
+                if next.count > Self.rowsPerLayout { preparedCount = 1 }
             } else if let slot = selectedSlot, slot >= next.count {
                 selectedSlot = nil
             }
@@ -203,7 +198,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         /// without toggling the scrollbar or changing the clip view geometry.
         private func prepareRows(in range: Range<Int>) {
             guard let preparedCount, !range.isEmpty else { return }
-            guard range.lowerBound == 0, range.count > preparedCount else {
+            guard range.lowerBound == 0, range.count > Self.rowsPerLayout, range.count > preparedCount else {
                 finishBatch()
                 return
             }
@@ -213,7 +208,7 @@ struct LiveTVChannelList: NSViewRepresentable {
                 await BrowseMount.afterLayout()
                 guard !Task.isCancelled, let self else { return }
                 self.continuation = nil
-                self.preparedCount = preparedCount + self.rowsPerLayout
+                self.preparedCount = preparedCount + Self.rowsPerLayout
                 self.synchronize(changed: true, continuingAt: preparedCount)
             }
         }
