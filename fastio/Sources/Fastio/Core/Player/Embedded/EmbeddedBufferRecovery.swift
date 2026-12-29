@@ -22,6 +22,11 @@ struct EmbeddedBufferRecovery {
         }
     }
 
+    // Each attempt gets its own quiet window. The daemon already gives a
+    // silent body 8 s, so even the first automatic seek must wait longer.
+    private static let retryDelays: [TimeInterval] = [12, 20, 30]
+    private static let choiceDelay: TimeInterval = 10
+    private static let cleanInterval: TimeInterval = 60
     private var start: TimeInterval?
     private var anchor: Double?
     private var lastSample: TimeInterval?
@@ -29,10 +34,27 @@ struct EmbeddedBufferRecovery {
     private var idleSince: TimeInterval?
     private var receivedAt: TimeInterval?
     private var lowSupplySince: TimeInterval?
-    private var automaticRetryUsed = false
+    private var retryIndex = 0
     private var lastRetry: TimeInterval?
+    private var cleanSince: TimeInterval?
     private(set) var status = Status.clear
 
+    /// Keep the usual three-second cadence except just before a deadline.
+    /// Otherwise a heartbeat at 9 s skips the choices and lands on retry.
+    var sampleInterval: TimeInterval {
+        guard let start, let lastSample else { return 3 }
+        var interval: TimeInterval = 3
+        let choices = max(lastRetry ?? start, start) + Self.choiceDelay
+        if choices > lastSample { interval = min(interval, choices - lastSample) }
+        if let idleSince, retryIndex < Self.retryDelays.count {
+            let retry = idleSince + Self.retryDelays[retryIndex]
+            if retry > lastSample { interval = min(interval, retry - lastSample) }
+        }
+        return interval
+    }
+
+    /// mpv can clear buffering briefly during a retry. Keep the retry ladder
+    /// until the playhead has actually advanced through a clean minute.
     mutating func reset() {
         start = nil
         anchor = nil
@@ -41,13 +63,30 @@ struct EmbeddedBufferRecovery {
         idleSince = nil
         receivedAt = nil
         lowSupplySince = nil
+        cleanSince = nil
         status = .clear
+    }
+
+    /// The session can report playback directly, including pauses and seeks
+    /// between stalls, without querying the daemon while playback is healthy.
+    mutating func observePlayback(clean: Bool, at now: TimeInterval) {
+        guard retryIndex > 0 else { return }
+        if let cleanSince, now - cleanSince >= Self.cleanInterval {
+            retryIndex = 0
+            lastRetry = nil
+            self.cleanSince = nil
+        } else if !clean {
+            cleanSince = nil
+        } else if cleanSince == nil {
+            cleanSince = now
+        }
     }
 
     /// Returns true exactly when the currently loaded transport should seek back
     /// to its own playhead. Every retry (including a click) shares one cooldown.
     mutating func sample(now: TimeInterval, position: Double, seeking: Bool,
                          health: NvpOriginHealth?, playerIsReceiving: Bool = false) -> Bool {
+        observePlayback(clean: false, at: now)
         if let lastSample, now < lastSample || now - lastSample > 8 { reset() }
         if let anchor, abs(position - anchor) >= 0.25 { reset() }
         let sampleTime = lastSample
@@ -57,7 +96,7 @@ struct EmbeddedBufferRecovery {
         let elapsed = now - (start ?? now)
         let bytes = health?.fetchedBytes
         if let bytes, let previousBytes, bytes > previousBytes { receivedAt = now }
-        let didRead = bytes != previousBytes
+        let didRead = previousBytes != nil && bytes != previousBytes
         previousBytes = bytes
 
         let wait = max(health?.budgetWaitSeconds ?? 0, health?.throttleSeconds ?? 0)
@@ -88,27 +127,30 @@ struct EmbeddedBufferRecovery {
         }
         if seeking { status = .finding; return false }
         if health?.down == true { status = .reconnecting; return false }
-        if let lastRetry, now - lastRetry < 45 { status = .waiting; return false }
+        if let lastRetry, now - lastRetry < Self.choiceDelay { status = .waiting; return false }
         if receiving {
-            status = lowSupplySince.map { now - $0 >= 12 } == true ? .choices : .receiving
+            status = lowSupplySince.map { now - $0 >= Self.choiceDelay } == true ? .choices : .receiving
             return false
         }
         // The helper owns connection backoff. Require two observed zero wait
-        // fields and a quiet transport for 30 s. Older helpers stay passive.
-        if !automaticRetryUsed, let idleSince, now - idleSince >= 30 {
-            automaticRetryUsed = true
-            lastRetry = now
-            status = .retrying
-            return true
+        // fields and a quiet transport. Older helpers stay passive.
+        if retryIndex < Self.retryDelays.count, let idleSince, now - idleSince >= Self.retryDelays[retryIndex] {
+            return beginRetry(now: now)
         }
-        status = elapsed >= 18 ? .choices : .waiting
+        status = elapsed >= Self.choiceDelay ? .choices : .waiting
         return false
     }
 
     mutating func requestRetry(now: TimeInterval) -> Bool {
-        guard status == .choices, lastRetry.map({ now - $0 >= 45 }) ?? true else { return false }
+        guard status == .choices, lastRetry.map({ now - $0 >= Self.choiceDelay }) ?? true else { return false }
+        return beginRetry(now: now)
+    }
+
+    private mutating func beginRetry(now: TimeInterval) -> Bool {
         lastRetry = now
-        automaticRetryUsed = true
+        retryIndex = min(retryIndex + 1, Self.retryDelays.count)
+        if idleSince != nil { idleSince = now }
+        cleanSince = nil
         status = .retrying
         return true
     }

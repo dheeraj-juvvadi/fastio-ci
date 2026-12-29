@@ -2,7 +2,7 @@ use crate::metrics::{self, OriginWait};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MINUTE: u64 = 60_000;
@@ -11,11 +11,12 @@ const MINUTE: u64 = 60_000;
 /// An entry leaves nvp's window only after this guard, so the origin never counts
 /// one more than the limit. Limits themselves are unchanged.
 const WINDOW: u64 = MINUTE + 2_000;
-const THROTTLE_DEFAULT_S: u64 = 300;
-const THROTTLE_MIN_S: u64 = 30;
+const NETWORK_BACKOFF_S: [u64; 6] = [0, 1, 2, 5, 15, 30];
+const BARE_THROTTLE_S: [u64; 4] = [2, 5, 15, 30];
+const MAX_RETRY_AFTER_S: u64 = 300;
+const THROTTLE_BURST_MS: u64 = 2_000;
 const MEDIA_WINDOW: u64 = 5_000;
-#[cfg(test)]
-const BLOCK_MS: u64 = 30 * MINUTE;
+const SEEK_BURST: usize = 8;
 
 // A request takes one snapshot before DNS / TCP / pooled-GET admission. Only a
 // commit in its own cache invalidates that snapshot. A process-wide sequence
@@ -47,6 +48,10 @@ struct Demand {
     generation: u64,
     seek_fence: u64,
     seek_until: u64,
+    // The last place in each clock belongs to the first start of a
+    // newly committed seek. A DNS check never spends either place.
+    seek_dial_started: bool,
+    seek_request_started: bool,
 }
 
 type Demands = HashMap<u64, Demand>;
@@ -68,11 +73,53 @@ struct Node {
     requests: VecDeque<u64>,
     connections: VecDeque<u64>,
     blocked_until: u64,
+    network_failures: usize,
     throttle_until: u64,
-    pressure_seen: bool,
+    throttle_strikes: usize,
+    last_throttle_ms: Option<u64>,
+    pressure_until_ms: u64,
+    verified_media: bool,
     reason: Option<&'static str>,
     used: u64,
     warned: u8,
+}
+
+impl Node {
+    fn clear_network_failures(&mut self) {
+        self.network_failures = 0;
+        self.blocked_until = 0;
+        self.reason = None;
+    }
+
+    fn verified_at(&self, now: u64) -> bool {
+        self.verified_media && self.pressure_until_ms <= now
+    }
+
+    fn note_pressure(&mut self, now: u64) {
+        if self.pressure_until_ms <= now { self.throttle_strikes = 0; }
+        self.pressure_until_ms = now.saturating_add(MINUTE);
+    }
+
+    // Measure a wave from its first response. Other lanes in the wave
+    // cannot advance the ladder or slide a bare cooldown forward. A real
+    // retry at the two-second boundary is a new incident.
+    fn throttle(&mut self, now: u64, retry_after_s: Option<u64>) -> u64 {
+        let duplicate = self.throttle_until > now && self.last_throttle_ms
+            .is_some_and(|at| now.saturating_sub(at) < THROTTLE_BURST_MS);
+        self.note_pressure(now);
+        if !duplicate { self.last_throttle_ms = Some(now); }
+        let seconds = match retry_after_s {
+            Some(seconds) => seconds.clamp(1, MAX_RETRY_AFTER_S),
+            None if duplicate => return self.throttle_until,
+            None => {
+                let seconds = BARE_THROTTLE_S[self.throttle_strikes];
+                self.throttle_strikes = (self.throttle_strikes + 1).min(BARE_THROTTLE_S.len() - 1);
+                seconds
+            }
+        };
+        self.throttle_until = self.throttle_until.max(now.saturating_add(seconds * 1000));
+        self.throttle_until
+    }
 }
 
 /// A scope is only an address for notifications such as note_seek(), whose
@@ -186,13 +233,25 @@ fn test_policy() -> &'static Arc<Policy> {
 #[derive(Default)]
 struct HostConnections {
     next: u64,
-    entries: HashMap<u64, Vec<(u64, u8)>>,
+    // A pending dial counts as busy. Once connected, consult the same
+    // activity flag that the transport uses for checkout and preemption.
+    entries: HashMap<u64, Vec<(u64, Weak<crate::transport::Socket>)>>,
 }
 
 pub struct ConnectionPermit {
     key: u64,
     id: u64,
     policy: Arc<Policy>,
+}
+
+impl ConnectionPermit {
+    pub(crate) fn attach_socket(&self, socket: &Arc<crate::transport::Socket>) {
+        let mut state = self.policy.connections.lock().expect("origin connections");
+        if let Some((_, entry)) = state.entries.get_mut(&self.key)
+            .and_then(|entries| entries.iter_mut().find(|(id, _)| *id == self.id)) {
+            *entry = Arc::downgrade(socket);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -311,25 +370,19 @@ pub fn retry_after(headers: &ureq::http::HeaderMap) -> Option<u64> {
 
 /// Record the final responding host before a superseded lane can discard
 /// its response. The cache's own throttle marker is for its local pump.
-pub(crate) fn observe_provider_response(response: &ureq::http::Response<ureq::Body>) {
+pub(crate) fn observe_provider_response_at(response: &ureq::http::Response<ureq::Body>, offset: u64) {
     use ureq::ResponseExt;
-    let status = response.status().as_u16();
-    let retry = response.headers().contains_key("retry-after");
-    if !matches!(status, 429 | 503) && !retry { return; }
-    let uri = response.get_uri();
-    // A bare 503 or Retry-After on another status still revokes the extra
-    // seek allowance. Preserve the cache's existing cooldown classification.
-    if status != 429 && !(status == 503 && retry) {
-        policy().note_pressure(key(uri));
-        return;
-    }
-    let seconds = retry_after(response.headers());
-    policy().throttle(key(uri), seconds);
-    if let Some(host) = uri.host() {
-        // The shared lease file stores whole epoch seconds. Round up so an
-        // external download cannot start a fraction of a second too early.
-        let delay = seconds.unwrap_or(THROTTLE_DEFAULT_S).max(THROTTLE_MIN_S);
-        crate::transfer_slots::record_backoff(host, delay.saturating_add(1));
+    // get_uri() is the final hop, even when ureq followed several redirects.
+    // Only the range transport can establish media eligibility.
+    let policy = policy_for(crate::transport::scope());
+    policy.observe_response(response.get_uri(), response.status().as_u16(), response.headers(), offset);
+}
+
+/// A new URL can be on the very same host and port. Never lift a provider
+/// cooldown or refund its request/connection history when a link is swapped.
+pub fn clear_host_block_for_url(url: &str) {
+    if let Ok(uri) = url.parse::<ureq::http::Uri>() {
+        if uri.host().is_some() { policy_for(crate::transport::scope()).clear_block(key(&uri)); }
     }
 }
 
@@ -436,8 +489,11 @@ pub fn file_identity(url: &str) -> u64 {
 }
 
 fn block_ms(value: Option<&str>) -> u64 {
+    // A deployment may shorten the ceiling. An old configuration must
+    // never turn a transient failure back into a long host-wide ban.
+    let max = NETWORK_BACKOFF_S[NETWORK_BACKOFF_S.len() - 1];
     value.and_then(|value| value.parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0).unwrap_or(1800) * 1000
+        .filter(|seconds| *seconds > 0).unwrap_or(max).min(max) * 1000
 }
 
 pub fn node_block_ms() -> u64 {
@@ -597,6 +653,8 @@ impl Policy {
         latest.seek_fence = fence;
         let now = self.now();
         latest.seek_until = now.saturating_add(MEDIA_WINDOW);
+        latest.seek_dial_started = false;
+        latest.seek_request_started = false;
         self.seek_at.store(now.max(1), Ordering::Release);
         self.changed.notify_all();
     }
@@ -702,6 +760,23 @@ impl Policy {
         self.connections.lock().expect("origin connections").entries.get(&key).map_or(0, Vec::len)
     }
 
+    pub fn busy_connections(&self) -> usize {
+        self.connections.lock().expect("origin connections").entries.values().flatten()
+            .filter(|(_, entry)| entry.upgrade().is_none_or(|socket| socket.is_busy())).count()
+    }
+
+    pub fn busy_connections_for(&self, key: u64) -> usize {
+        self.connections.lock().expect("origin connections").entries.get(&key).into_iter().flatten()
+            .filter(|(_, entry)| entry.upgrade().is_none_or(|socket| socket.is_busy())).count()
+    }
+
+    pub(crate) fn has_idle_socket(&self, scope: u64, uri: &ureq::http::Uri) -> bool {
+        if scope == 0 { return false; }
+        let pool = crate::transport::pool_key(uri);
+        self.connections.lock().expect("origin connections").entries.get(&key(uri)).is_some_and(|entries|
+            entries.iter().any(|(_, entry)| entry.upgrade().is_some_and(|socket| socket.idle_for(scope, pool))))
+    }
+
     #[cfg(test)]
     pub fn charged_connections(&self, key: u64) -> usize {
         self.nodes.lock().expect("origin policy").iter()
@@ -738,7 +813,7 @@ impl Policy {
                 waiter.check(&demand, priority == 0, &cancelled)?;
                 state.next += 1;
                 let id = state.next;
-                state.entries.entry(key).or_default().push((id, priority));
+                state.entries.entry(key).or_default().push((id, Weak::new()));
                 drop(demand);
                 let waited = started.elapsed().as_millis() as u64;
                 if waited > 0 {
@@ -802,21 +877,27 @@ impl Policy {
 
     #[cfg(test)]
     pub fn try_background(&self, scope: u64, key: u64, file: u64, generation: u64) -> bool {
-        !self.reserve_low() && self.background_admission(scope, key, file, generation, true, false)
+        !self.reserve_low() && self.background_admission(scope, key, file, generation, true, false, false)
     }
 
     pub fn background_ready(&self, scope: u64, key: u64, file: u64, generation: u64) -> bool {
-        !self.reserve_low() && self.background_admission(scope, key, file, generation, false, false)
+        !self.reserve_low() && self.background_admission(scope, key, file, generation, false, false, false)
     }
 
-    /// One explicit hover, on a resolved media URL. Charge both budgets
-    /// before issuing the range and keep a socket free for real playback.
+    /// A pooled hover spends only a request. Its admission cannot be used
+    /// for a fresh dial if another request takes the socket in the meantime.
     pub fn try_scene_preview(&self, scope: u64, uri: &ureq::http::Uri, file: u64, generation: u64) -> bool {
         let host = uri.host().unwrap_or("");
         if self.reserve_low() || crate::transfer_slots::cooling_down(host) { return false; }
-        let media = is_torbox_media_host(host)
+        let media = self.is_media_host(uri)
             || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        self.background_admission(scope, key(uri), file, generation, true, media)
+        let reuse = self.has_idle_socket(scope, uri);
+        if !crate::transfer_slots::room_with_idle(reuse)
+            || !self.background_admission(scope, key(uri), file, generation, true, media, reuse) {
+            return false;
+        }
+        crate::transport::preview_reuse_only(reuse);
+        true
     }
 
     /// Warm at most one spare media socket. An already drained header
@@ -824,7 +905,8 @@ impl Policy {
     /// busy instead, its current work is more important than a warmup.
     /// This is only for the speculative 4 KiB probe, never a user hover.
     pub fn try_prime_preview(&self, scope: u64, uri: &ureq::http::Uri, file: u64, generation: u64) -> bool {
-        self.held_connections_for(key(uri)) < 2 && self.try_scene_preview(scope, uri, file, generation)
+        self.busy_connections_for(key(uri)) < 2 && !self.has_idle_socket(scope, uri)
+            && self.try_scene_preview(scope, uri, file, generation)
     }
 
     // Wait out only the remaining local spacing between media frames.
@@ -846,8 +928,7 @@ impl Policy {
             if cancelled() || self.foreground_waiting(scope, 0) { return false; }
             std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
         }
-        !cancelled() && crate::transfer_slots::room_for_assist()
-            && self.try_frame(scope, uri, file, generation)
+        !cancelled() && self.try_frame(scope, uri, file, generation)
     }
 
     /// A pointer-selected keyframe on a resolved media host. Give these
@@ -856,15 +937,16 @@ impl Policy {
     /// Metadata, unknown origins and redirects retain the general policy.
     pub fn try_frame(&self, scope: u64, uri: &ureq::http::Uri, file: u64, generation: u64) -> bool {
         let host = uri.host().unwrap_or("");
-        if !is_torbox_media_host(host) && !host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        if !self.is_media_host(uri) && !host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
             return self.try_scene_preview(scope, uri, file, generation);
         }
         if self.reserve_low() || self.is_superseded(scope, generation) || self.foreground_waiting(scope, 0)
             || crate::transfer_slots::cooling_down(host) { return false; }
         let key = key(uri);
-        let live = self.connections.lock().expect("origin connections")
-            .entries.get(&key).map_or(0, Vec::len);
-        if live >= self.connection_cap().saturating_sub(1) { return false; }
+        let reuse = self.has_idle_socket(scope, uri);
+        if !crate::transfer_slots::room_with_idle(reuse)
+            || self.busy_connections() >= crate::transport::SOCKET_CAP
+            || self.busy_connections_for(key) >= self.connection_cap().saturating_sub(1) { return false; }
         let mut nodes = self.nodes.lock().expect("origin policy");
         let mut files = self.files.lock().expect("origin file budgets");
         let now = self.now();
@@ -880,19 +962,19 @@ impl Policy {
         gate.frame_debt = debt;
         node.next_frame = next;
         gate.next_frame = next;
+        crate::transport::preview_reuse_only(reuse);
         true
     }
 
     fn background_admission(&self, scope: u64, key: u64, file: u64, generation: u64,
-        charge: bool, interactive: bool) -> bool {
+        charge: bool, interactive: bool, reuse: bool) -> bool {
         #[cfg(test)]
         if self.permissive { return true; }
         if self.is_superseded(scope, generation) || self.foreground_waiting(scope, 0) {
             return false;
         }
-        let live = self.connections.lock().expect("origin connections")
-            .entries.get(&key).map_or(0, Vec::len);
-        if live >= self.connection_cap().saturating_sub(1).max(1) { return false; }
+        if self.busy_connections() >= crate::transport::SOCKET_CAP
+            || self.busy_connections_for(key) >= self.connection_cap().saturating_sub(1).max(1) { return false; }
         let mut nodes = self.nodes.lock().expect("origin policy");
         let mut files = self.files.lock().expect("origin file budgets");
         let now = self.now();
@@ -901,19 +983,27 @@ impl Policy {
         if node.throttle_until > now || node.blocked_until > now { return false; }
         if interactive {
             // Preview and priming never borrow the playhead's extra starts.
-            for times in [&mut node.connections, &mut gate.connections, &mut node.requests, &mut gate.requests] {
+            for times in [&mut node.requests, &mut gate.requests] {
                 prune(times, now);
                 if media_burst_delay(times, now) > 0 { return false; }
             }
-        } else if delay(node, now, true, false) > 0 || gate_delay(gate, now, true, false) > 0
-            || self.reserved_delay(node, gate, file, now) > 0
+            if !reuse {
+                for times in [&mut node.connections, &mut gate.connections] {
+                    prune(times, now);
+                    if media_burst_delay(times, now) > 0 { return false; }
+                }
+            }
+        } else if !reuse && (delay(node, now, true, false) > 0 || gate_delay(gate, now, true, false) > 0
+            || self.reserved_delay(node, gate, file, now) > 0)
             || delay(node, now, false, true) > 0 || gate_delay(gate, now, false, true) > 0 {
             return false;
         }
         if charge {
-            node.connections.push_back(now);
+            if !reuse {
+                node.connections.push_back(now);
+                gate_record(gate, now, true);
+            }
             node.requests.push_back(now);
-            gate_record(gate, now, true);
             gate_record(gate, now, false);
         }
         true
@@ -944,13 +1034,13 @@ impl Policy {
         let check_request = matches!(start, Start::CheckDial { request: true } | Start::TryDial { request: true });
         let try_dial = matches!(start, Start::TryDial { .. });
         let mut waiter = self.wait_begin(scope, generation);
-        let interactive_media = media_host && generation != 0 && !background;
-        let playhead = interactive_media && crate::transport::playhead_priority();
+        let playback = generation != 0 && !background;
+        let playhead = playback && crate::transport::playhead_priority();
         let mut logged_wait = false;
         loop {
             let mut nodes = self.nodes.lock().expect("origin policy");
             let mut files = self.files.lock().expect("origin file budgets");
-            let demand = self.demand.lock().expect("origin demand");
+            let mut demand = self.demand.lock().expect("origin demand");
             waiter.check(&demand, background, &cancelled)?;
             // Background work must never take a budget unit while a foreground
             // request waits. Grid and prefetch probes also stand down for 30 s
@@ -981,19 +1071,29 @@ impl Policy {
                 let reserved = if connection && background {
                     self.reserved_delay(node, gate, file, now)
                 } else { 0 };
+                // Re-evaluate on every wake. A final response may verify
+                // this host while another request is waiting on a strict gate.
+                let interactive_media = playback && (media_host || node.verified_at(now));
+                let clean_seek = interactive_media && playhead && node.pressure_until_ms <= now
+                    && node.blocked_until <= now && demand.get(&scope).is_some_and(|latest|
+                        latest.seek_until > now && latest.generation == generation
+                        && latest.seek_fence <= waiter.seek_fence);
                 let (tcp, http) = if interactive_media {
-                    // A committed seek opens one short burst on this scope.
-                    // Keep the same host and file histories across seeks, and
-                    // retain strict pacing even after a cooldown has expired.
-                    let clean_seek = playhead && !node.pressure_seen && node.blocked_until == 0
-                        && demand.get(&scope).is_some_and(|d| d.seek_until > now);
-                    let burst = |times: &mut VecDeque<u64>| {
+                    // Repeated starts for one gesture may use seven places.
+                    // Reserve the eighth independently for the next seek's
+                    // first TCP dial and GET, including a pooled first GET.
+                    let burst = |times: &mut VecDeque<u64>, dial: bool| {
                         prune(times, now);
-                        if clean_seek { burst_delay(times, now, 8) } else { media_burst_delay(times, now) }
+                        if !clean_seek { return media_burst_delay(times, now); }
+                        let latest = &demand[&scope];
+                        let started = if dial { latest.seek_dial_started } else { latest.seek_request_started };
+                        burst_delay(times, now, SEEK_BURST - usize::from(started))
                     };
-                    let tcp = if connection { burst(&mut node.connections).max(burst(&mut gate.connections)) } else { 0 };
+                    let tcp = if connection {
+                        burst(&mut node.connections, true).max(burst(&mut gate.connections, true))
+                    } else { 0 };
                     let http = if !connection || check_request {
-                        burst(&mut node.requests).max(burst(&mut gate.requests))
+                        burst(&mut node.requests, false).max(burst(&mut gate.requests, false))
                     } else { 0 };
                     (tcp, http)
                 } else {
@@ -1005,7 +1105,11 @@ impl Policy {
                     } else { 0 };
                     (tcp, http)
                 };
-                let budget = tcp.max(http);
+                let mut budget = tcp.max(http);
+                if playback && !interactive_media && node.verified_media {
+                    // The strict minute gate can outlive the 60 s demotion.
+                    budget = budget.min(node.pressure_until_ms.saturating_sub(now));
+                }
                 let wait = cooling.max(budget);
                 if wait != 0 && try_dial { return Ok(false); }
                 if scope != 0 && (!background || !pausable) && wait != 0 {
@@ -1021,6 +1125,11 @@ impl Policy {
                     // demand. Recheck the token before changing either ledger.
                     waiter.check(&demand, background, &cancelled)?;
                     if matches!(start, Start::CheckDial { .. }) { return Ok(true); }
+                    if clean_seek {
+                        let latest = demand.get_mut(&scope).expect("committed seek");
+                        if connection { latest.seek_dial_started = true; }
+                        else { latest.seek_request_started = true; }
+                    }
                     if connection { node.connections.push_back(now); } else { node.requests.push_back(now); }
                     gate_record(gate, now, connection);
                     drop(demand);
@@ -1084,7 +1193,12 @@ impl Policy {
     /// An extra demand lane never displaces another foreground waiter. The
     /// ordinary acquire paths still charge the real request and live socket.
     pub fn media_lane_ready(&self, scope: u64, key: u64) -> bool {
-        self.held_connections() < 3 && self.status(key).0.is_none()
+        // A sibling download can report pressure without setting this
+        // cache's cooldown. Keep optional lanes quiet even on known CDNs.
+        let now = self.now();
+        let ready = self.nodes.lock().expect("origin policy").iter().find(|node| node.key == key)
+            .is_none_or(|node| node.blocked_until <= now && node.pressure_until_ms <= now);
+        ready && self.busy_connections() < crate::transport::SOCKET_CAP
             && self.wait_remaining(scope, Some(key)) == (None, None)
             && !self.foreground_waiting(scope, 0)
     }
@@ -1138,42 +1252,100 @@ impl Policy {
             node.blocked_until <= now && node.throttle_until <= now)
     }
 
-    pub(crate) fn note_pressure(&self, key: u64) {
-        let mut nodes = self.nodes.lock().expect("origin policy");
-        if let Some(node) = Self::node(&mut nodes, key, self.now()) {
-            node.pressure_seen = true;
+    pub fn is_media_host(&self, uri: &ureq::http::Uri) -> bool {
+        if is_torbox_media_host(uri.host().unwrap_or("")) { return true; }
+        let host = key(uri);
+        self.nodes.lock().expect("origin policy").iter().find(|node| node.key == host)
+            .is_some_and(|node| node.verified_at(self.now()))
+    }
+
+    fn observe_response(&self, uri: &ureq::http::Uri, status: u16, headers: &ureq::http::HeaderMap,
+        offset: u64) {
+        let Some(host) = uri.host() else { return; };
+        let key = key(uri);
+        if matches!(status, 200 | 206) {
+            let verified = status == 206 && crate::transport::valid_media_range(headers, offset);
+            let mut nodes = self.nodes.lock().expect("origin policy");
+            let Some(node) = Self::node(&mut nodes, key, self.now()) else { return; };
+            let changed = node.network_failures != 0 || (verified && !node.verified_media);
+            node.clear_network_failures();
+            node.verified_media |= verified;
+            drop(nodes);
+            if changed { self.wake(); }
+        }
+        let retry = headers.contains_key("retry-after");
+        // A 403 belongs to the minted URL. Link::notice_status owns renewal.
+        // A bare 503 revokes media promotion without imposing a 429 delay.
+        if status == 429 || (status == 503 && retry) {
+            self.throttle_for(key, retry_after(headers), Some(host));
+        } else if status == 503 || retry {
+            self.note_pressure(key);
         }
     }
 
-    pub fn throttle(&self, key: u64, retry_after_s: Option<u64>) {
-        // A provider deadline is a lower bound, even if longer than an hour.
-        let seconds = retry_after_s.unwrap_or(THROTTLE_DEFAULT_S).max(THROTTLE_MIN_S);
-        let now = self.now();
+    pub(crate) fn note_pressure(&self, key: u64) {
         let mut nodes = self.nodes.lock().expect("origin policy");
-        let Some(node) = Self::node(&mut nodes, key, now) else { return; };
-        node.pressure_seen = true;
-        let until = now.saturating_add(seconds.saturating_mul(1000));
-        if until > node.throttle_until {
-            let newly_cooled = node.throttle_until <= now || until - node.throttle_until >= 1000;
-            node.throttle_until = until;
-            // The cache may also acknowledge the same response a moment
-            // later. Keep the longer deadline but emit only one incident.
-            if newly_cooled {
-                crate::diag::record(crate::diag::PlaybackEvent::Cooldown { seconds });
-                eprintln!("nvp: origin-throttled host={key} for_s={seconds}");
-            }
+        let now = self.now();
+        if let Some(node) = Self::node(&mut nodes, key, now) {
+            node.note_pressure(now);
         }
+        drop(nodes);
         self.wake();
     }
 
-    pub fn block(&self, key: u64, reason: &'static str) {
-        let now = self.now();
+    /// Return the authoritative monotonic deadline in milliseconds. The
+    /// shared transfer lease only mirrors this decision, never recalculates it.
+    pub fn throttle(&self, key: u64, retry_after_s: Option<u64>) -> u64 {
+        self.throttle_for(key, retry_after_s, None)
+    }
+
+    fn throttle_for(&self, key: u64, retry_after_s: Option<u64>, host: Option<&str>) -> u64 {
         let mut nodes = self.nodes.lock().expect("origin policy");
+        let now = self.now();
+        // Even a full bounded table must still publish the provider's
+        // deadline to the other process.
+        let mut fallback = Node::default();
+        let node = Self::node(&mut nodes, key, now).unwrap_or(&mut fallback);
+        let previous = node.throttle_until;
+        let until = node.throttle(now, retry_after_s);
+        drop(nodes);
+        if until > previous {
+            self.wake();
+            if let Some(host) = host {
+                let remaining = until.saturating_sub(self.now());
+                if remaining > 0 {
+                    crate::transfer_slots::record_backoff_for(host, Duration::from_millis(remaining));
+                }
+            }
+            let seconds = until.saturating_sub(now).div_ceil(1000);
+            crate::diag::record(crate::diag::PlaybackEvent::Cooldown { seconds });
+            eprintln!("nvp: origin-throttled host={key} for_s={seconds}");
+        }
+        until
+    }
+
+    pub fn block(&self, key: u64, reason: &'static str) {
+        // Also protect callers still using the old refusal classifier.
+        if Some(reason) == refusal(403) { return; }
+        let ceiling = node_block_ms();
+        let mut nodes = self.nodes.lock().expect("origin policy");
+        let now = self.now();
         let Some(node) = Self::node(&mut nodes, key, now) else { return; };
-        let block_ms = node_block_ms();
-        node.blocked_until = now + block_ms;
-        node.reason = Some(reason);
-        eprintln!("nvp: origin_down reason={reason} blocked_s={}", block_ms / 1000);
+        let delay = (NETWORK_BACKOFF_S[node.network_failures] * 1000).min(ceiling);
+        node.network_failures = (node.network_failures + 1).min(NETWORK_BACKOFF_S.len() - 1);
+        node.blocked_until = now.saturating_add(delay);
+        node.reason = (delay > 0).then_some(reason);
+        drop(nodes);
+        if delay == 0 { return; }
+        eprintln!("nvp: origin_down reason={reason} blocked_s={}", delay / 1000);
+        self.wake();
+    }
+
+    pub fn clear_block(&self, key: u64) {
+        let mut nodes = self.nodes.lock().expect("origin policy");
+        let Some(node) = nodes.iter_mut().find(|node| node.key == key) else { return; };
+        node.clear_network_failures();
+        drop(nodes);
         self.wake();
     }
 
@@ -1219,6 +1391,14 @@ mod tests {
         rx
     }
 
+    fn media_headers() -> ureq::http::HeaderMap {
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("content-range", "bytes 7-10/100".parse().unwrap());
+        headers.insert("content-length", "4".parse().unwrap());
+        headers.insert("content-type", "video/mp4".parse().unwrap());
+        headers
+    }
+
     #[test]
     fn committed_clean_scrubs_share_eight_http_and_tcp_starts_without_resetting_either_clock() {
         let p = real_test_policy();
@@ -1250,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn extra_starts_require_the_seeking_playhead_and_no_provider_pressure() {
+    fn extra_starts_require_the_seeking_playhead_and_no_recent_provider_pressure() {
         for cooled in [true, false] {
             let p = real_test_policy();
             if cooled {
@@ -1275,7 +1455,60 @@ mod tests {
             p.note_pressure(7);
             assert!(!dial(42));
             assert_eq!(p.charged_connections(7), usize::from(!cooled));
+            let recovery = p.now() + MINUTE;
+            set_clock(&p, recovery - 1);
+            for _ in 0..4 {
+                p.acquire_with_pacing(42, 7, 9, false, false, false, 1, true, || false).unwrap();
+            }
+            p.commit_seek(42, new_seek_fence());
+            assert!(!dial(42));
+            set_clock(&p, recovery);
+            assert!(dial(42), "pressure must expire after one minute");
         }
+    }
+
+    #[test]
+    fn expired_network_block_allows_the_clean_seek_burst_again() {
+        let p = real_test_policy();
+        set_clock(&p, 1_000);
+        for _ in 0..4 {
+            p.acquire_with_pacing(42, 7, 9, false, false, false, 1, true, || false).unwrap();
+        }
+        p.block(7, "connection reset");
+        p.block(7, "network timeout");
+        p.commit_seek(42, new_seek_fence());
+        let dial = || p.pace(42, 7, 9, Start::TryDial { request: true },
+            false, false, 1, true, || false);
+        set_clock(&p, 1_999);
+        assert!(dial().is_err());
+        set_clock(&p, 2_000);
+        assert!(dial().unwrap(), "an expired nonzero deadline cannot disable the extra starts");
+    }
+
+    #[test]
+    fn repeated_starts_leave_the_eighth_dial_and_get_for_the_newest_commit() {
+        let p = real_test_policy();
+        let dial = Start::TryDial { request: true };
+        let start = |kind, generation| p.pace(42, 7, 9, kind, false, false, generation, true, || false);
+        p.commit_seek(42, new_seek_fence());
+        for _ in 0..7 {
+            assert!(start(dial, 1).unwrap());
+            assert!(start(Start::Request, 1).unwrap());
+        }
+        assert!(!start(dial, 1).unwrap(), "continuations cannot spend the reserved place");
+        p.supersede(42, 2);
+        p.commit_seek(42, new_seek_fence());
+        assert!(start(dial, 1).is_err(), "stale generation is withdrawn");
+        for _ in 0..2 {
+            assert!(start(Start::CheckDial { request: true }, 2).unwrap());
+        }
+        assert!(start(dial, 2).unwrap());
+        assert!(start(Start::Request, 2).unwrap(), "the dial did not spend the reserved GET");
+        p.commit_seek(42, new_seek_fence());
+        assert!(!start(dial, 3).unwrap(), "no ninth start and no refund for an abandoned seek");
+        let nodes = p.nodes.lock().unwrap();
+        assert_eq!(nodes[0].requests.len(), 8);
+        assert_eq!(nodes[0].connections.len(), 8);
     }
 
     #[test]
@@ -1583,21 +1816,104 @@ mod tests {
         policy.throttle(9, Some(45));
         assert!(!policy.media_lane_ready(8, 9));
         set_clock(&policy, 45_001);
+        assert!(policy.provider_ready(9));
+        assert!(!policy.media_lane_ready(8, 9));
+        set_clock(&policy, MINUTE);
         assert!(policy.media_lane_ready(8, 9));
         let leases: Vec<_> = (0..3).map(|_| policy.acquire_connection(8, 9, 2, 1, || false).unwrap()).collect();
         assert!(!policy.media_lane_ready(8, 9));
         drop(leases);
         policy.block(9, "fixture unavailable");
+        assert!(policy.media_lane_ready(8, 9), "first failure allows a fast retry");
+        policy.block(9, "fixture unavailable");
         assert!(!policy.media_lane_ready(8, 9));
     }
 
     #[test]
-    fn only_known_final_media_nodes_get_interactive_seek_pacing() {
+    fn shared_pressure_holds_back_torbox_helpers_without_stopping_playback() {
+        let policy = real_test_policy();
+        let uri = "https://edge.tb-cdn.pw/movie".parse().unwrap();
+        let host = key(&uri);
+        policy.note_pressure(host);
+        assert!(policy.is_media_host(&uri));
+        assert!(policy.pace(8, host, 10, Start::TryDial { request: true },
+            false, false, 1, true, || false).unwrap());
+        set_clock(&policy, MINUTE - 1);
+        assert!(!policy.media_lane_ready(8, host));
+        assert!(!policy.can_reopen_media(8, host, 10));
+        set_clock(&policy, MINUTE);
+        assert!(policy.can_reopen_media(8, host, 10));
+    }
+
+    #[test]
+    fn only_known_final_media_nodes_get_interactive_seek_pacing_without_range_proof() {
         assert!(is_torbox_media_host("nexus-170.apac.tb-cdn.pw"));
         assert!(is_torbox_media_host("Node.TB-CDN.PW."));
         for host in ["api.torbox.app", "example.org", "tb-cdn.pw.evil.invalid",
             "fake-tb-cdn.pw", "tb-cdn.pw", ""] {
             assert!(!is_torbox_media_host(host));
+        }
+    }
+
+    #[test]
+    fn final_verified_range_promotes_only_that_authority_and_only_playback() {
+        let policy = real_test_policy();
+        let uri = "https://edge.example/movie?token=a".parse().unwrap();
+        let alias = "https://EDGE.example:443/other?token=b".parse().unwrap();
+        let other_port = "https://edge.example:8443/movie".parse().unwrap();
+        let redirect = "https://addon.example/redirect".parse().unwrap();
+        let host = key(&uri);
+        let headers = media_headers();
+        policy.observe_response(&redirect, 302, &headers, 7);
+        policy.observe_response(&uri, 200, &headers, 7);
+        policy.observe_response(&uri, 206, &headers, 8);
+        assert!(!policy.is_media_host(&uri));
+        let dial = |generation| policy.pace(42, host, 9, Start::TryDial { request: true },
+            false, false, generation, false, || false).unwrap();
+        for n in 0..6 {
+            set_clock(&policy, n * 1_500);
+            assert!(dial(1));
+        }
+        set_clock(&policy, 10_000);
+        assert!(!dial(1), "ordinary hosts keep the six-start minute gate");
+        policy.observe_response(&uri, 206, &headers, 7);
+        assert!(policy.is_media_host(&alias));
+        assert!(!policy.is_media_host(&other_port));
+        assert!(!policy.is_media_host(&redirect));
+        assert!(!dial(0), "unscoped metadata still pays strict pacing");
+        assert!(!policy.background_ready(42, host, 9, 1));
+        assert!(dial(1), "a verified playback GET can start inside the old minute window");
+        for n in 1..=13 {
+            set_clock(&policy, 10_000 + n * 2_000);
+            policy.acquire_with_pacing(42, host, 9, false, false, false, 1, false, || false).unwrap();
+        }
+        assert!(policy.can_reopen_media(42, host, 9));
+    }
+
+    #[test]
+    fn verified_media_reverts_to_strict_pacing_for_one_minute_after_429_or_503() {
+        for status in [429, 503] {
+            let p = real_test_policy();
+            let uri = "https://video-pressure.invalid/clip".parse().unwrap();
+            let host = key(&uri);
+            let headers = media_headers();
+            p.observe_response(&uri, 206, &headers, 7);
+            assert!(p.is_media_host(&uri));
+            p.observe_response(&uri, status, &ureq::http::HeaderMap::new(), 7);
+            assert_eq!(p.wait_remaining(42, Some(host)).1, (status == 429).then_some(2));
+            set_clock(&p, 2_000);
+            assert!(p.provider_ready(host));
+            p.observe_response(&uri, 206, &headers, 7);
+            assert!(!p.is_media_host(&uri), "a parallel 206 cannot cancel a pressure penalty");
+            let dial = || p.pace(42, host, 9, Start::TryDial { request: false },
+                false, false, 1, false, || false).unwrap();
+            for _ in 0..6 { assert!(dial()); }
+            set_clock(&p, MINUTE - 1);
+            assert!(!dial());
+            assert!(!p.is_media_host(&uri));
+            set_clock(&p, MINUTE);
+            assert!(p.is_media_host(&uri));
+            assert!(dial(), "media pacing resumes despite a full strict ledger");
         }
     }
 
@@ -1748,7 +2064,7 @@ mod tests {
         let policy = Policy::default();
         set_clock(&policy, 1_000);
         policy.throttle(5, retry_after_at(&headers, 0));
-        assert_eq!(throttle_until(&policy, 5), u64::MAX);
+        assert_eq!(throttle_until(&policy, 5), 301_000, "oversized delays cap at five minutes");
     }
 
     #[test]
@@ -1759,18 +2075,19 @@ mod tests {
         assert_eq!(host, key(&"https://NODE.tb-cdn.pw.:443/other".parse().unwrap()));
         assert!(policy.try_frame(7, &uri, 1, 1));
         policy.throttle(host, Some(7200));
-        set_clock(&policy, 3_600_000);
+        assert_eq!(policy.wait_remaining(7, Some(host)), (None, Some(300)));
+        set_clock(&policy, 100_000);
         policy.throttle(host, Some(30));
-        assert_eq!(policy.wait_remaining(7, Some(host)), (None, Some(3600)));
+        assert_eq!(policy.wait_remaining(7, Some(host)), (None, Some(200)));
         assert!(!policy.try_frame(7, &uri, 1, 1));
         assert!(!policy.try_scene_preview(7, &uri, 1, 1));
         assert!(!policy.background_ready(7, host, 1, 1));
         assert!(policy.acquire_connection(7, host, 0, 1, || false).is_err());
         assert_eq!(policy.held_connections(), 0);
         assert!(policy.waiters.lock().unwrap().is_empty());
-        set_clock(&policy, 7_199_999);
+        set_clock(&policy, 299_999);
         assert!(!policy.provider_ready(host));
-        set_clock(&policy, 7_200_000);
+        set_clock(&policy, 300_000);
         assert!(policy.try_frame(7, &uri, 1, 1));
         let permit = policy.acquire_connection(7, host, 0, 1, || false).unwrap();
         assert_eq!(policy.held_connections(), 1);
@@ -1797,49 +2114,125 @@ mod tests {
 
     #[test]
     fn throttle_cools_the_host_until_retry_after_then_acquire_resumes() {
-        let policy = std::sync::Arc::new(Policy::default());
-        policy.throttle(7, Some(5));
-        assert_eq!(throttle_until(&policy, 7), 30_000, "five seconds clamps to the thirty-second floor");
-        set_clock(&policy, 29_999);
-        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = entered.clone();
+        let policy = real_test_policy();
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("retry-after", "2".parse().unwrap());
+        assert_eq!(policy.throttle(7, retry_after(&headers)), 2_000);
+        assert_eq!(policy.throttle(8, Some(0)), 1_000);
+        assert_eq!(policy.throttle(9, Some(5)), 5_000);
+        assert_eq!(policy.throttle(10, Some(301)), 300_000);
+        set_clock(&policy, 1_999);
+        let parked = observe_parking(&policy);
         let waiting = policy.clone();
-        let waiter = std::thread::spawn(move || waiting.acquire(0, 7, 1, false, false, false, 0, || {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            false
-        }));
-        while !entered.load(std::sync::atomic::Ordering::SeqCst) {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let waiter = std::thread::spawn(move ||
+            waiting.acquire(0, 7, 1, false, false, false, 0, || false));
+        assert_eq!(parked.recv_timeout(Duration::from_secs(2)).unwrap(), OriginWait::Cooldown);
         assert!(!waiter.is_finished(), "acquire must wait out the cooldown");
-        set_clock(&policy, 30_000);
+        set_clock(&policy, 2_000);
         policy.wake();
         assert!(waiter.join().unwrap().is_ok());
     }
 
     #[test]
-    fn throttle_defaults_to_five_minutes_and_does_not_block_the_node() {
-        let policy = Policy::default();
-        policy.throttle(8, None);
-        assert_eq!(throttle_until(&policy, 8), 300_000);
-        for _ in 0..3 { policy.throttle(9, Some(5)); }
-        assert_eq!(policy.status(9), (None, 0));
+    fn bare_429_ladder_deduplicates_parallel_lanes_and_resets_after_a_clean_minute() {
+        let p = real_test_policy();
+        let mut now = 0;
+        for seconds in [2, 5, 15, 30, 30] {
+            set_clock(&p, now);
+            let deadline = now + seconds * 1_000;
+            assert_eq!(p.throttle(8, None), deadline);
+            assert_eq!(p.wait_remaining(42, Some(8)), (None, Some(seconds)));
+            assert_eq!(p.status(8), (None, 0), "cooldown is not a network refusal");
+            for delta in [0, 1, 1_500, 1_999] {
+                set_clock(&p, now + delta);
+                assert_eq!(p.throttle(8, None), deadline, "dedupe must not extend the wave");
+            }
+            now = deadline;
+        }
+        assert_eq!(p.throttle(9, None), p.now() + 2_000, "hosts do not share strikes");
+        let last = p.now();
+        set_clock(&p, last + MINUTE);
+        assert_eq!(p.throttle(8, None), p.now() + 2_000);
     }
 
     #[test]
-    fn blocked_node_is_refused_and_reports_thirty_minutes() {
-        let policy = Policy::default();
-        policy.block(7, "connection reset");
-        let (reason, seconds) = policy.status(7);
-        assert_eq!(reason, Some("connection reset"));
-        assert!(seconds > 1700 && seconds <= 1800);
-        assert!(policy.acquire(0, 7, 11, false, false, false, 0, || false).is_err());
-        assert!(policy.acquire(0, 7, 11, true, false, false, 0, || false).is_err());
+    fn simultaneous_429s_are_one_strike_and_an_explicit_deadline_still_wins() {
+        let p = real_test_policy();
+        let lanes: Vec<_> = (0..3).map(|_| {
+            let lane = p.clone();
+            std::thread::spawn(move || lane.throttle(7, None))
+        }).collect();
+        for lane in lanes { assert_eq!(lane.join().unwrap(), 2_000); }
+        set_clock(&p, 2_000);
+        assert_eq!(p.throttle(7, None), 7_000);
+        set_clock(&p, 2_500);
+        assert_eq!(p.throttle(7, Some(12)), 14_500);
+        assert_eq!(p.throttle(7, None), 14_500);
+        assert_eq!(p.throttle(7, Some(1)), 14_500);
+        set_clock(&p, 14_500);
+        assert_eq!(p.throttle(7, None), 29_500);
     }
 
     #[test]
-    fn per_file_and_global_budgets_match_the_host_limits() {
+    fn consecutive_network_failures_back_off_by_host_and_good_responses_reset_immediately() {
+        let p = real_test_policy();
+        let uri = "https://node.example/clip".parse().unwrap();
+        let host = key(&uri);
+        let mut now = 500;
+        for seconds in [0, 1, 2, 5, 15, 30, 30] {
+            set_clock(&p, now);
+            p.block(host, "connection reset");
+            assert_eq!(p.status(host), ((seconds > 0).then_some("connection reset"), seconds));
+            assert_eq!(p.provider_ready(host), seconds == 0);
+            assert!(p.provider_ready(host.wrapping_add(1)));
+            if seconds == 0 {
+                p.acquire(0, host, 11, false, false, false, 0, || false).unwrap();
+            } else {
+                assert!(p.acquire(0, host, 11, false, false, false, 0, || false).is_err());
+                assert!(p.acquire(0, host, 11, true, false, false, 0, || false).is_err());
+                now += seconds * 1000;
+                set_clock(&p, now - 1);
+                assert_eq!(p.status(host), (Some("connection reset"), 1));
+            }
+        }
+        for status in [206, 200] {
+            p.observe_response(&uri, status, &media_headers(), 7);
+            assert!(p.provider_ready(host));
+            p.block(host, "connection refused");
+            assert_eq!(p.status(host), (None, 0));
+            p.block(host, "network timeout");
+            assert_eq!(p.status(host), (Some("network timeout"), 1));
+        }
+    }
+
+    #[test]
+    fn expired_url_never_bans_its_host_and_same_host_renewal_keeps_provider_cooldowns() {
+        let p = real_test_policy();
+        let scope = 9_750_342;
+        install_test_policy(scope, p.clone());
+        let old = "https://edge.example/movie?token=old".parse().unwrap();
+        let fresh = "https://EDGE.example:443/movie?token=fresh";
+        let host = key(&old);
+        p.observe_response(&old, 403, &ureq::http::HeaderMap::new(), 0);
+        for _ in 0..3 { p.block(host, refusal(403).unwrap()); }
+        assert!(p.provider_ready(host), "an expired link is a URL failure");
+        let renew = || crate::transport::scoped_scope(scope, || clear_host_block_for_url(fresh));
+        p.block(host, "network timeout");
+        p.block(host, "connection refused");
+        assert!(!p.provider_ready(host));
+        renew();
+        assert!(p.provider_ready(host));
+        p.block(host, "connection reset");
+        assert_eq!(p.status(host), (None, 0), "renewal also resets the network strike count");
+        p.throttle(host, Some(2));
+        renew();
+        assert_eq!(p.wait_remaining(scope, Some(host)), (None, Some(2)));
+        assert!(!p.provider_ready(host));
+        remove_test_policy(scope);
+    }
+
+    #[test]
+    fn strict_file_budget_keeps_the_rolling_guard_for_unverified_hosts() {
         let mut gate = Gate::default();
         for now in [0, 1000, 2000, 3000] {
             assert_eq!(gate_delay(&mut gate, now, false, false), 0);
@@ -1856,18 +2249,20 @@ mod tests {
     }
 
     #[test]
-    fn file_identity_survives_mints_and_block_seconds_are_configurable() {
+    fn file_identity_survives_mints_and_network_overrides_can_only_shorten_the_cap() {
         assert_eq!(file_identity("https://h/p?token=a"), file_identity("https://h/p?token=b"));
         assert_ne!(file_identity("https://h/p1?token=a"), file_identity("https://h/p2?token=a"));
-        assert_eq!(block_ms(None), 1_800_000);
-        assert_eq!(block_ms(Some("60")), 60_000);
-        assert_eq!(block_ms(Some("0")), 1_800_000);
+        assert_eq!(block_ms(None), 30_000);
+        assert_eq!(block_ms(Some("1800")), 30_000);
+        assert_eq!(block_ms(Some("7")), 7_000);
+        assert_eq!(block_ms(Some("0")), 30_000);
+        assert_eq!(block_ms(Some("18446744073709551615")), 30_000);
         assert_eq!(refusal(403), Some("origin forbidden"));
         assert_eq!(refusal(429), None);
     }
 
     #[test]
-    fn strict_sliding_request_and_connection_budgets() {
+    fn unverified_origins_keep_strict_sliding_request_and_connection_budgets() {
         let mut node = Node::default();
         for now in [0, 1000, 2000, 3000] {
             assert_eq!(delay(&mut node, now, false, false), 0);
@@ -1993,7 +2388,7 @@ mod tests {
     }
 
     #[test]
-    fn speculative_work_keeps_demand_headroom_and_refusal_blocks_thirty_minutes() {
+    fn speculative_work_keeps_demand_headroom_and_network_block_ends_at_its_deadline() {
         let mut node = Node::default();
         node.requests.extend([0, 1000]);
         assert_eq!(delay(&mut node, 1000, false, true), 4000);
@@ -2001,9 +2396,9 @@ mod tests {
         node.connections.extend([0, 1000, 2000, 3000]);
         assert_eq!(delay(&mut node, 4000, true, true), 58000);
         assert_eq!(delay(&mut node, 4000, true, false), 0);
-        node.blocked_until = BLOCK_MS;
-        assert_eq!(delay(&mut node, BLOCK_MS - 1, false, false), 1);
-        assert_eq!(delay(&mut node, BLOCK_MS, false, false), 0);
+        node.blocked_until = 30_000;
+        assert_eq!(delay(&mut node, 29_999, false, false), 1);
+        assert_eq!(delay(&mut node, 30_000, false, false), 0);
     }
 
     #[test]
@@ -2020,14 +2415,14 @@ mod tests {
     fn bounded_node_table_never_evicts_recent_budgets_or_blocked_nodes() {
         let mut nodes = Vec::new();
         for key in 0..64 {
-            Policy::node(&mut nodes, key, 0).unwrap().blocked_until = BLOCK_MS;
+            Policy::node(&mut nodes, key, 0).unwrap().throttle_until = MINUTE + 1;
         }
         assert!(Policy::node(&mut nodes, 65, MINUTE).is_none());
-        nodes[0].blocked_until = 0;
+        nodes[0].throttle_until = 0;
         assert!(Policy::node(&mut nodes, 65, MINUTE - 1).is_none());
         assert!(Policy::node(&mut nodes, 65, MINUTE).is_some());
         assert_eq!(nodes.len(), 64);
-        assert!(nodes.iter().any(|node| node.key == 63 && node.blocked_until == BLOCK_MS));
+        assert!(nodes.iter().any(|node| node.key == 63 && node.throttle_until == MINUTE + 1));
     }
     #[test]
     fn live_cap_defaults_to_four_and_allows_only_lower_overrides() {

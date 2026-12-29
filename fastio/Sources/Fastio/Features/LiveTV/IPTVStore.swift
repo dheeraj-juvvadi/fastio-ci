@@ -36,25 +36,30 @@ enum IPTVRetirement {
 /// A name that is not printable ASCII has `start == -1` and keeps the
 /// locale-aware comparison.
 private struct IPTVNameTable: Sendable {
-    let bytes: [UInt8]
-    let starts: [Int32]
-    let ends: [Int32]
+    private(set) var bytes: [UInt8] = []
+    private(set) var starts: [Int32] = []
+    private(set) var ends: [Int32] = []
 
-    init(_ channels: [IPTVChannel]) {
-        var bytes: [UInt8] = []
-        var starts: [Int32] = [], ends: [Int32] = []
-        starts.reserveCapacity(channels.count); ends.reserveCapacity(channels.count)
-        for channel in channels {
-            let utf8 = channel.name.utf8
-            if utf8.allSatisfy({ (32..<127).contains($0) }) {
-                starts.append(Int32(bytes.count))
-                bytes.append(contentsOf: utf8.lazy.map { (65...90).contains($0) ? $0 + 32 : $0 })
-                ends.append(Int32(bytes.count))
-            } else {
-                starts.append(-1); ends.append(-1)
+    init(count: Int) {
+        starts.reserveCapacity(count)
+        ends.reserveCapacity(count)
+    }
+
+    mutating func append(_ name: String) {
+        // Fold while validating, in the same pass that builds the group
+        // buckets. A non-ASCII name keeps the locale-aware search path.
+        let start = bytes.count
+        for byte in name.utf8 {
+            guard byte >= 32, byte < 127 else {
+                bytes.removeLast(bytes.count - start)
+                starts.append(-1)
+                ends.append(-1)
+                return
             }
+            bytes.append(byte >= 65 && byte <= 90 ? byte + 32 : byte)
         }
-        self.bytes = bytes; self.starts = starts; self.ends = ends
+        starts.append(Int32(start))
+        ends.append(Int32(bytes.count))
     }
 }
 
@@ -74,30 +79,39 @@ final class IPTVChannelIndex: Sendable {
     private let positions: [String: Int32]
     private let names: IPTVNameTable
 
-    init(channels: [IPTVChannel]) {
+    convenience init(channels: [IPTVChannel]) {
+        self.init(channels: channels, checkCancellation: {})
+    }
+
+    init(channels: [IPTVChannel], checkCancellation: () throws -> Void) rethrows {
         self.channels = channels
+        var names = IPTVNameTable(count: channels.count)
         var slots: [String: Int] = [:]
         var buckets: [[Int32]] = []
         var positions: [String: Int32] = [:]
         positions.reserveCapacity(channels.count)
         for (offset, channel) in channels.enumerated() {
+            if offset & 255 == 0 { try checkCancellation() }
             let position = Int32(offset)
+            names.append(channel.name)
             if positions[channel.id] == nil { positions[channel.id] = position }
             if let slot = slots[channel.group] { buckets[slot].append(position) }
             else { slots[channel.group] = buckets.count; buckets.append([position]) }
         }
+        try checkCancellation()
         let order = slots.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        try checkCancellation()
         groups = order
         members = order.map { buckets[slots[$0]!] }
         groupCounts = members.map(\.count)
         groupSlots = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
         self.positions = positions
-        names = IPTVNameTable(channels)
+        self.names = names
     }
 
     deinit {
         guard !channels.isEmpty else { return }
-        IPTVRetirement.retire((channels, members, groupSlots, positions, names, groups))
+        IPTVRetirement.retire((channels, members, groupSlots, positions, names, groups, groupCounts))
     }
 
     func contains(id: String) -> Bool { positions[id] != nil }
@@ -189,7 +203,9 @@ private extension IPTVProvider {
         async throws -> (index: IPTVChannelIndex?, guideURL: URL?, summary: IPTVLineupSummary) {
         let result = try await lineup(source, connection: connection)
         try Task.checkCancellation()
-        let index = result.channels == current.channels ? nil : IPTVChannelIndex(channels: result.channels)
+        let index: IPTVChannelIndex?
+        if result.channels == current.channels { index = nil }
+        else { index = try IPTVChannelIndex(channels: result.channels) { try Task.checkCancellation() } }
         let sameGuide = index == nil && result.guideURL == guideURL
         let summary = IPTVLineupSummary(count: result.channels.count, skipped: result.skipped,
                                         fetchedAt: sameGuide ? fetchedAt : nil)
@@ -403,8 +419,7 @@ struct IPTVGuideFreshness {
     }
 
     /// Briefly retain the interactive index for an immediate switch back.
-    /// Large lineups have the most to reclaim and already have a local
-    /// archive for reopening without a provider round trip.
+    /// Start reclaiming the largest lineups first.
     static func indexGracePeriod(channelCount: Int) -> Duration {
         switch channelCount {
         case 20_000...: .milliseconds(750)
@@ -413,8 +428,8 @@ struct IPTVGuideFreshness {
         }
     }
 
-    /// Start the conversion while the guide is still hot. Release the index
-    /// only after both the grace period and a successful archive.
+    /// A quick return cancels the grace period without compressing anything.
+    /// Only drop the interactive index after a successful archive.
     @discardableResult
     func retireLargeLineup(after delay: Duration? = nil,
                            releaseRows: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
@@ -425,15 +440,14 @@ struct IPTVGuideFreshness {
         let run = generation
         let deadline = ContinuousClock.now.advanced(by: delay ?? Self.indexGracePeriod(channelCount: channels.count))
         let identity = channelIndex.id
-        packing = Task { [weak self] in
+        packing = Task(priority: .utility) { [weak self] in
             defer { if !Task.isCancelled { self?.packing = nil } }
-            guard self?.valid(run) == true, self?.loaded == source, self?.channelIndex.id == identity,
-                  let result = await self?.archiveForDeparture(), self?.valid(run) == true else { return }
-            if result.byteCount <= 2 * 1024 * 1024 { self?.reusableArchive = result }
             if ContinuousClock.now < deadline {
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             }
-            guard let self, self.valid(run), self.loaded == source, self.channelIndex.id == identity,
+            guard self?.valid(run) == true, self?.loaded == source, self?.channelIndex.id == identity,
+                  let result = await self?.archiveForDeparture(),
+                  let self, self.valid(run), self.loaded == source, self.channelIndex.id == identity,
                   !self.loading, !self.guideLoading else { return }
             self.archive = result
             self.reusableArchive = nil

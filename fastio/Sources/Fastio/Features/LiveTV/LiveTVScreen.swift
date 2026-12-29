@@ -48,7 +48,11 @@ struct LiveTVScreen: View {
         playback = Playback(player: player, channel: channel)
         observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             if item.status != .unknown {
-                Task { @MainActor [weak self] in self?.itemStatusChanged(item) }
+                // A late KVO delivery must not keep a retired HLS item
+                // alive until the main actor drains its callbacks.
+                Task { @MainActor [weak self, weak item] in
+                    if let item { self?.itemStatusChanged(item) }
+                }
             }
         }
         failureObserver = NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
@@ -115,9 +119,9 @@ struct LiveTVScreen: View {
     }
 
     private func itemStatusChanged(_ item: AVPlayerItem) {
+        guard var current = playback, current.player.currentItem === item, !current.failed else { return }
         if item.status == .failed { markFailed(item); return }
-        guard item.status == .readyToPlay, var current = playback, current.player.currentItem === item,
-              !current.ready, !current.failed else { return }
+        guard item.status == .readyToPlay, !current.ready else { return }
         current.ready = true
         playback = current
     }
@@ -281,7 +285,7 @@ struct ProfileLiveTV: View {
 private enum LiveTVStage: Int, CaseIterable, Comparable {
     // Each stage mounts one more small view type on its own run-loop turn,
     // so first-mount type and AppKit setup never lands in a single turn.
-    case canvas = -1, title, header, controls, hero, strip, grid, firstRows, rows
+    case canvas = -1, title, metadata, header, controls, hero, strip, grid, rows
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
@@ -321,7 +325,7 @@ private struct VisibleLiveTV: View {
                     let prepared = await heading
                     guard !Task.isCancelled else { return }
                     title = prepared
-                } else if next == .header {
+                } else if next == .metadata {
                     playback.observeOtherPlayback(playbackActivity ?? PlayerBridge.shared.$state)
                 }
                 stage = next
@@ -368,13 +372,18 @@ private struct VisibleLiveTV: View {
     }
 
     private var page: LiveTVPage {
-        guard stage >= .header else { return LiveTVPage(title: title) }
+        guard stage >= .metadata else { return LiveTVPage(title: title) }
         let source = store.selected
         let loading = store.loading
         let awaitingLineup = store.awaitingLineup
         let label = source.map { source in
             guard !awaitingLineup, let summary = store.summary else { return source.kind.rawValue }
             return source.kind.rawValue + " · " + summary.label
+        }
+        // Give the first monospaced label its own layout before mounting
+        // the two native menus and their focus and accessibility state.
+        guard stage >= .header else {
+            return LiveTVPage(title: title, header: LiveTVSourceHeader(label: label, controls: nil, status: nil))
         }
         let controls = LiveTVSourceControls(store: store, sources: store.document.sources, selected: source,
                                             loading: loading, showEditorButton: stage >= .controls, problem: $problem,
@@ -417,7 +426,7 @@ private struct LiveTVPage: View {
             if let title { LiveTVHeading(title: title, source: header) }
             if let listings {
                 listings.transition(.identity)
-            } else if let header, header.controls.selected == nil {
+            } else if let controls = header?.controls, controls.selected == nil {
                 LiveTVEmptySource()
                 Spacer(minLength: 0)
             }
@@ -447,13 +456,13 @@ private struct LiveTVHeading: View {
 
 private struct LiveTVSourceHeader: View {
     let label: String?
-    let controls: LiveTVSourceControls
+    let controls: LiveTVSourceControls?
     let status: LiveTVSourceStatus?
 
     var body: some View {
         if let label { LiveTVSourceMetadata(label: label) }
         else { Spacer(minLength: 12) }
-        controls
+        if let controls { controls }
     }
 }
 
@@ -467,6 +476,7 @@ private struct LiveTVListings: View {
     let stage: LiveTVStage
     let probe: LiveTVRenderProbe?
     @Binding var problem: String?
+    @State private var showingPlayer = false
 
     var body: some View {
         GeometryReader { pane in
@@ -475,12 +485,24 @@ private struct LiveTVListings: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .task(id: playback.player != nil) {
+            guard playback.player != nil else {
+                if showingPlayer { showingPlayer = false }
+                return
+            }
+            // A navigation transaction can flush a pending tune synchronously.
+            // Playback already started. Only build the player controls if
+            // this pane is still mounted after the current layout.
+            await BrowseMount.afterLayout()
+            guard !Task.isCancelled, playback.player != nil else { return }
+            showingPlayer = true
+        }
     }
 
     @ViewBuilder private func page(width: CGFloat) -> some View {
         let index = store.channelIndex
         let marks = store.favoriteIDs
-        let playing = playback.channel
+        let playing = showingPlayer ? playback.channel : nil
         let picture = LiveTVPictureLayout(width: width)
         if let playing {
             LiveTVHero(playback: playback, schedule: store.guide.schedule(for: playing),
@@ -498,7 +520,7 @@ private struct LiveTVListings: View {
         }
         if stage >= .grid {
             LiveTVFilteredGuide(index: index, guide: store.guide, favorites: marks, playingID: playing?.id,
-                                clock: clock, probe: probe, rowLimit: stage == .rows ? .max : stage == .firstRows ? 4 : 0,
+                                clock: clock, probe: probe, rowLimit: stage == .rows ? .max : 0,
                                 filters: filters, loading: store.awaitingLineup, hasError: store.error != nil,
                                 play: { tune($0) },
                                 toggleFavorite: { channel in apply { try store.toggleFavorite(channel) } })
@@ -851,7 +873,7 @@ private struct LiveTVChannelSearch: View {
             } else {
                 Spacer(minLength: 0)
             }
-            LiveTVFindField(query: $filters.query).frame(width: 220, height: 26)
+            LiveTVFindField(query: $filters.query)
         }
         .frame(height: 36)
     }

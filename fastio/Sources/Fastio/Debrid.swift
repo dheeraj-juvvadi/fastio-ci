@@ -360,10 +360,8 @@ public final class TorBoxClient: DebridProvider, Sendable {
     private func mintURL(torrentID: String, fileID: Int?, cacheKey: String) async throws -> URL {
         let host = baseURL.host ?? "api.torbox.app"
         // A 429 is not an expired link: never mint while the host is blocked.
-        if await RateLimiter.shared.isBlocked(host: host) {
-            let wait = await RateLimiter.shared.blockedFor(host: host)
-            throw DebridError.rateLimited(retryAfter: wait)
-        }
+        let wait = await RateLimiter.shared.blockedFor(host: host)
+        if wait > 0 { throw DebridError.rateLimited(retryAfter: wait) }
 
         var query: [(String, String)] = [
             ("token", apiKey),
@@ -419,15 +417,23 @@ public final class TorBoxClient: DebridProvider, Sendable {
         let http: HTTPURLResponse
         do {
             (data, http) = try await HTTP.data(for: request, kind: kind)
+        } catch is RateLimiter.WaitError {
+            let wait = await RateLimiter.shared.blockedFor(host: url.host ?? "")
+            if wait > 0 { throw DebridError.rateLimited(retryAfter: wait) }
+            throw DebridError.transport(description: "The provider request could not complete.")
         } catch {
             throw DebridError.transport(description: "The provider request could not complete.")
         }
 
         if !(200..<300).contains(http.statusCode) {
-            let envelope = try? JSONDecoder().decode(TorBoxErrorEnvelope.self, from: data)
             if http.statusCode == 429 || http.statusCode >= 500 {
-                throw DebridError.rateLimited(retryAfter: RetryAfterParser.seconds(from: http))
+                // HTTP has already applied this response to the host. Pass
+                // its actual delay through to renewal without a second strike.
+                let wait = await RateLimiter.shared.blockedFor(host: url.host ?? "")
+                let advertised = RetryAfterParser.advertised(by: http)
+                throw DebridError.rateLimited(retryAfter: max(advertised ?? 0, ceil(wait)))
             }
+            let envelope = try? JSONDecoder().decode(TorBoxErrorEnvelope.self, from: data)
             if let code = envelope?.error, !code.isEmpty {
                 let detail = envelope?.detail.map { " — \($0)" } ?? ""
                 throw DebridError.api(message: "HTTP \(http.statusCode): \(code)\(detail)")

@@ -287,7 +287,7 @@ actor NvpDaemonClient {
     private var socketRestarts: [Date] = []
     private var restartBlockedUntil = Date.distantPast
     private var socketRestartInFlight = false
-    /// Test-only: replace the `/usr/bin/nice nvp daemon` command line.
+    /// Test-only: replace the `nvp daemon` command line.
     nonisolated(unsafe) static var spawnOverride: (@Sendable () -> Process)?
 
     private init() {}
@@ -663,7 +663,7 @@ actor NvpDaemonClient {
     /// Only a seek on the submitted proxy may retire old origin demand.
     /// Negotiate lazily so older helpers and initial playback pay no extra round trip.
     @discardableResult
-    func commitSeek(key: String, owner: UUID, port: Int, serial: UInt64) async -> Bool {
+    func commitSeek(key: String, owner: UUID, port: Int, serial: UInt64, targetSeconds: Double? = nil) async -> Bool {
         guard !Task.isCancelled, !stopping, let socket = connection, activeKey == key,
               let current = preparation, current.submitted, current.key == key, current.owner == owner,
               case .ready(let url)? = current.result, url.port == port, let generation = current.generation,
@@ -676,9 +676,10 @@ actor NvpDaemonClient {
         }
         guard supportsSeekCommit == true, !Task.isCancelled, !stopping,
               preparation === current, current.lastSeekSerial == serial else { return false }
-        let reply = try? await request(["op": "seek_commit", "key": key, "owner": owner.uuidString,
-                                        "generation": generation, "proxy_port": port, "seek_serial": serial],
-                                       connectedOnly: true)
+        var payload: [String: Any] = ["op": "seek_commit", "key": key, "owner": owner.uuidString,
+                                      "generation": generation, "proxy_port": port, "seek_serial": serial]
+        if let targetSeconds, targetSeconds.isFinite, targetSeconds >= 0 { payload["target_s"] = targetSeconds }
+        let reply = try? await request(payload, connectedOnly: true)
         return reply?.ok == true && preparation === current && current.lastSeekSerial == serial
     }
 
@@ -1317,8 +1318,8 @@ actor NvpDaemonClient {
             return
         }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/nice")
-        process.arguments = ["-n", "10", binary, "daemon", "--control", Self.socketPath]
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["daemon", "--control", Self.socketPath]
         var environment = ProcessInfo.processInfo.environment
         let inheritedPath = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + inheritedPath

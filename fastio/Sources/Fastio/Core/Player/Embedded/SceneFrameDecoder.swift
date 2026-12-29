@@ -4,8 +4,12 @@ import CoreGraphics
 import Foundation
 
 /// Owned by one ScenePreview actor. Keep the codec warm across independent
-/// keyframes. Local movie seeks and unsupported samples use the mpv reader.
+/// keyframes. The separate mpv reader is only for local movie seeks.
 final class SceneFrameDecoder {
+    // CSceneDecode.h fixes the caller-owned BGRA buffer at this stride.
+    private static let outputStride = 320 * 4
+    static let outputCapacity = outputStride * 180
+    private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
     private var direct: OpaquePointer?
     private var handle: OpaquePointer?
     deinit { close() }
@@ -17,11 +21,18 @@ final class SceneFrameDecoder {
         handle = nil
     }
 
-    func decode(_ packet: Data) -> CGImage? {
-        guard !Task.isCancelled, !packet.isEmpty else { return nil }
+    func decode(_ packet: Data, container: String? = nil) -> CGImage? {
+        guard !Task.isCancelled, (8...8 * 1024 * 1024).contains(packet.count) else { return nil }
+        // Older helpers supply no container hint. Never let a header override
+        // the bytes or ask libavformat to try arbitrary demuxers.
+        let kind: String
+        if packet.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { kind = "mkv" }
+        else if packet.dropFirst(4).starts(with: "ftyp".utf8) { kind = "mp4" }
+        else { return nil }
+        guard container == nil || container == kind else { return nil }
         if direct == nil { direct = scene_decoder_create() }
-        let stride = 320 * 4
-        var pixels = Data(count: stride * 180)
+        guard let direct else { return nil }
+        var pixels = Data(count: Self.outputCapacity)
         var width: Int32 = 0, height: Int32 = 0
         let decoded = packet.withUnsafeBytes { input in
             pixels.withUnsafeMutableBytes { output in
@@ -29,22 +40,12 @@ final class SceneFrameDecoder {
                              output.bindMemory(to: UInt8.self).baseAddress, output.count, &width, &height)
             }
         }
-        guard decoded == 1, !Task.isCancelled,
-              let provider = CGDataProvider(data: pixels as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        guard decoded == 1, (1...320).contains(width), (1...180).contains(height), !Task.isCancelled,
+              let provider = CGDataProvider(data: pixels as CFData), let space = Self.colorSpace else { return nil }
         return CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8,
-                       bitsPerPixel: 32, bytesPerRow: stride, space: space,
+                       bitsPerPixel: 32, bytesPerRow: Self.outputStride, space: space,
                        bitmapInfo: [CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue), .byteOrder32Little],
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-    }
-
-    func load(packet: Data, in directory: URL) -> CGImage? {
-        if let image = decode(packet) { return image }
-        guard !Task.isCancelled else { return nil }
-        let file = directory.appendingPathComponent(UUID().uuidString + ".mkv")
-        defer { try? FileManager.default.removeItem(at: file) }
-        guard (try? packet.write(to: file, options: .atomic)) != nil else { return nil }
-        return load(file: file)
     }
 
     static func image(file: URL, at seconds: Double?) -> CGImage? {

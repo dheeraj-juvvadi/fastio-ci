@@ -10,6 +10,12 @@ struct LiveTVFindField: NSViewRepresentable {
     func updateNSView(_ field: Field, context: Context) { field.connect($query) }
     static func dismantleNSView(_ field: Field, coordinator: ()) { field.disconnect() }
 
+    // Keep the search slot independent of the placeholder, the current
+    // query and the field editor's changing intrinsic width.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Field, context: Context) -> CGSize? {
+        CGSize(width: 220, height: 26)
+    }
+
     final class Field: NSTextField, NSTextFieldDelegate {
         private var query: Binding<String>?
         private var lastQuery: String?

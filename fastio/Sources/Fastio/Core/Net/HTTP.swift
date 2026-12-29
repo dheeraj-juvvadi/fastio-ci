@@ -124,10 +124,8 @@ public enum HTTP {
             await RateLimiter.shared.recordFailure(
                 host: host,
                 status: http.statusCode,
-                // The 300 s fallback is TorBox's documented window. Any other
-                // host that names no delay gets the limiter's own backoff.
-                retryAfter: kind.isTorBox ? RetryAfterParser.seconds(from: http)
-                    : RetryAfterParser.advertised(by: http),
+                // Only the limiter knows the host's recent strike history.
+                retryAfter: RetryAfterParser.advertised(by: http),
                 kind: kind
             )
         } else {
@@ -144,17 +142,24 @@ public enum RetryAfterParser {
         return value < 0 ? nil : value
     }
 
-    /// `Retry-After` is either delta-seconds or an HTTP date. TorBox often
-    /// omits it on 429, so fall back to the documented 300 s window.
+    /// Callers needing a number get zero for an unspecified server error.
+    /// In particular the region client must not turn a 5xx into a 429.
+    public static func seconds(from response: HTTPURLResponse) -> TimeInterval {
+        guard response.statusCode == 429 else { return advertised(by: response) ?? 0 }
+        let torbox = response.url?.host?.lowercased() == TorBoxClient.defaultBaseURL.host
+        return seconds(from: response, fallback: torbox ? RateLimiter.torboxRateLimit : 30)
+    }
+
+    /// `Retry-After` is either delta-seconds or an HTTP date.
     public static func seconds(
         from response: HTTPURLResponse,
-        fallback: TimeInterval = 300
+        fallback: TimeInterval
     ) -> TimeInterval {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After")?
             .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return fallback
         }
-        if let value = TimeInterval(raw) {
+        if let value = TimeInterval(raw), value.isFinite {
             return max(1, min(value, 3600))
         }
         let formatter = DateFormatter()

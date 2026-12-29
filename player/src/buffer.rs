@@ -26,6 +26,7 @@ pub(super) struct AssistProbe {
     before: u64,
     required: u64,
     mark: Option<(u64, u64, u64)>,
+    independent: Option<(u64, u64)>,
 }
 
 impl AssistProbe {
@@ -34,11 +35,20 @@ impl AssistProbe {
             before,
             required,
             mark: None,
+            independent: None,
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.mark = None;
+        self.independent = None;
+    }
+
+    /// Only a recent simultaneous measurement can justify a third socket.
+    /// A proof inherited across a partition boundary alone is insufficient.
+    pub(super) fn pair_rate(self, now: u64) -> Option<u64> {
+        let (at, rate) = self.independent?;
+        (now.checked_sub(at)? <= 2_000).then_some(rate)
     }
 
     pub(super) fn payload(
@@ -60,12 +70,14 @@ impl AssistProbe {
         let elapsed = now.saturating_sub(at);
         if now < at || elapsed > 2_000 || primary < first || helper < second {
             self.mark = current;
+            self.independent = None;
             return AssistLink::Unknown;
         }
         if elapsed < 500 {
             return AssistLink::Unknown;
         }
         self.mark = current;
+        self.independent = None;
         let main = primary - first;
         let extra = helper - second;
         // A stopped reader needs recovery, and a trickle is too noisy to
@@ -91,6 +103,7 @@ impl AssistProbe {
             && extra * 100 >= before * 35
             && total * 100 >= before * 130
         {
+            self.independent = Some((now, total.min(u128::from(u64::MAX)) as u64));
             AssistLink::Independent
         } else {
             AssistLink::Unknown
@@ -123,7 +136,7 @@ impl Shortfall {
     /// An open-ended primary cannot be pooled at an internal byte fence.
     /// Size the first bounded helper to cover the primary's useful tail
     /// plus a cold replacement and one concurrent measurement. The caller
-    /// still clips the reservation to six media seconds and local storage.
+    /// still clips the reservation to the forward lead and local storage.
     pub(super) fn helper_bytes(self, stride: u64, setup_ms: u64) -> u64 {
         let cold = setup_ms.clamp(1_000, 5_000) as f64 / 1_000.0;
         let cover = self
@@ -249,11 +262,10 @@ pub(super) struct WriteLimits {
 }
 
 impl WriteLimits {
-    pub(super) fn for_span(self, start: u64, cursor: u64, hot: u64, ceiling: u64) -> u64 {
-        // The next few seconds already fit in RAM. Start writing four
-        // blocks before its far edge to cover the bounded writer queue.
-        let edge = cursor.saturating_add(hot.saturating_sub(4).saturating_mul(BLOCK));
-        if start >= edge && start < cursor.saturating_add(ceiling) {
+    pub(super) fn for_span(self, start: u64, cursor: u64, ceiling: u64) -> u64 {
+        // Append current and future media straight away. Delaying until
+        // the RAM edge would leave holes as the played pages are evicted.
+        if start / BLOCK >= cursor / BLOCK && start < cursor.saturating_add(ceiling) {
             self.ahead
         } else {
             self.history
@@ -268,29 +280,66 @@ pub(super) fn write_limits(
     budget: u64,
     ceiling: u64,
 ) -> WriteLimits {
-    if total <= budget || ceiling < BLOCK {
+    if total <= budget || cursor >= total || ceiling < BLOCK {
         return WriteLimits {
             ahead: budget,
             history: budget,
         };
     }
     let head = DISK_HEAD_BYTES.min(budget);
-    let available = budget - head;
+    // Reserve room for a two-minute skip plus its first response, without
+    // increasing the session write allowance. Additional space still opens
+    // in 30-second increments throughout a long title.
     let scene = bytes_for_seconds(bitrate, 30).min(ceiling).max(BLOCK);
+    let forward = bytes_for_seconds(bitrate, 120)
+        .saturating_add(super::SEEK_BODY)
+        .min(ceiling)
+        .max(BLOCK)
+        .min(budget - head);
+    let available = budget - head - forward;
     let earned = (u128::from(available) * u128::from(cursor.min(total)) / u128::from(total)) as u64;
-    let released = (earned / scene) * scene;
+    let released = if available.saturating_sub(earned) < scene {
+        available
+    } else {
+        (earned / scene) * scene
+    };
     let ahead = if bitrate >= REMUX_BPS {
         head.saturating_add(released)
-            .saturating_add(scene)
+            .saturating_add(forward)
             .min(budget)
     } else {
         budget
     };
-    let protected = scene.min(total.saturating_sub(cursor));
+    let protected = forward.min(total.saturating_sub(cursor));
     WriteLimits {
         ahead,
         history: ahead.saturating_sub(protected),
     }
+}
+
+/// A fast socket can fill the initial window between control ticks. Measure
+/// only contiguous, unparked payload time, excluding setup and other lanes.
+#[derive(Default)]
+pub(super) struct PayloadRate(Option<(u64, u64)>);
+
+impl PayloadRate {
+    pub(super) fn note(&mut self, now: u64, position: u64) -> Option<u64> {
+        let (at, from) = *self.0.get_or_insert((now, position));
+        let elapsed = now.saturating_sub(at);
+        let bytes = position.saturating_sub(from);
+        if elapsed < 250 && (bytes < 2 * BLOCK || elapsed < 32) {
+            return None;
+        }
+        self.0 = Some((now, position));
+        (elapsed <= 5_000).then(|| bytes.saturating_mul(1000) / elapsed)
+    }
+}
+
+pub(super) struct Supply {
+    pub(super) stream: Weak<Region>,
+    pub(super) epoch: u64,
+    pub(super) at: u64,
+    pub(super) rate: u64,
 }
 
 /// A single sample of a running primary body. Process counters include
@@ -340,11 +389,9 @@ impl FillRate {
 }
 
 impl super::Shared {
-    /// The conservative one-second start is still mandatory for first
-    /// picture, scrubbing and passive requests. Once a large file is
-    /// actually playing, keep its current connection filling instead of
-    /// repeatedly parking it while the player drains the first few seconds.
-    /// The pump still checks storage, the watch window and explicit demand.
+    /// Accelerate only the active reader. Neither seek reuse nor speculative
+    /// requests inherit a deep disk lead. Pausing, thermal pressure or a
+    /// changed route immediately disqualifies the optional fill.
     fn steady_reader_lead(
         &self,
         now: u64,
@@ -354,15 +401,13 @@ impl super::Shared {
         report: Option<super::PlayerReserve>,
     ) -> u64 {
         let bitrate = self.seed.load(Ordering::Relaxed);
-        if !self.steady_allowed.load(Ordering::Acquire)
-            || !self.hot_budget.helper
-            || clean_ms < 4_000
-            || bitrate < REMUX_BPS
+        if clean_ms < 1_000
+            || self.cold.file.is_none()
             || !self.startup.frame_seen()
             || now < self.settle_until.load(Ordering::Relaxed)
-            || !report
-                .is_some_and(|r| r.playing(now, epoch) && r.ahead.is_some_and(|ahead| ahead >= 2.0))
+            || report.is_some_and(|r| !r.playing(now, epoch) || !r.ahead.is_some_and(|s| s >= 1.0))
             || self.throttled()
+            || super::now_secs() < self.cool_until.load(Ordering::Relaxed)
             || self.real_total.load(Ordering::Relaxed) != u64::MAX
             || self.origin_reason.lock().expect("origin reason").is_some()
             || crate::origin::policy_for(self.scope).wait_remaining(self.scope, None)
@@ -373,21 +418,34 @@ impl super::Shared {
         let Ok(regions) = self.streams.regions.try_lock() else {
             return 0;
         };
-        let active = regions.iter().any(|r| {
-            !r.metadata
-                && !r.supply_assist
-                && !r.cancel.cancelled()
-                && r.start <= cursor
-                && r.position.load(Ordering::Acquire) >= cursor
-                && r.position.load(Ordering::Acquire) < r.limit.load(Ordering::Acquire)
-                && !r.awaiting_demand.load(Ordering::Acquire)
-        });
-        if !active {
+        if self.assist_partition.lock().expect("assist partition").as_ref().is_some_and(|p|
+            p.epoch == epoch && p.independent.is_some() && super::active_lane(&p.helper)
+                && super::active_lane(&p.primary)) {
+            return bytes_for_seconds(bitrate, super::ASSIST_AHEAD_S).min(self.ahead_byte_ceiling);
+        }
+        if report.is_some() && !self.steady_allowed.load(Ordering::Acquire) {
             return 0;
         }
+        let active = regions.iter().find(|r| !r.metadata && !r.supply_assist && super::active_lane(r)
+            && r.position.load(Ordering::Acquire) >= cursor && !r.awaiting_demand.load(Ordering::Acquire))
+            .cloned();
         drop(regions);
-        let ceiling = steady_bytes(bitrate, clean_ms, self.ahead_byte_ceiling);
+        let Some(active) = active else { return 0; };
+        if active.start > cursor && self.resident_end(cursor, active.start) < active.start { return 0; }
+        let measured = self.primary_supply.lock().expect("primary supply").as_ref()
+            .filter(|s| s.epoch == epoch && now.saturating_sub(s.at) <= 5_000
+                && s.stream.ptr_eq(&Arc::downgrade(&active)))
+            .map(|s| s.rate).or_else(|| active.speed(now));
         let index = self.index.lock().expect("index").clone();
+        if measured.is_some_and(|rate| rate > bytes_for_seconds(bitrate, 1)) {
+            let seconds = forward_seconds(clean_ms);
+            let lead = combined_lead(bitrate, index.as_deref(), cursor, 0.0, seconds);
+            return lead.saturating_add(super::SEEK_BODY).min(self.ahead_byte_ceiling);
+        }
+        // A short bootstrap window lets a newly started remux collect an
+        // unparked measurement before deciding whether to fill deeply.
+        if bitrate < REMUX_BPS || report.is_none() { return 0; }
+        let ceiling = steady_bytes(bitrate, clean_ms, self.ahead_byte_ceiling);
         let player = report.and_then(|r| r.ahead).unwrap_or_default();
         let goal = if clean_ms >= 20_000 { 30 } else { 20 };
         combined_lead(bitrate, index.as_deref(), cursor, player, goal).min(ceiling)
@@ -486,6 +544,12 @@ impl super::Shared {
             self.steady_lead.store(steady, Ordering::Relaxed);
         }
     }
+}
+
+/// 20 s at two clean seconds, 60 s at ten and 120 s at twenty-two.
+/// A measured link earns space continuously between the player reports.
+fn forward_seconds(clean_ms: u64) -> u64 {
+    (10 + clean_ms / 200).min(120)
 }
 
 /// A ceiling on the existing reader, never a new allocation. After 20
@@ -768,17 +832,17 @@ mod tests {
         let limits = |cursor, budget| write_limits(total, cursor, 80_000_000, budget, 384 * BLOCK);
         let first = limits(0, budget);
         assert_eq!(first.history, DISK_HEAD_BYTES);
-        assert_eq!(first.ahead, DISK_HEAD_BYTES + 300_000_000);
+        assert_eq!(first.ahead, DISK_HEAD_BYTES + 384 * BLOCK);
         // At 429.5 seconds the old all-blocks policy would be out of space.
         assert!(limits(budget, budget).ahead < budget / 4);
         let middle = limits(total / 2, budget);
         assert!(middle.ahead > first.ahead && middle.ahead < budget);
-        assert_eq!(middle.ahead - middle.history, 300_000_000);
+        assert_eq!(middle.ahead - middle.history, 384 * BLOCK);
         let at = total / 2;
-        let cap = |offset| middle.for_span(offset, at, 52, 384 * BLOCK);
+        let cap = |offset| middle.for_span(offset, at, 384 * BLOCK);
         assert_eq!(cap(at - BLOCK), middle.history, "rewind");
-        assert_eq!(cap(at + 47 * BLOCK), middle.history, "fits in RAM");
-        assert_eq!(cap(at + 48 * BLOCK), middle.ahead, "queue before pressure");
+        assert_eq!(cap(at), middle.ahead, "current page is written promptly");
+        assert_eq!(cap(at + 47 * BLOCK), middle.ahead);
         assert_eq!(cap(at + 383 * BLOCK), middle.ahead);
         assert_eq!(cap(at + 384 * BLOCK), middle.history, "unrelated probe");
         assert!(limits(total * 9 / 10, budget).ahead > middle.ahead);
@@ -793,7 +857,7 @@ mod tests {
             limits(total / 2, 32 * BLOCK),
             WriteLimits {
                 ahead: 32 * BLOCK,
-                history: 0
+                history: DISK_HEAD_BYTES
             }
         );
         assert_eq!(
@@ -839,6 +903,27 @@ mod tests {
             "{future:?}"
         );
         assert!(written > budget - BLOCK);
+    }
+
+    #[test]
+    fn measured_primary_opens_two_minutes_inside_the_device_write_budget() {
+        for bps in [80_000_000, 120_000_000] {
+            let total = bytes_for_seconds(bps, 7_200);
+            let budget = 4 << 30;
+            let limits = write_limits(total, 0, bps, budget, 2048 * BLOCK);
+            assert_eq!(limits.history, DISK_HEAD_BYTES);
+            assert_eq!(limits.ahead, DISK_HEAD_BYTES + bytes_for_seconds(bps, 120) + super::super::SEEK_BODY);
+            assert!(limits.ahead < budget);
+            for (ms, seconds) in [(2_000, 20), (10_000, 60), (22_000, 120), (u64::MAX, 120)] {
+                assert_eq!(forward_seconds(ms), seconds);
+                assert!(bytes_for_seconds(bps, seconds) <= limits.ahead);
+            }
+        }
+        let mut sample = PayloadRate::default();
+        assert_eq!(sample.note(5_000, BLOCK), None, "exclude setup");
+        assert_eq!(sample.note(5_010, 2 * BLOCK), None, "one short burst");
+        assert_eq!(sample.note(5_250, 6 * BLOCK), Some(20 * BLOCK));
+        assert_eq!(sample.note(20_000, 16 * BLOCK), None, "clock gap");
     }
 
     #[test]

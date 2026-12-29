@@ -242,9 +242,12 @@ impl Shared {
             return false;
         };
         let host = uri.host().unwrap_or("");
-        if !(crate::origin::is_torbox_media_host(host) || cfg!(test) && host == "127.0.0.1")
+        let policy = crate::origin::policy_for(self.scope);
+        // The current response already passed the same final-206 check as
+        // normal playback. Respect the temporary demotion after 429/503.
+        if !policy.is_media_host(&uri)
             || crate::transfer_slots::cooling_down(host)
-            || !crate::origin::policy_for(self.scope).can_reopen_media(
+            || !policy.can_reopen_media(
                 self.scope,
                 crate::origin::key(&uri),
                 crate::origin::file_identity(url),

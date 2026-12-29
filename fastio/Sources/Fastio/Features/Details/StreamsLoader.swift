@@ -278,7 +278,8 @@ final class StreamsLoader: ObservableObject {
         }
     }
 
-    private static let maxConcurrent = 4
+    // HTTP only. PluginStreamSources separately limits WebKit to two runs.
+    private static let maxConcurrent = 8
 
     typealias ServerLookup = @MainActor @Sendable () async -> (streams: [ScoredStream], failures: [String])
     enum DiscoveryBatch: Sendable {
@@ -286,7 +287,7 @@ final class StreamsLoader: ObservableObject {
         case servers([ScoredStream], [String])
     }
 
-    /// The server lookup runs beside all four addon slots. Only an addon
+    /// The server lookup runs beside all eight addon slots. Only an addon
     /// completion frees an addon slot. Both task types inherit cancellation
     /// and publish through the same generation check on the main actor.
     static func discover(addons: [InstalledAddon], servers: ServerLookup?,
@@ -400,6 +401,14 @@ final class StreamsLoader: ObservableObject {
     }
 
     func retry(item: MediaItem, video: Video?, settings: Settings) async {
+        guard !Task.isCancelled else { return }
+        // Only a user retry may lift the provider's 5xx backoff. Background
+        // link renewal also forces a fresh URL and must respect that backoff.
+        if settings.debrid.enabled, settings.debrid.providerID == "torbox",
+           let host = TorBoxClient.defaultBaseURL.host {
+            await RateLimiter.shared.allowManualRetry(host: host)
+        }
+        guard !Task.isCancelled else { return }
         loadedKey = nil
         await load(item: item, video: video, settings: settings, forceRefresh: true)
     }

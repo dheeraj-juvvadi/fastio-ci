@@ -83,7 +83,7 @@ struct DecodedArtworkCache {
         }
 
         mutating func removeAll() {
-            entries.removeAll()
+            entries.removeAll(keepingCapacity: false)
             bytes = 0
             oldest = nil
             newest = nil
@@ -94,8 +94,10 @@ struct DecodedArtworkCache {
     private var posters: Pool
     private var backdrops: Pool
 
-    init(posterLimit: Int = 24 * 1024 * 1024, backdropLimit: Int = 24 * 1024 * 1024,
-         posterThreshold: Int = 2 * 1024 * 1024, posterCount: Int = 128) {
+    // At most 32 MiB while browsing, enough for a 2560×1440 RGBA backdrop
+    // plus a separate poster pool. Larger images remain view-owned only.
+    init(posterLimit: Int = 16 * 1024 * 1024, backdropLimit: Int = 16 * 1024 * 1024,
+         posterThreshold: Int = 2 * 1024 * 1024, posterCount: Int = 96) {
         self.posterThreshold = posterThreshold
         posters = Pool(byteLimit: posterLimit, entryLimit: posterCount)
         backdrops = Pool(byteLimit: backdropLimit, entryLimit: 1)
@@ -132,6 +134,8 @@ struct DecodedArtworkCache {
         backdrops.expire(before: cutoff)
     }
 
+    /// ImagePipeline.purgeDecoded calls this on playback suspension and
+    /// memory pressure. Release both pools, including their index storage.
     mutating func removeAll() {
         posters.removeAll()
         backdrops.removeAll()

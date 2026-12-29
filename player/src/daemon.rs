@@ -150,14 +150,16 @@ struct Entry {
 }
 
 impl Entry {
-    fn commit_seek(&mut self, serial: u64, fence: u64) -> bool {
+    fn commit_seek(&mut self, serial: u64, fence: u64, value: &Value) -> bool {
         if serial <= self.seek_serial || !matches!(self.state, PreparationState::Ready(_))
             || self.cancel.cancelled() { return false; }
-        let Some(scope) = self.origin_scope.or_else(|| self.cache.as_ref().and_then(|cache|
-            crate::origin::playback_scope(|| { let _ = cache.stats_json(); }))) else { return false; };
-        self.origin_scope = Some(scope);
+        if let Some(cache) = &self.cache {
+            let target = seek_target(value, cache.duration_s());
+            cache.commit_seek(fence, target, value["target_offset"].as_u64());
+        } else if let Some(scope) = self.origin_scope {
+            crate::origin::policy_for(scope).commit_seek(scope, fence);
+        } else { return false; }
         self.seek_serial = serial;
-        crate::origin::policy_for(scope).commit_seek(scope, fence);
         true
     }
 
@@ -372,6 +374,16 @@ fn prepare_loop(receiver: Jobs<Preparation>, sender: mpsc::SyncSender<Message>,
     }
 }
 
+/// Protocol v1 clients may still send only a serial. Never substitute a
+/// periodic time-pos observation, which describes the pre-seek playhead.
+fn seek_target(value: &Value, duration: f64) -> Option<f64> {
+    ["target_s", "target", "at"].iter().find_map(|&key| value[key].as_f64())
+        .or_else(|| value["target_percent"].as_f64()
+            .filter(|p| (0.0..=100.0).contains(p) && duration > 0.0)
+            .map(|p| p * duration / 100.0))
+        .filter(|time| time.is_finite() && *time >= 0.0)
+}
+
 impl Session {
     fn broadcast(&mut self, value: &Value) {
         self.peers.retain(|peer| peer.upgrade().is_some_and(|peer| send(&peer, value)));
@@ -405,7 +417,7 @@ impl Session {
         let PreparationState::Ready(port) = entry.state else { return Ok(false); };
         if generation != entry.prepared_at || value.get("proxy_port")
             .is_some_and(|p| p.as_u64() != Some(u64::from(port))) { return Ok(false); }
-        Ok(entry.commit_seek(serial, crate::origin::new_seek_fence()))
+        Ok(entry.commit_seek(serial, crate::origin::new_seek_fence(), value))
     }
 
     fn preparation_reply(&mut self, value: &Value, peer: &Peer, request_id: Option<u64>,
@@ -690,7 +702,8 @@ impl Session {
                     let full = self.entries.len() >= 2 && !self.entries.contains_key(&key);
                     // Any active title counts, embedded or not: `playing`
                     // above only knows embedded state lines.
-                    let room = self.active.is_none() || crate::transfer_slots::room_for_assist();
+                    let room = self.active.is_none() || url.parse::<ureq::http::Uri>().ok()
+                        .is_some_and(|uri| crate::transfer_slots::room_for_assist_for(&uri));
                     if let Err(reason) = next_warm_admit(full, room) {
                         eprintln!("nvp: warm-next-skip {reason}");
                         self.preparation_reply(&value, &peer, request_id, Some(false))?;
@@ -935,7 +948,7 @@ impl Session {
                 if let (Some(entry), Some(serial), Some(fence)) = (
                     self.active.as_ref().and_then(|key| self.entries.get_mut(key)),
                     value["seek_serial"].as_u64(), value["fence"].as_u64()) {
-                    entry.commit_seek(serial, fence);
+                    entry.commit_seek(serial, fence, &value);
                 }
             }
             Some("playback-restart") if self.first_pending => {
@@ -1601,6 +1614,15 @@ mod tests {
         session.request(json!({"op":"forget","key":key}), fresh).unwrap();
         assert_eq!(receive(&mut reader)["reason"], "superseded");
         assert_eq!(receive(&mut reader), json!({"ok":true}));
+    }
+
+    #[test]
+    fn seek_targets_preserve_seconds_and_reject_ambiguous_destinations() {
+        assert_eq!(seek_target(&json!({"target_s": 302.25}), 600.0), Some(302.25));
+        assert_eq!(seek_target(&json!({"target_percent": 75}), 600.0), Some(450.0));
+        assert_eq!(seek_target(&json!({"target_percent": 75}), 0.0), None);
+        assert_eq!(seek_target(&json!({"target_s": -1}), 600.0), None);
+        assert_eq!(seek_target(&json!({"seek_serial": 11, "position": 70}), 600.0), None);
     }
 
     #[test]

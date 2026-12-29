@@ -1,5 +1,6 @@
 //! Live media connection slots shared with Fastio's download queue. Kernel
 //! locks disappear when either process exits, including after a crash.
+use crate::metrics::{self, OriginWait};
 use crate::transport::Priority;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -43,7 +44,33 @@ pub(crate) fn acquire(priority: Priority, cancelled: impl Fn() -> bool) -> io::R
 }
 
 fn acquire_for(root: &Path, priority: Priority, cancelled: impl Fn() -> bool) -> io::Result<File> {
-    priority.admit(|level, changed| acquire_in(root, level >= 2, || cancelled() || changed()))
+    let mut wait = BlockedTime::new(OriginWait::HostSlot);
+    priority.admit(|level, changed|
+        acquire_timed(root, level >= 2, || cancelled() || changed(), &mut wait))
+}
+
+// Account only time actually parked, once per operation, even when a
+// promotion requeues a request or cancellation exits through an error.
+struct BlockedTime {
+    kind: OriginWait,
+    elapsed: Duration,
+}
+
+impl BlockedTime {
+    fn new(kind: OriginWait) -> Self { Self { kind, elapsed: Duration::ZERO } }
+
+    fn measure<T>(&mut self, wait: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = wait();
+        self.elapsed = self.elapsed.saturating_add(start.elapsed());
+        result
+    }
+}
+
+impl Drop for BlockedTime {
+    fn drop(&mut self) {
+        if !self.elapsed.is_zero() { metrics::origin_wait(self.kind, self.elapsed); }
+    }
 }
 
 /// Keep the shared lock briefly after a local abort. A peer can continue to
@@ -89,12 +116,30 @@ fn retire_in(lease: File, queue: Option<Arc<Queue>>) {
 /// Advisory only: leave at least one slot for a new foreground demand. The
 /// socket itself still obtains its own kernel lease at connect time.
 pub fn room_for_assist() -> bool {
-    directory().is_none_or(|root| room_in(&root))
+    room_with_idle(false)
 }
 
-fn room_in(root: &Path) -> bool {
+pub fn room_for_assist_for(uri: &ureq::http::Uri) -> bool {
+    room_for_assist_for_scope(crate::transport::scope(), uri)
+}
+
+pub fn room_for_assist_for_scope(scope: u64, uri: &ureq::http::Uri) -> bool {
+    // Warming a different cache (unscoped) cannot borrow the active
+    // seek agent's pool, even when both URLs share an authority.
+    if scope == 0 { return room_for_assist(); }
+    room_with_idle(crate::origin::policy_for(scope).has_idle_socket(scope, uri))
+}
+
+pub(crate) fn room_with_idle(idle: bool) -> bool {
+    directory().is_none_or(|root| room_in(&root, idle))
+}
+
+fn room_in(root: &Path, idle: bool) -> bool {
     let Ok(waiter) = open_lock(root, "playback-waiting") else { return false; };
-    matches!(try_lock(&waiter, libc::LOCK_SH), Ok(true)) && available_slots(root).nth(1).is_some()
+    // Reuse already owns a kernel lease. A queueing player still wins.
+    // If checkout loses a race, Scan::try_acquire rechecks all fresh dials.
+    matches!(try_lock(&waiter, libc::LOCK_SH), Ok(true))
+        && (idle || available_slots(root).nth(1).is_some())
 }
 
 fn available_slots(root: &Path) -> impl Iterator<Item = &'static str> + '_ {
@@ -231,7 +276,13 @@ fn cancelled_error() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "media connection cancelled")
 }
 
+#[cfg(test)]
 fn acquire_in(root: &Path, foreground: bool, cancelled: impl Fn() -> bool) -> io::Result<File> {
+    acquire_timed(root, foreground, cancelled, &mut BlockedTime::new(OriginWait::HostSlot))
+}
+
+fn acquire_timed(root: &Path, foreground: bool, cancelled: impl Fn() -> bool,
+    wait: &mut BlockedTime) -> io::Result<File> {
     let deadline = Instant::now() + SLOT_TIMEOUT;
     let queue = Queue::for_directory(root);
     let ticket = queue.join(foreground);
@@ -255,7 +306,8 @@ fn acquire_in(root: &Path, foreground: bool, cancelled: impl Fn() -> bool) -> io
         let poll = if !first || !foreground { BACKGROUND_POLL }
             else if remaining > SLOT_TIMEOUT - Duration::from_millis(250) { FOREGROUND_POLL }
             else { Duration::from_millis(4) };
-        let (_line, _) = queue.changed.wait_timeout(line, remaining.min(poll)).expect("transfer queue");
+        let (_line, _) = wait.measure(|| queue.changed.wait_timeout(line, remaining.min(poll)))
+            .expect("transfer queue");
     }
 }
 
@@ -270,20 +322,31 @@ fn epoch_time() -> Duration {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
 }
 
-fn read_deadline(file: &File) -> u64 {
-    use std::os::unix::fs::FileExt;
+// Swift reads epoch seconds as a Double and writes whole seconds. Accept
+// both formats. Keep our own fractional seconds so a two-second delay
+// cannot become three by rounding up or one by rounding down.
+fn read_deadline(file: &File) -> Duration {
     let mut bytes = [0u8; 24];
-    file.read_at(&mut bytes, 0).ok().and_then(|n| std::str::from_utf8(&bytes[..n]).ok())
-        .and_then(|s| s.parse().ok()).unwrap_or(0)
+    let Some(value) = file.read_at(&mut bytes, 0).ok()
+        .and_then(|n| std::str::from_utf8(&bytes[..n]).ok()) else { return Duration::ZERO; };
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let Ok(seconds) = whole.parse::<u64>() else { return Duration::ZERO; };
+    if fraction.len() > 9 || !fraction.bytes().all(|c| c.is_ascii_digit()) { return Duration::ZERO; }
+    let nanos = fraction.parse::<u32>().unwrap_or(0) * 10u32.pow(9 - fraction.len() as u32);
+    Duration::new(seconds, nanos)
 }
 
-pub fn record_backoff(host: &str, seconds: u64) {
+pub(crate) fn record_backoff_for(host: &str, remaining: Duration) {
+    let deadline = epoch_time().saturating_add(remaining);
     let Some(root) = directory() else { return };
-    let Ok(file) = open_lock(&root, &host_key(host)) else { return };
+    record_deadline(&root, host, deadline);
+}
+
+fn record_deadline(root: &Path, host: &str, deadline: Duration) {
+    let Ok(file) = open_lock(root, &host_key(host)) else { return };
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return; }
-    let deadline = epoch_time().as_secs().saturating_add(seconds);
     if deadline > read_deadline(&file) {
-        let text = deadline.to_string();
+        let text = format!("{}.{:09}", deadline.as_secs(), deadline.subsec_nanos());
         if file.write_all_at(text.as_bytes(), 0).is_ok() { let _ = file.set_len(text.len() as u64); }
     }
 }
@@ -297,7 +360,7 @@ pub fn cooling_down(host: &str) -> bool {
         Ok(file) => file,
         Err(err) => return err.kind() != io::ErrorKind::NotFound,
     };
-    !matches!(try_lock(&file, libc::LOCK_SH), Ok(true)) || read_deadline(&file) > epoch_time().as_secs()
+    !matches!(try_lock(&file, libc::LOCK_SH), Ok(true)) || read_deadline(&file) > epoch_time()
 }
 
 pub fn respect_backoff(host: &str, cancelled: impl Fn() -> bool) -> io::Result<()> {
@@ -306,6 +369,7 @@ pub fn respect_backoff(host: &str, cancelled: impl Fn() -> bool) -> io::Result<(
 }
 
 fn wait_backoff(path: &Path, cancelled: impl Fn() -> bool) -> io::Result<()> {
+    let mut wait = BlockedTime::new(OriginWait::Cooldown);
     loop {
         if cancelled() { return Err(cancelled_error()); }
         let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
@@ -317,13 +381,13 @@ fn wait_backoff(path: &Path, cancelled: impl Fn() -> bool) -> io::Result<()> {
         // flock. Never send until the completed deadline can be read.
         if !try_lock(&file, libc::LOCK_SH)? {
             drop(file);
-            std::thread::sleep(Duration::from_millis(2));
+            wait.measure(|| std::thread::sleep(Duration::from_millis(2)));
             continue;
         }
-        let remaining = Duration::from_secs(read_deadline(&file)).saturating_sub(epoch_time());
+        let remaining = read_deadline(&file).saturating_sub(epoch_time());
         if remaining.is_zero() { return Ok(()); }
         drop(file);
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        wait.measure(|| std::thread::sleep(remaining.min(Duration::from_millis(100))));
     }
 }
 
@@ -335,6 +399,65 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nvp-slots-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn shared_deadlines_keep_the_fractional_second_and_read_legacy_swift_values() {
+        let root = fixture("precise-deadline");
+        let host = "Media.Test";
+        let path = root.join(host_key(host));
+        std::fs::write(&path, "1700000000").unwrap();
+        let file = File::open(&path).unwrap();
+        assert_eq!(read_deadline(&file), Duration::from_secs(1_700_000_000));
+        let policy = crate::origin::real_test_policy();
+        let start = Duration::new(1_700_000_000, 378_123_456);
+        for (key, retry) in [(7, Some(2)), (8, None)] {
+            let until = policy.throttle(key, retry);
+            record_deadline(&root, host, start + Duration::from_millis(until));
+            let deadline = read_deadline(&file);
+            assert_eq!(deadline - start, Duration::from_secs(2));
+            let swift_seconds: f64 = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            assert!((swift_seconds - deadline.as_secs_f64()).abs() < 0.000_001);
+        }
+        record_deadline(&root, "media.test", start + Duration::from_secs(1));
+        assert_eq!(read_deadline(&file), start + Duration::from_secs(2));
+        record_deadline(&root, host, start + Duration::from_secs(5));
+        assert_eq!(read_deadline(&file), start + Duration::from_secs(5));
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn idle_reuse_can_pass_with_one_free_lease_but_never_bypasses_a_playback_waiter() {
+        let root = fixture("idle-reuse");
+        let held: Vec<_> = (0..3).map(|_| acquire_in(&root, true, || false).unwrap()).collect();
+        assert_eq!(spare_slots(&root), 1);
+        assert!(!room_in(&root, false));
+        assert!(room_in(&root, true), "reusing a lease does not require a second spare");
+        assert!(Scan::default().try_acquire(&root, false, &mut Line::default()).unwrap().is_none(),
+            "a missed checkout cannot turn into a fresh dial on the last lease");
+        let marker = open_lock(&root, "playback-waiting").unwrap();
+        assert!(try_lock(&marker, libc::LOCK_EX).unwrap());
+        assert!(!room_in(&root, true));
+        drop(marker);
+        assert_eq!(spare_slots(&root), 1);
+        drop(held);
+        assert_eq!(spare_slots(&root), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_contended_transfer_slot_charges_blocked_time() {
+        let root = fixture("blocked-time");
+        let mut wait = BlockedTime::new(OriginWait::HostSlot);
+        let held: Vec<_> = (0..4).map(|_| acquire_timed(&root, true, || false, &mut wait).unwrap()).collect();
+        assert!(wait.elapsed.is_zero());
+        let attempted = std::cell::Cell::new(false);
+        let error = acquire_timed(&root, true, || attempted.replace(true), &mut wait).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!wait.elapsed.is_zero());
+        drop(held);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -465,11 +588,12 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::Interrupted);
             let marker = open_lock(&path, "playback-waiting").unwrap();
             assert!(try_lock(&marker, libc::LOCK_EX).unwrap());
-            assert!(!room_in(&path));
+            assert!(!room_in(&path, false));
+            assert!(!room_in(&path, true));
             assert_eq!(spare_slots(&path), 4 - occupied);
             drop(held);
         }
-        assert!(room_in(&path));
+        assert!(room_in(&path, false));
         std::fs::remove_dir_all(path).unwrap();
     }
 

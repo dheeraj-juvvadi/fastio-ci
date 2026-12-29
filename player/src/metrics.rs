@@ -109,6 +109,26 @@ struct RequestTrace {
 
 thread_local! {
     static REQUEST: std::cell::Cell<Option<RequestTrace>> = const { std::cell::Cell::new(None) };
+    static PRE_ADMISSION: std::cell::Cell<Option<WaitTimes>> = const { std::cell::Cell::new(None) };
+}
+
+/// Metadata sometimes pays admission before building the HTTP request.
+/// Move those waits into the first actual request, or account for them
+/// separately if a cache hit or cancellation avoids the send altogether.
+pub(crate) struct PreAdmission(Option<WaitTimes>);
+
+impl PreAdmission {
+    pub(crate) fn begin() -> Self {
+        Self(PRE_ADMISSION.with(|pending| pending.replace(Some(WaitTimes::default()))))
+    }
+}
+
+impl Drop for PreAdmission {
+    fn drop(&mut self) {
+        if let Some(waits) = PRE_ADMISSION.with(|pending| pending.replace(self.0)) {
+            counters().record_waits(waits);
+        }
+    }
 }
 
 struct RequestScope(Option<RequestTrace>);
@@ -118,7 +138,8 @@ impl RequestScope {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let trace = RequestTrace {
             id: NEXT.fetch_add(1, Ordering::Relaxed), requested_at, offset, length,
-            seek_fence: crate::origin::seek_fence(), waits: WaitTimes::default(),
+            seek_fence: crate::origin::seek_fence(),
+            waits: PRE_ADMISSION.with(|pending| pending.take()).unwrap_or_default(),
             withdrawn: false, last_issue: None,
         };
         Self(REQUEST.with(|current| current.replace(Some(trace))))
@@ -142,8 +163,13 @@ pub(crate) fn origin_wait(kind: OriginWait, elapsed: Duration) {
         if let Some(mut trace) = current.get() {
             trace.waits.add(kind, elapsed);
             current.set(Some(trace));
-        } else {
-            // Metadata can pre-admit before constructing a request builder.
+        } else if !PRE_ADMISSION.with(|pending| {
+            let Some(mut waits) = pending.get() else { return false; };
+            waits.add(kind, elapsed);
+            pending.set(Some(waits));
+            true
+        }) {
+            // A standalone admission may have no request at all.
             let mut waits = WaitTimes::default();
             waits.add(kind, elapsed);
             counters().record_waits(waits);
@@ -238,6 +264,8 @@ impl Counters {
 
     pub fn snapshot(&self, ahead_s: f64, hot_bytes: u64) -> Value {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let host_slot_us = load(&self.host_slot_us);
+        let cooldown_us = load(&self.cooldown_us);
         json!({
             "origin_requests": load(&self.requests), "status_2xx": load(&self.success),
             "status_206": load(&self.partial), "status_429": load(&self.limited),
@@ -248,8 +276,10 @@ impl Counters {
             "hot_bytes": hot_bytes,
             "origin_request_rate_wait_us": load(&self.request_rate_us),
             "origin_tcp_rate_wait_us": load(&self.tcp_rate_us),
-            "origin_host_slot_wait_us": load(&self.host_slot_us),
-            "origin_cooldown_wait_us": load(&self.cooldown_us),
+            "origin_host_slot_wait_us": host_slot_us,
+            "origin_cooldown_wait_us": cooldown_us,
+            "origin_host_slot_wait_ms": host_slot_us as f64 / 1000.0,
+            "origin_cooldown_wait_ms": cooldown_us as f64 / 1000.0,
             "origin_priority_wait_us": load(&self.priority_us),
             "origin_cancelled_before_send": load(&self.cancelled_before_send),
         })
@@ -353,7 +383,7 @@ pub fn request_since(request: ureq::RequestBuilder<ureq::typestate::WithoutBody>
     let trace = active.finish();
     let elapsed = finished.duration_since(started);
     let headers_ms = elapsed.as_millis() as u64;
-    if let Ok(response) = &result { crate::origin::observe_provider_response(response); }
+    if let Ok(response) = &result { crate::origin::observe_provider_response_at(response, trace.offset); }
     let status = result.as_ref().map(|response| response.status().as_u16()).unwrap_or(0);
     let request = trace.id;
     let cancelled = result.is_err() && crate::transport::current_cancellation()
@@ -411,6 +441,26 @@ mod tests {
         assert_eq!(stats["status_206"], 1);
         assert!(request_seek_fence().is_none());
         assert!(stats.as_object().unwrap().values().all(Value::is_number));
+    }
+
+    #[test]
+    fn preadmission_and_cross_process_waits_reach_the_same_trace_exactly_once() {
+        let counters = Counters::default();
+        let admission = PreAdmission::begin();
+        origin_wait(OriginWait::Cooldown, Duration::from_millis(970));
+        let request = RequestScope::enter(Instant::now(), 22, 100);
+        origin_wait(OriginWait::Cooldown, Duration::from_secs(30));
+        origin_wait(OriginWait::HostSlot, Duration::from_micros(12_500));
+        let trace = request.finish();
+        assert_eq!(ms(trace.waits.cooldown), 30_970.0);
+        assert!(counters.complete(&trace, 206, false));
+        let next = RequestScope::enter(Instant::now(), 122, 200);
+        assert_eq!(next.finish().waits, WaitTimes::default());
+        drop(admission);
+        let stats = counters.snapshot(0.0, 0);
+        assert_eq!(stats["origin_cooldown_wait_us"], 30_970_000);
+        assert_eq!(stats["origin_cooldown_wait_ms"], 30_970.0);
+        assert_eq!(stats["origin_host_slot_wait_ms"], 12.5);
     }
 
     #[test]

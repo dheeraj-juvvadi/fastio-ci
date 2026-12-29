@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Dispatch
 import XCTest
 @testable import Fastio
@@ -363,9 +364,32 @@ final class ResolvedPlaybackAndDiscoverySpeedTests: XCTestCase {
         XCTAssertTrue(calls.2.isEmpty)
     }
 
-    func testMediaServerPublishesWhileAllFourAddonSlotsAreBlocked() async throws {
+    func testDecodedArtworkIsBoundedWhileBrowsingAndFullyReleasedForPlayback() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try XCTUnwrap(context.makeImage())
+        let mib = 1024 * 1024
+        func box(cost: Int) -> CGImageBox {
+            CGImageBox(image, animation: nil, encodedBytes: cost - image.bytesPerRow * image.height)
+        }
+        var pool = DecodedArtworkCache()
+        for id in 0..<18 { pool.insert(box(cost: mib), for: "poster-\(id)") }
+        pool.insert(box(cost: 16 * mib), for: "backdrop")
+        pool.insert(box(cost: 17 * mib), for: "oversized")
+        XCTAssertFalse(pool.contains("poster-0"))
+        XCTAssertTrue(pool.contains("poster-17"))
+        XCTAssertTrue(pool.contains("backdrop"))
+        XCTAssertFalse(pool.contains("oversized"))
+        XCTAssertEqual(pool.usage.bytes, 32 * mib)
+        pool.removeAll()
+        XCTAssertEqual(pool.usage.bytes, 0)
+        XCTAssertEqual(pool.usage.count, 0)
+    }
+
+    func testMediaServerPublishesWhileEightHTTPAddonsRunAndPluginsStayCappedAtTwo() async throws {
+        XCTAssertEqual(PluginStreamSources.maxConcurrentPlugins, 2)
         let addonGate = DiscoveryGate(), serverGate = DiscoveryGate()
-        let addons = (0..<6).map { InstalledAddon(name: "Addon \($0)", manifestURL: "https://fixture.invalid/\($0)") }
+        let addons = (0..<10).map { InstalledAddon(name: "Addon \($0)", manifestURL: "https://fixture.invalid/\($0)") }
         let server = ScoredStream(stream: .init(url: "https://server.invalid/file"), addonName: "Server",
                                   addonLogo: nil, sourceOrder: 4_000_000, providerKind: .server)
         let results = Observations()
@@ -391,23 +415,23 @@ final class ResolvedPlaybackAndDiscoverySpeedTests: XCTestCase {
             task.cancel()
             Task { await addonGate.release(); await serverGate.release() }
         }
-        try await waitUntil { await addonGate.arrivals == 4 }
+        try await waitUntil { await addonGate.arrivals >= 8 }
         try await waitUntil { await serverGate.arrivals == 1 }
         XCTAssertTrue(results.published.isEmpty)
         await serverGate.release()
         try await waitUntil { results.published == ["server"] }
         let started = await addonGate.arrivals
-        XCTAssertEqual(started, 4, "A server completion cannot free an addon slot")
+        XCTAssertEqual(started, 8, "A server completion cannot free an addon slot")
         await addonGate.release()
         await task.value
         XCTAssertEqual(results.published.first, "server")
         XCTAssertEqual(Set(results.published.dropFirst()), Set(addons.map(\.name)))
-        XCTAssertEqual(results.published.count, 7)
+        XCTAssertEqual(results.published.count, addons.count + 1)
     }
 
     func testSupersededDiscoveryRejectsLateChildrenAndStopsLaunchingAddons() async throws {
         let gate = DiscoveryGate()
-        let addons = (0..<7).map { InstalledAddon(name: "Addon \($0)", manifestURL: "https://fixture.invalid/\($0)") }
+        let addons = (0..<11).map { InstalledAddon(name: "Addon \($0)", manifestURL: "https://fixture.invalid/\($0)") }
         let results = Observations()
         let task = Task { @MainActor in
             await StreamsLoader.discover(addons: addons, servers: {
@@ -423,13 +447,13 @@ final class ResolvedPlaybackAndDiscoverySpeedTests: XCTestCase {
             }
         }
         defer { task.cancel(); Task { await gate.release() } }
-        try await waitUntil { await gate.arrivals == 5 }
+        try await waitUntil { await gate.arrivals >= 9 }
         results.generation = 2
         await gate.release()
         await task.value
         XCTAssertTrue(results.published.isEmpty)
         let started = await gate.arrivals
-        XCTAssertEqual(started, 5)
+        XCTAssertEqual(started, 9, "Only the initial eight addons and the server may start")
     }
 
     func testOnlyAdmissionSuppressesTheSameLinkAndOffsetForTenMinutes() async throws {

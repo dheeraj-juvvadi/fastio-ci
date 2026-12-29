@@ -1,4 +1,4 @@
-//! One indexed Matroska keyframe, sampled independently of the playhead.
+//! One indexed Matroska or ISO BMFF keyframe, independent of the playhead.
 use super::*;
 use std::time::{Duration, Instant};
 use std::sync::OnceLock;
@@ -50,18 +50,132 @@ impl FrameSizes {
     }
 }
 
+// MP4 media remains in its original allocation. A fragment may have a
+// prefix before the video sample, which is never sent to the decoder.
+struct Frame {
+    data: Vec<u8>,
+    media: std::ops::Range<usize>,
+}
+
+impl Frame {
+    fn whole(data: Vec<u8>) -> Self { Self { media: 0..data.len(), data } }
+    fn bytes(&self) -> &[u8] { &self.data[self.media.clone()] }
+}
+
+struct SamplePlan {
+    header: Arc<index::PreviewHeader>,
+    // True until we know the exact sample address in a sidx segment.
+    fragment: bool,
+    offset: u64,
+    limit: usize,
+    from: f64,
+    to: f64,
+}
+
+impl SamplePlan {
+    fn new(index: &SeekIndex, duration: Option<f64>, time: f64, end: u64, cap: usize,
+           header: Arc<index::PreviewHeader>, read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<Self> {
+        let cue = index.cluster_at(time);
+        let (from, to) = hover_interval(&index.times, cue, index.duration_s.or(duration), time)?;
+        let offset = *index.bytes.get(cue)?;
+        let next = index.bytes.get(cue + 1).copied().unwrap_or(index.total);
+        let available = next.min(index.total).min(end).checked_sub(offset)?;
+        let mut limit = available.min(cap.min(SAMPLE_LIMIT) as u64) as usize;
+        if header.is_mp4() && !header.fragmented() {
+            let size = header.sync_size(cue, index.len(), read)?;
+            // A truncated sync packet cannot be repaired with the next cue.
+            if size > limit { return None; }
+            limit = size;
+        }
+        (limit > 0).then_some(Self { fragment: header.fragmented(), header, offset, limit, from, to })
+    }
+
+    // A playback grid may retain a different cluster at the same timestamp
+    // (e.g. multiple CueTrackPositions). Never substitute an adjacent scene,
+    // widen a video's coverage, or consult a different rendition's bytes.
+    fn neighbour(&self, playback: &SeekIndex, time: f64, end: u64) -> Option<Self> {
+        if self.header.is_mp4() { return None; }
+        let other = Self::new(playback, None, time, end, SAMPLE_LIMIT, self.header.clone(), |_, _| None)?;
+        (other.offset != self.offset && (other.from, other.to) == (self.from, self.to)).then_some(other)
+    }
+
+    // Once moof and the mdat header are present, switch to the exact video
+    // range. Do not fetch an intervening audio run or require it in cache.
+    // The entire probe is bounded, and only its video suffix can move.
+    fn resolve_fragment(&mut self, prefix: &mut Vec<u8>) {
+        if !self.fragment { return; }
+        let Some(range) = self.header.fragment_sample(prefix, self.offset, self.limit) else { return };
+        self.offset += range.start as u64;
+        self.limit = range.len();
+        self.fragment = false;
+        let skip = range.start.min(prefix.len());
+        prefix.drain(..skip);
+        prefix.truncate(self.limit);
+    }
+
+    fn next_end(&self, prefix: &[u8], first: usize) -> Option<usize> {
+        if self.fragment {
+            if let Some(range) = self.header.fragment_sample(prefix, self.offset, self.limit) {
+                return Some(range.end);
+            }
+            // A sidx entry is only a segment address. Bound the moof probe
+            // before requesting the exact first packet from mdat.
+            let probe = if prefix.len() < 16 * 1024 { 16 * 1024 } else { HEADER_LIMIT };
+            return (prefix.len() < probe).then_some(probe.min(self.limit));
+        }
+        if self.header.is_mp4() { return Some(self.limit); }
+        let upper = if first <= prefix.len() { self.limit } else { first };
+        Some(self.header.continuation_end(prefix, self.limit).unwrap_or(upper))
+    }
+
+    fn sample(&self, bytes: &mut Vec<u8>) -> Option<Frame> {
+        if !self.header.is_mp4() { return self.header.sample(bytes).map(Frame::whole); }
+        let media = if self.fragment {
+            self.header.fragment_sample(bytes, self.offset, self.limit)?
+        } else { 0..self.limit };
+        if bytes.len() < media.end { return None; }
+        Some(Frame { media, data: std::mem::take(bytes) })
+    }
+}
+
 // The first complete packet can be delivered before consuming any surplus
 // bytes. An early reply allows a bounded drain without blocking the UI.
-fn read_frame(response: &mut crate::metrics::Response, header: &index::PreviewHeader,
+fn read_frame(response: &mut crate::metrics::Response, plan: &SamplePlan,
               cluster: &mut Vec<u8>, end: usize, cancel: &crate::transport::Cancellation,
               deliver: impl FnOnce(&[u8]) -> bool, original: Option<&mut dyn FnMut(usize, &[u8])>)
-    -> Option<Vec<u8>> {
+    -> Option<Frame> {
+    if plan.header.is_mp4() {
+        let start = plan.offset.checked_add(cluster.len() as u64)?;
+        let stop = plan.offset.checked_add(end as u64)?;
+        let range = response.headers().get("content-range")?.to_str().ok()?;
+        if !original_representation(response.headers())
+            || !exact_assist_range(range, start, stop, range_total(response)?, response.body().content_length()) {
+            return None;
+        }
+        return read_mp4_body(&mut response.reader(), plan, cluster, end, cancel, original);
+    }
     let keep_alive = response.headers().get("connection")
         .and_then(|value| value.to_str().ok())
         .is_none_or(|value| !value.split(',').any(|v| v.trim().eq_ignore_ascii_case("close")));
     let exact_length = response.body().content_length() == Some(end.checked_sub(cluster.len())? as u64);
-    read_frame_body(&mut response.reader(), header, cluster, end, cancel, keep_alive,
-        exact_length, deliver, original)
+    read_frame_body(&mut response.reader(), &plan.header, cluster, end, cancel, keep_alive,
+        exact_length, deliver, original).map(Frame::whole)
+}
+
+fn read_mp4_body(body: &mut impl Read, plan: &SamplePlan, cluster: &mut Vec<u8>, end: usize,
+    cancel: &crate::transport::Cancellation, original: Option<&mut dyn FnMut(usize, &[u8])>)
+    -> Option<Frame> {
+    let start = cluster.len();
+    if end <= start || end > plan.limit || cancel.cancelled() { return None; }
+    cluster.try_reserve_exact(end - start).ok()?;
+    cluster.resize(end, 0);
+    if body.read_exact(&mut cluster[start..]).is_err() || cancel.cancelled()
+        || !matches!(body.read(&mut [0]), Ok(0)) || cancel.cancelled() {
+        cluster.truncate(start);
+        return None;
+    }
+    if let Some(save) = original { save(start, &cluster[start..]); }
+    plan.sample(cluster)
 }
 
 // Only the checked main-file call site supplies an original-byte sink.
@@ -252,14 +366,14 @@ impl Cache {
 // with the playback file or use it for a playhead read.
 enum LiteRead<'a> {
     Setup(u64),
-    Hover { interactive: bool, busy: &'a mut bool },
+    Hover { interactive: bool, busy: &'a mut Option<Miss> },
 }
 
 impl LiteRead<'_> {
-    fn defer(&mut self) {
+    fn defer(&mut self, reason: Miss) {
         // A temporary refusal must not discard the user's small rendition
         // or immediately start a larger fallback transfer.
-        if let Self::Hover { busy, .. } = self { **busy = true; }
+        if let Self::Hover { busy, .. } = self { **busy = Some(reason); }
     }
 }
 
@@ -287,8 +401,8 @@ fn hover_interval(times: &[f64], cue: usize, duration: Option<f64>, time: f64) -
 }
 
 enum PreviewInput {
-    Local(Vec<u8>),
-    Missing(Arc<index::PreviewHeader>, Vec<u8>),
+    Local(Frame),
+    Missing(Vec<u8>),
 }
 
 /// Independent of the flight/pressure lock. Serialize at most a bounded
@@ -308,43 +422,71 @@ impl HeaderCache {
     }
 }
 
-fn read_header(mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<index::PreviewHeader> {
+fn read_header(total: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<index::PreviewHeader> {
     let mut head = Vec::new();
     let mut scratch = [0; 32 * 1024];
     loop {
         let want = scratch.len().min(HEADER_LIMIT - head.len());
         if want == 0 { return None; }
-        let count = read(head.len() as u64, &mut scratch[..want]).filter(|&n| n > 0)?;
+        let count = read(head.len() as u64, &mut scratch[..want]).filter(|&n| n > 0 && n <= want)?;
         head.extend_from_slice(&scratch[..count]);
+        if index::PreviewHeader::is_mp4_head(&head) {
+            return index::PreviewHeader::read_mp4(total, |at, out|
+                slice_read(&head, at, out).or_else(|| read(at, out)));
+        }
         if let Some(header) = index::PreviewHeader::parse(&head) { return Some(header); }
+    }
+}
+
+fn slice_read(bytes: &[u8], at: u64, out: &mut [u8]) -> Option<usize> {
+    let bytes = bytes.get(usize::try_from(at).ok()?..)?;
+    let n = bytes.len().min(out.len());
+    out[..n].copy_from_slice(&bytes[..n]);
+    (n > 0).then_some(n)
+}
+
+fn resident_header(total: u64, read: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+                   cached: Option<(&Mutex<HeaderCache>, &FileGeneration)>) -> Option<Arc<index::PreviewHeader>> {
+    match cached {
+        Some((cache, file)) => cache.lock().ok()?.get(file, || read_header(total, read)),
+        None => Some(Arc::new(read_header(total, read)?)),
     }
 }
 
 /// A resident keyframe does not need a flight, a socket, a fresh reserve
 /// report, or even an available origin. Preserve an incomplete prefix so a
 /// permitted network read starts at the first missing byte.
-fn preview_input(offset: u64, limit: usize, mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>,
-                 admit_remote: impl FnOnce() -> bool, cached: Option<(&Mutex<HeaderCache>, &FileGeneration)>)
+fn preview_input(plan: &mut SamplePlan, neighbour: Option<&mut SamplePlan>,
+                 mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>, admit_remote: impl FnOnce() -> bool)
     -> Option<PreviewInput> {
-    let header = match cached {
-        Some((cache, file)) => cache.lock().ok()?.get(file, || read_header(&mut read))?,
-        None => Arc::new(read_header(&mut read)?),
-    };
     let mut cluster = Vec::new();
-    if let Some(sample) = extend_resident(&header, offset, limit, &mut cluster, read) {
+    if let Some(sample) = extend_resident(plan, &mut cluster, &mut read) {
         return Some(PreviewInput::Local(sample));
     }
-    (cluster.len() < limit && admit_remote()).then_some(PreviewInput::Missing(header, cluster))
+    if let Some(other) = neighbour {
+        if let Some(sample) = extend_resident(other, &mut Vec::new(), read) {
+            return Some(PreviewInput::Local(sample));
+        }
+    }
+    if plan.fragment && plan.next_end(&cluster, plan.limit).is_none() { return None; }
+    (cluster.len() < plan.limit && admit_remote()).then_some(PreviewInput::Missing(cluster))
 }
 
-fn extend_resident(header: &index::PreviewHeader, offset: u64, limit: usize, cluster: &mut Vec<u8>,
-                   mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<Vec<u8>> {
+fn extend_resident(plan: &mut SamplePlan, cluster: &mut Vec<u8>,
+                   mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<Frame> {
     let mut scratch = [0; 32 * 1024];
-    while cluster.len() < limit {
-        let want = scratch.len().min(limit - cluster.len());
-        let count = read(offset + cluster.len() as u64, &mut scratch[..want]).filter(|&n| n > 0)?;
+    while cluster.len() < plan.limit {
+        plan.resolve_fragment(cluster);
+        let stop = if plan.fragment { plan.next_end(cluster, plan.limit)? } else { plan.limit };
+        let want = scratch.len().min(stop.checked_sub(cluster.len())?);
+        if want == 0 { return None; }
+        let count = read(plan.offset.checked_add(cluster.len() as u64)?, &mut scratch[..want])
+            .filter(|&n| n > 0 && n <= want)?;
+        if plan.header.is_mp4() && cluster.capacity() < stop {
+            cluster.try_reserve_exact(stop - cluster.len()).ok()?;
+        }
         cluster.extend_from_slice(&scratch[..count]);
-        if let Some(sample) = header.sample(cluster) { return Some(sample); }
+        if let Some(sample) = plan.sample(cluster) { return Some(sample); }
     }
     None
 }
@@ -375,19 +517,48 @@ impl Cache {
                     response.reader().read_exact(&mut bytes).ok()?;
                     Some(bytes)
                 };
-                let head = read(0, HEADER_LIMIT as u64)?;
-                let measured = index::parse_head_duration(&head)?;
-                if !same_runtime(measured, duration) { return None; }
-                let header = index::PreviewHeader::parse(&head)?;
-                let mut index = match index::parse_head_for_track(&head, total, Some(header.video)) {
+                let mut head = read(0, HEADER_LIMIT as u64)?;
+                let mp4 = index::PreviewHeader::is_mp4_head(&head);
+                let head_duration = index::parse_head_duration(&head);
+                if head_duration.is_some_and(|value| !same_runtime(value, duration))
+                    || (!mp4 && head_duration.is_none()) { return None; }
+                let mut header = index::PreviewHeader::parse(&head);
+                if !mp4 && header.is_none() { return None; }
+                let mut track = header.as_ref().map(|h| h.video).filter(|v| *v != 0);
+                let mut plan = index::parse_head_for_track(&head, total, track);
+                const LITE_METADATA: u64 = 512 * 1024;
+                if mp4 && matches!(plan, HeadPlan::None) && (head.len() as u64) < total {
+                    let at = head.len() as u64;
+                    head.extend(read(at, LITE_METADATA - at)?);
+                    header = index::PreviewHeader::parse(&head);
+                    track = header.as_ref().map(|h| h.video).filter(|v| *v != 0);
+                    plan = index::parse_head_for_track(&head, total, track);
+                }
+                let mut movie = None;
+                let mut index = match plan {
                     HeadPlan::Index(index) => index,
                     HeadPlan::NeedCues { off, len, scale_ns, seg_start } => {
-                        let cues = read(off, len.min(512 * 1024))?;
-                        index::parse_cues_for_track(&cues, seg_start, scale_ns, total, Some(header.video))
+                        if mp4 && len > LITE_METADATA { return None; }
+                        let cues = read(off, len.min(LITE_METADATA))?;
+                        let index = index::parse_cues_for_track(&cues, seg_start, scale_ns, total, track);
+                        if mp4 && header.is_none() {
+                            header = index::PreviewHeader::read_mp4(total, |at, out| {
+                                at.checked_sub(off).and_then(|pos| slice_read(&cues, pos, out))
+                                    .or_else(|| slice_read(&head, at, out))
+                            });
+                            movie = Some((off, cues));
+                        }
+                        index
                     }
                     HeadPlan::None => return None,
                 };
-                if index.is_empty() { return None; }
+                let mut header = header?;
+                let measured = index.duration_s.or(head_duration)?;
+                if index.is_empty() || !same_runtime(measured, duration) { return None; }
+                header.retain_sync_sizes(index.len(), |at, out| match &movie {
+                    Some((off, bytes)) => slice_read(bytes, at.checked_sub(*off)?, out),
+                    None => slice_read(&head, at, out),
+                })?;
                 index.duration_s = Some(measured);
                 Some(Lite { token, version, generation, url, header: Arc::new(header),
                     index: Arc::new(index), sizes: FrameSizes::default() })
@@ -406,20 +577,30 @@ impl Cache {
 
 impl Shared {
     pub(super) fn preview_video_track(&self, head: &[u8]) -> Option<u64> {
+        // A regular MP4's playback index already selects the first video
+        // track. Only a separate sidx or a Matroska cue grid needs another
+        // track selection pass. Avoid expanding the MP4 tables twice.
+        let wanted = |header: &index::PreviewHeader| {
+            (header.video != 0 && (!header.is_mp4() || header.fragmented())).then_some(header.video)
+        };
         if let Some(file) = self.validated_file() {
-            let prefix = &head[..head.len().min(HEADER_LIMIT)];
+            let prefix = if index::PreviewHeader::is_mp4_head(head) { head }
+                else { &head[..head.len().min(HEADER_LIMIT)] };
             if let Some(header) = self.preview_header.lock().ok()?.get(&file,
-                || index::PreviewHeader::parse(prefix)) { return Some(header.video); }
+                || index::PreviewHeader::parse(prefix)) { return wanted(&header); }
             if prefix.len() == head.len() { return None; }
         }
         // A very large Tracks element may still identify the video's Cues.
         // Keep the resident preview header within the normal byte limit.
-        index::PreviewHeader::parse(head).map(|h| h.video)
+        index::PreviewHeader::parse(head).as_ref().and_then(wanted)
     }
 
     fn lite_range(&self, url: &mut String, total: u64, start: u64, length: u64,
                   cancel: &crate::transport::Cancellation, mut mode: LiteRead<'_>) -> Option<crate::metrics::Response> {
         let policy = crate::origin::policy_for(self.scope);
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let version = self.inner.link.version();
+        let interactive = matches!(&mode, LiteRead::Hover { interactive: true, .. });
         for _ in 0..=5 {
             let uri = url.parse::<ureq::http::Uri>().ok()?;
             let file = crate::origin::file_identity(url);
@@ -427,34 +608,42 @@ impl Shared {
                 if length == 0 || cancel.cancelled() { return None; }
                 if !policy.provider_ready(crate::origin::key(&uri))
                     || crate::transfer_slots::cooling_down(uri.host().unwrap_or("")) {
-                    mode.defer();
+                    mode.defer(self.preview_cooldown(Some(&uri)));
                     return None;
                 }
                 if let LiteRead::Setup(generation) = &mode {
                     if *generation != self.lite_generation.load(Ordering::Acquire) { return None; }
                 }
                 let generation = self.req_gen.load(Ordering::Acquire);
-                if crate::transfer_slots::room_for_assist() && match &mode {
+                if match &mode {
                     LiteRead::Hover { interactive: true, .. } =>
                         policy.admit_frame(self.scope, &uri, file, generation, || cancel.cancelled()),
                     _ => policy.try_scene_preview(self.scope, &uri, file, generation),
                 } { break; }
                 match &mut mode {
                     LiteRead::Setup(_) => std::thread::sleep(Duration::from_millis(120)),
-                    LiteRead::Hover { busy, .. } => { **busy = true; return None; }
+                    LiteRead::Hover { busy, .. } => { **busy = Some(self.admission_miss(&uri)); return None; }
                 }
             }
+            if let Some(reason) = self.preview_blocked(epoch, version, interactive) {
+                mode.defer(reason);
+                return None;
+            }
             if cancel.cancelled() || !policy.provider_ready(crate::origin::key(&uri)) {
-                mode.defer();
+                mode.defer(self.admission_miss(&uri));
                 return None;
             }
             let request = ranged_request_with_agent(&self.seek_agent, url, start, length).config().max_redirects(0).build();
-            let response = crate::transport::preadmitted(||
-                crate::metrics::request(request, start, length)).ok()?;
+            let Ok(response) = crate::transport::preadmitted(||
+                crate::metrics::request(request, start, length)) else {
+                // A concurrent seek may have checked out the pooled socket.
+                // Do not discard the lite source and start a larger download.
+                mode.defer(self.admission_miss(&uri));
+                return None;
+            };
             let status = response.status().as_u16();
             if throttle_status(status, response.headers().contains_key("retry-after")) {
-                note_throttle(url, crate::origin::retry_after(response.headers()));
-                mode.defer();
+                mode.defer(self.preview_cooldown(Some(&uri)));
                 return None;
             }
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -472,29 +661,24 @@ impl Shared {
     }
 
     fn lite_sample(&self, lite: &mut Lite, time: f64, cancel: &crate::transport::Cancellation,
-                   interactive: bool, busy: &mut bool)
-        -> Option<(Vec<u8>, &'static str, f64, f64)> {
+                   interactive: bool, busy: &mut Option<Miss>)
+        -> Option<(Frame, &'static str, SamplePlan)> {
         let idx = &lite.index;
-        let cue = idx.cluster_at(time);
-        let (from, to) = hover_interval(&idx.times, cue, idx.duration_s, time)?;
-        if to - from > 15.0 { return None; }
-        let start = idx.bytes[cue];
-        let end = idx.bytes.get(cue + 1).copied().unwrap_or(idx.total);
-        let limit = (end - start).min(1024 * 1024) as usize;
+        let mut plan = SamplePlan::new(idx, None, time, idx.total, 1024 * 1024, lite.header.clone(), |_, _| None)?;
+        if plan.to - plan.from > 15.0 { return None; }
         let bps = idx.implied_bps() / 8;
-        let first = lite.sizes.first_read(bps, limit);
+        let first = lite.sizes.first_read(bps, plan.limit);
         let mut bytes = Vec::new();
-        for upper in [first, limit] {
-            let stop = if !bytes.is_empty() && upper > first {
-                lite.header.continuation_end(&bytes, limit).unwrap_or(upper)
-            } else { upper };
+        for _ in 0..if plan.fragment { 3 } else { 2 } {
+            plan.resolve_fragment(&mut bytes);
+            let stop = plan.next_end(&bytes, first)?;
             let have = bytes.len();
             if stop <= have || cancel.cancelled() { break; }
-            let mut response = self.lite_range(&mut lite.url, idx.total, start + have as u64,
+            let mut response = self.lite_range(&mut lite.url, idx.total, plan.offset + have as u64,
                 (stop - have) as u64, cancel, LiteRead::Hover { interactive, busy })?;
-            if let Some(sample) = read_frame(&mut response, &lite.header, &mut bytes, stop, cancel, |_| false, None) {
-                lite.sizes.record(bytes.len());
-                return Some((sample, "lite", from, to));
+            if let Some(sample) = read_frame(&mut response, &plan, &mut bytes, stop, cancel, |_| false, None) {
+                if !plan.header.is_mp4() { lite.sizes.record(bytes.len()); }
+                return Some((sample, "lite", plan));
             }
             if bytes.len() != stop { return None; }
         }
@@ -502,16 +686,51 @@ impl Shared {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Miss { Empty, Busy, Expired }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss { Empty, Busy, Expired, IndexPending, ReserveLow, SeekActive, Filling, Cooldown(u64) }
+
 impl Miss {
-    fn status(self) -> &'static str {
-        match self {
-            Miss::Empty => "204 No Content",
-            Miss::Busy => "202 Accepted",
-            Miss::Expired => "410 Gone",
+    fn reply(self, writer: &mut impl Write) -> Result<()> {
+        let retry = match self {
+            Self::Empty | Self::Expired => None,
+            Self::Busy => Some(("slot-busy", 100)),
+            Self::Filling => Some(("filling", 80)),
+            Self::IndexPending => Some(("index-pending", 350)),
+            Self::ReserveLow => Some(("reserve-low", 500)),
+            Self::SeekActive => Some(("seek-active", 200)),
+            Self::Cooldown(seconds) => Some(("cooldown", seconds.max(1).saturating_mul(1000))),
+        };
+        if let Some((reason, ms)) = retry {
+            write!(writer, "HTTP/1.1 202 Accepted\r\nX-Fastio-Preview-Reason: {reason}\r\n\
+                X-Fastio-Retry-Ms: {ms}\r\nRetry-After: {}\r\n", ms.div_ceil(1000))?;
+        } else {
+            let status = if self == Self::Expired { "410 Gone" } else { "204 No Content" };
+            write!(writer, "HTTP/1.1 {status}\r\n")?;
         }
+        write!(writer, "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
+        Ok(())
     }
+}
+
+fn send_frame(writer: &mut impl Write, bytes: &[u8], source: &str, plan: &SamplePlan) -> Result<()> {
+    let header = &plan.header;
+    let (container, content_type, init) = if header.is_mp4() {
+        let init = header.mp4_init(bytes.len()).ok_or_else(|| anyhow::anyhow!("invalid MP4 packet"))?;
+        ("mp4", "video/mp4", Some(init))
+    } else { ("mkv", "video/x-matroska", None) };
+    let length = bytes.len() + init.as_ref().map_or(0, |(prefix, tail)| prefix.len() + tail.len());
+    if bytes.is_empty() || length > SAMPLE_LIMIT + HEADER_LIMIT + 64 { bail!("invalid preview length"); }
+    write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Fastio-Preview: {source}\r\n\
+        X-Fastio-Container: {container}\r\nX-Fastio-Codec: {}\r\nX-Fastio-Cue-Start: {}\r\n\
+        X-Fastio-Cue-End: {}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        header.codec, plan.from, plan.to)?;
+    if let Some((prefix, tail)) = init {
+        writer.write_all(prefix)?;
+        writer.write_all(&tail)?;
+    }
+    writer.write_all(bytes)?;
+    writer.flush()?;
+    Ok(())
 }
 
 impl PlayerReserve {
@@ -548,18 +767,36 @@ fn assisted_preview(report: Option<PlayerReserve>, now: u64, epoch: u64, interac
 }
 
 impl Shared {
+    fn preview_cooldown(&self, uri: Option<&ureq::http::Uri>) -> Miss {
+        // metrics::request_since already observed the provider response.
+        // Reading its deadline must not advance the backoff ladder again.
+        let policy = crate::origin::policy_for(self.scope);
+        let (_, remaining) = policy.wait_remaining(self.scope, uri.map(crate::origin::key));
+        let local = self.throttle_until.load(Ordering::Relaxed).saturating_sub(now_secs());
+        Miss::Cooldown(remaining.unwrap_or(1).max(local))
+    }
+
+    fn admission_miss(&self, uri: &ureq::http::Uri) -> Miss {
+        let policy = crate::origin::policy_for(self.scope);
+        if !policy.provider_ready(crate::origin::key(uri))
+            || crate::transfer_slots::cooling_down(uri.host().unwrap_or("")) {
+            self.preview_cooldown(Some(uri))
+        } else if policy.foreground_waiting(self.scope, 0) { Miss::SeekActive }
+        else { Miss::Busy }
+    }
+
     // Establish one reusable media connection while playback is healthy.
     // Only the already resolved media host may receive this probe. Do not
     // hit addon endpoints, follow redirects or weaken foreground admission.
     fn prime_preview(&self, client: &std::net::TcpStream) -> Option<()> {
         let epoch = self.epoch.load(Ordering::Acquire);
         let version = self.inner.link.version();
-        if self.real_end() < 4096 || self.index.lock().ok()?.is_none()
+        if self.real_end() < 4096 || (self.preview_index.get().is_none() && self.index.lock().ok()?.is_none())
             || !self.preview_origin_ready(epoch, version, false) { return None; }
         let url = self.inner.url_now();
         let uri = url.parse::<ureq::http::Uri>().ok()?;
         let host = uri.host()?;
-        if !(crate::origin::is_torbox_media_host(host)
+        if !(crate::origin::policy_for(self.scope).is_media_host(&uri)
             || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())) { return None; }
         {
             let mut state = self.scene_preview.lock().ok()?;
@@ -569,8 +806,7 @@ impl Shared {
         }
         self.preview_transport(epoch, version, false, Some(client), Duration::from_millis(1800), |cancel, _| {
             let policy = crate::origin::policy_for(self.scope);
-            if cancel.cancelled() || !crate::transfer_slots::room_for_assist()
-                || !policy.try_prime_preview(self.scope, &uri, crate::origin::file_identity(&url),
+            if cancel.cancelled() || !policy.try_prime_preview(self.scope, &uri, crate::origin::file_identity(&url),
                                              self.req_gen.load(Ordering::Acquire)) { return None; }
             if cancel.cancelled() || !policy.provider_ready(crate::origin::key(&uri))
                 || !self.preview_origin_ready(epoch, version, false) { return None; }
@@ -579,7 +815,6 @@ impl Shared {
             let mut response = crate::transport::preadmitted(|| crate::metrics::request(request, 0, 4096)).ok()?;
             let status = response.status().as_u16();
             if throttle_status(status, response.headers().contains_key("retry-after")) {
-                note_throttle(&url, crate::origin::retry_after(response.headers()));
                 return None;
             }
             if status != 206 || check_range(&response, 0).is_err()
@@ -591,10 +826,17 @@ impl Shared {
         })
     }
 
+    fn preview_duration(&self, playback: Option<&SeekIndex>) -> Option<f64> {
+        playback.and_then(|grid| grid.duration_s).or_else(|| {
+            let us = self.duration_us.load(Ordering::Acquire);
+            (us > 0).then_some(us as f64 / 1e6)
+        })
+    }
+
     // An index is small enough to plan work without reading the video.
     // Only expose cue times. No provider URL, token or file path is returned.
     fn timeline_plan(&self, request: &str) -> Option<Vec<u8>> {
-        let playback = self.index.lock().ok()?.clone()?;
+        let playback = self.index.lock().ok()?.clone();
         let alternate = if request == "main" {
             None
         } else {
@@ -604,8 +846,8 @@ impl Shared {
             if lite.version != self.inner.link.version() || lite.token != request { return None; }
             Some(lite.index.clone())
         };
-        let index = alternate.as_deref().unwrap_or_else(|| self.preview_index.get().unwrap_or(&playback));
-        let duration = index.duration_s.or(playback.duration_s)?;
+        let index = alternate.as_deref().or_else(|| self.preview_index.get()).or(playback.as_deref())?;
+        let duration = index.duration_s.or_else(|| self.preview_duration(playback.as_deref()))?;
         if !duration.is_finite() || index.is_empty() || index.len() > 65536 { return None; }
         serde_json::to_vec(&serde_json::json!({
             "times": &index.times, "duration": duration, "small": alternate.is_some(),
@@ -639,55 +881,64 @@ impl Shared {
         let mut miss = Miss::Empty;
         if let Some((network, time)) = request {
             let mut sent = None;
-            let mut send = |bytes: &[u8], source: &str, from: f64, to: f64| -> Result<()> {
-                write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nX-Fastio-Preview: {source}\r\nX-Fastio-Cue-Start: {from}\r\nX-Fastio-Cue-End: {to}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", bytes.len())?;
-                writer.write_all(bytes)?;
-                writer.flush()?;
-                Ok(())
-            };
-            let result = self.scene_sample(time, network, client, &mut miss, |frame, from, to| {
-                sent = Some(send(frame, "network", from, to));
+            let result = self.scene_sample(time, network, client, &mut miss, |frame, plan| {
+                sent = Some(send_frame(writer, frame, "network", plan));
                 sent.as_ref().is_some_and(Result::is_ok)
             });
             // A drained response can be cancelled after delivery. Never
             // append a second response or turn a delivered frame into a miss.
             if let Some(reply) = sent { return reply; }
-            if let Some((bytes, source, from, to)) = result {
-                return send(&bytes, source, from, to);
+            if let Some((frame, source, plan)) = result {
+                return send_frame(writer, frame.bytes(), source, &plan);
             }
         }
-        write!(writer, "HTTP/1.1 {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", miss.status())?;
-        Ok(())
+        miss.reply(writer)
     }
 
     fn scene_sample(&self, time: f64, network: &str, client: &std::net::TcpStream,
-                    miss: &mut Miss, deliver: impl FnOnce(&[u8], f64, f64) -> bool)
-        -> Option<(Vec<u8>, &'static str, f64, f64)> {
+                    miss: &mut Miss, deliver: impl FnOnce(&[u8], &SamplePlan) -> bool)
+        -> Option<(Frame, &'static str, SamplePlan)> {
         let preparation = network.strip_prefix("prepare-");
         let token = network.strip_prefix("lite-").or(preparation);
         let interactive = network == "interactive" || (token.is_some() && preparation.is_none());
-        if interactive { *miss = Miss::Busy; }
-        let playback = self.index.lock().ok()?.clone()?;
-        let index = self.preview_index.get().unwrap_or(&playback);
+        if interactive { *miss = Miss::IndexPending; }
+        // A short movie can have an exact video grid even when there are
+        // too few entries to use it for playback bandwidth estimation.
+        let playback = self.index.lock().ok()?.clone();
+        let index = self.preview_index.get().or(playback.as_deref())?;
+        if index.is_empty() { return None; }
+        let duration = self.preview_duration(playback.as_deref());
+        if index.cluster_at(time) + 1 == index.len() && index.duration_s.or(duration).is_none() {
+            return None;
+        }
         *miss = Miss::Empty;
-        let cue = index.cluster_at(time);
-        let offset = *index.bytes.get(cue)?;
-        let (from, to) = hover_interval(&index.times, cue, index.duration_s.or(playback.duration_s), time)?;
-        let end = index.bytes.get(cue + 1).copied().unwrap_or_else(|| self.real_end());
-        let limit = end.min(self.real_end()).saturating_sub(offset).min(SAMPLE_LIMIT as u64) as usize;
         let epoch = self.epoch.load(Ordering::Acquire);
         let version = self.inner.link.version();
         let generation = self.req_gen.load(Ordering::Acquire);
         let original = self.validated_file().filter(|file|
             file.version == version && file.file.total == index.total);
-        let (header, mut cluster) = match preview_input(offset, limit,
+        let mut metadata = |off, out: &mut [u8]| {
+            let n = self.preview_read_resident(off, out);
+            if n.is_none() && interactive { *miss = Miss::IndexPending; }
+            n
+        };
+        let header = resident_header(index.total, &mut metadata,
+            original.as_ref().map(|file| (&self.preview_header, file)))?;
+        let mut plan = SamplePlan::new(index, duration, time, self.real_end(), SAMPLE_LIMIT, header, metadata)?;
+        let mut neighbour = playback.as_deref().filter(|_| self.preview_index.get().is_some())
+            .and_then(|grid| plan.neighbour(grid, time, self.real_end()));
+        // Coalesce by the original cue even if a resident moof later
+        // narrows the packet to a different absolute offset.
+        let cue_offset = plan.offset;
+        let mut cluster = match preview_input(&mut plan, neighbour.as_mut(),
             |off, out| self.preview_read_resident(off, out), || {
                 if network == "cache" { return false; }
-                if interactive { *miss = Miss::Busy; }
-                self.preview_origin_ready(epoch, version, interactive) && !client_gone(client)
-            }, original.as_ref().map(|file| (&self.preview_header, file)))? {
-            PreviewInput::Local(bytes) => return Some((bytes, "cache", from, to)),
-            PreviewInput::Missing(header, cluster) => (header, cluster),
+                let blocked = self.preview_blocked(epoch, version, interactive);
+                if interactive { *miss = blocked.unwrap_or(Miss::Busy); }
+                blocked.is_none() && !client_gone(client)
+            })? {
+            PreviewInput::Local(frame) => return Some((frame, "cache", plan)),
+            PreviewInput::Missing(cluster) => cluster,
         };
         let (_flight, mut alternate, sizes) = {
             let mut state = self.scene_preview.lock().ok()?;
@@ -695,7 +946,7 @@ impl Shared {
                 Some(l.token.as_str()) == token && l.version == version).cloned();
             if preparation.is_some() && (lite.is_none() || !state.active.is_empty()) { return None; }
             let key = FrameKey {
-                epoch, version, original: offset,
+                epoch, version, original: cue_offset,
                 alternate: lite.as_ref().map(|l| (l.generation, l.index.byte_at(time))),
             };
             let flight = Flight::enter(&self.scene_preview, &mut state, key)?;
@@ -703,15 +954,19 @@ impl Shared {
         };
         if let Some(lite) = alternate.as_mut() {
             let budget = if interactive { Duration::from_millis(550) } else { DEADLINE };
-            let mut busy = false;
+            let mut busy = None;
             let result = self.preview_transport(epoch, version, interactive, Some(client), budget,
                 |cancel, _| self.lite_sample(lite, time, cancel, interactive, &mut busy));
-            if busy || client_gone(client) || !self.preview_origin_ready(epoch, version, interactive) { return None; }
+            if let Some(reason) = busy.or_else(|| self.preview_blocked(epoch, version, interactive)) {
+                if interactive { *miss = reason; }
+                return None;
+            }
+            if client_gone(client) { return None; }
             let mut state = self.scene_preview.lock().ok()?;
             if let Some(current) = state.lite.as_mut().filter(|c| c.generation == lite.generation) {
-                if let Some((ref bytes, ..)) = result {
+                if let Some((ref frame, ..)) = result {
                     current.url.clone_from(&lite.url);
-                    current.sizes.record(bytes.len());
+                    if !lite.header.is_mp4() { current.sizes.record(frame.bytes().len()); }
                     return result;
                 }
                 if interactive { state.lite = None; }
@@ -733,8 +988,7 @@ impl Shared {
         let policy = crate::origin::policy_for(self.scope);
         // Keep resident bytes and fetch only the missing continuation, with
         // the same token bucket, leases and preemption as playback.
-        let first = sizes.first_read(self.bitrate.load(Ordering::Relaxed) / 8, limit);
-        let first = if first <= cluster.len() { limit } else { first };
+        let first = sizes.first_read(self.bitrate.load(Ordering::Relaxed) / 8, plan.limit);
         let mut deliver = Some(deliver);
         let result = self.preview_transport(epoch, version, interactive, Some(client), DEADLINE, |cancel, draining| {
             let mut target = url;
@@ -743,46 +997,68 @@ impl Shared {
             let mut source = "cache";
             // Only compare ranges within this file. The lite rendition has
             // its own index and cannot be compared by playback byte offset.
-            let filling = |have: usize, stop: usize| self.streams.regions.lock()
+            let filling = |offset: u64, have: usize, stop: usize| self.streams.regions.lock()
                 .map_or(true, |lanes| lanes.iter().any(|lane|
                     lane.filling(offset + have as u64, offset + stop as u64)));
-            'ranges: for upper in [first, limit] {
-                let stop = if upper > first || !cluster.is_empty() {
-                    header.continuation_end(&cluster, limit).unwrap_or(upper)
-                } else { upper };
-                if stop <= cluster.len() || cancel.cancelled() { break; }
+            for _ in 0..if plan.fragment { 3 } else { 2 } {
+                if plan.limit <= cluster.len() || cancel.cancelled() { break; }
+                let mut stop;
                 let mut response = loop {
                     if interactive { *miss = Miss::Busy; }
-                    if cancel.cancelled() || !self.preview_origin_ready(epoch, version, interactive)
-                        || filling(cluster.len(), stop) { return None; }
+                    // A concurrent fill can complete between the initial
+                    // resident read and this worker, even with no spare slot.
+                    if let Some(frame) = extend_resident(&mut plan, &mut cluster,
+                        |off, out| self.preview_read_resident(off, out)) {
+                        return Some((frame, source));
+                    }
+                    let Some(next) = plan.next_end(&cluster, first) else { *miss = Miss::Empty; return None };
+                    stop = next;
+                    if stop <= cluster.len() { return None; }
+                    if cancel.cancelled() || !self.preview_origin_ready(epoch, version, interactive) { return None; }
+                    if filling(plan.offset, cluster.len(), stop) {
+                        if interactive { *miss = Miss::Filling; }
+                        return None;
+                    }
                     let uri = target.parse::<ureq::http::Uri>().ok()?;
-                    if !crate::transfer_slots::room_for_assist() { return None; }
                     let file = crate::origin::file_identity(&target);
+                    // admit_frame checks pooled reuse before spare dial
+                    // capacity. A second, unconditional slot check here
+                    // would reject a GET on an already leased idle socket.
                     let admitted = if interactive && !replayed && hops == 0 {
                         policy.admit_frame(self.scope, &uri, file, generation, || cancel.cancelled())
                     } else {
                         policy.try_scene_preview(self.scope, &uri, file, generation)
                     };
-                    if !admitted || cancel.cancelled() || !policy.provider_ready(crate::origin::key(&uri))
-                        || !self.preview_origin_ready(epoch, version, interactive) { return None; }
                     // Frame pacing can take 250 ms. Playback may have filled
-                    // a prefix (or the entire keyframe) while we waited.
-                    if let Some(frame) = extend_resident(&header, offset, stop, &mut cluster,
+                    // a prefix or the entire keyframe even if admission failed.
+                    if let Some(frame) = extend_resident(&mut plan, &mut cluster,
                         |off, out| self.preview_read_resident(off, out)) {
-                        return Some((frame, source, from, to));
+                        return Some((frame, source));
                     }
-                    if cluster.len() == stop { continue 'ranges; }
-                    if cancel.cancelled() || filling(cluster.len(), stop) { return None; }
-                    let start = offset + cluster.len() as u64;
+                    if !admitted || cancel.cancelled() || !policy.provider_ready(crate::origin::key(&uri))
+                        || !self.preview_origin_ready(epoch, version, interactive) {
+                        if interactive { *miss = self.admission_miss(&uri); }
+                        return None;
+                    }
+                    let Some(next) = plan.next_end(&cluster, first) else { *miss = Miss::Empty; return None };
+                    stop = next;
+                    if stop <= cluster.len() { return None; }
+                    if filling(plan.offset, cluster.len(), stop) {
+                        if interactive { *miss = Miss::Filling; }
+                        return None;
+                    }
+                    let start = plan.offset + cluster.len() as u64;
                     let length = (stop - cluster.len()) as u64;
-                    *miss = Miss::Empty;
                     let request = ranged_request_with_agent(&self.seek_agent, &target, start, length).config().max_redirects(0).build();
-                    let response = crate::transport::preadmitted(||
-                        crate::metrics::request(request, start, length)).ok()?;
+                    let Ok(response) = crate::transport::preadmitted(||
+                        crate::metrics::request(request, start, length)) else {
+                        if interactive { *miss = self.admission_miss(&uri); }
+                        return None;
+                    };
+                    *miss = Miss::Empty;
                     let status = response.status().as_u16();
                     if throttle_status(status, response.headers().contains_key("retry-after")) {
-                        note_throttle(&target, crate::origin::retry_after(response.headers()));
-                        if interactive { *miss = Miss::Busy; }
+                        if interactive { *miss = self.preview_cooldown(Some(&uri)); }
                         return None;
                     }
                     if crate::link::expired_status(status) {
@@ -814,6 +1090,7 @@ impl Shared {
                         continue;
                     }
                     if status != 206 || check_range(&response, start).is_err() { return None; }
+                    if plan.header.is_mp4() && range_total(&response) != Some(self.real_end()) { return None; }
                     if target != playback {
                         if range_total(&response) != Some(self.real_end()) { return None; }
                         let mut state = self.scene_preview.lock().ok()?;
@@ -824,6 +1101,7 @@ impl Shared {
                     }
                     break response;
                 };
+                let offset = plan.offset;
                 let start = offset.checked_add(cluster.len() as u64)?;
                 let end = offset.checked_add(stop as u64)?;
                 let verified = original.as_ref().filter(|file| {
@@ -839,28 +1117,27 @@ impl Shared {
                 };
                 let raw: Option<&mut dyn FnMut(usize, &[u8])> =
                     if verified.is_some() { Some(&mut publish) } else { None };
-                if let Some(sample) = read_frame(&mut response, &header, &mut cluster, stop, cancel, |frame| {
+                if let Some(sample) = read_frame(&mut response, &plan, &mut cluster, stop, cancel, |frame| {
                     if !interactive || cancel.cancelled() { return false; }
                     // The local HTTP client can close immediately on reading
                     // Content-Length. Keep only this origin read alive briefly.
                     let _ = draining.set(Instant::now());
-                    deliver.take().is_some_and(|reply| reply(frame, from, to))
+                    deliver.take().is_some_and(|reply| reply(frame, &plan))
                 }, raw) {
-                    self.scene_preview.lock().ok()?.sizes.record(cluster.len());
-                    return Some((sample, "network", from, to));
+                    if !plan.header.is_mp4() { self.scene_preview.lock().ok()?.sizes.record(cluster.len()); }
+                    return Some((sample, "network"));
                 }
                 if cluster.len() != stop { return None; }
                 source = "network";
             }
             None
         });
-        if result.is_none() && interactive && matches!(*miss, Miss::Empty)
-            && !self.preview_origin_ready(epoch, version, interactive) {
+        if result.is_none() && interactive && matches!(*miss, Miss::Empty | Miss::Busy | Miss::Filling) {
             // The watchdog cancelled an in-flight read for playback. It is
             // still an exact-scene candidate when the reserve recovers.
-            *miss = Miss::Busy;
+            if let Some(reason) = self.preview_blocked(epoch, version, interactive) { *miss = reason; }
         }
-        result
+        result.map(|(frame, source)| (frame, source, plan))
     }
 
     fn preview_transport<T>(&self, epoch: u64, version: u64, interactive: bool, client: Option<&std::net::TcpStream>,
@@ -923,9 +1200,29 @@ impl Shared {
     }
 
     fn preview_origin_ready(&self, epoch: u64, version: u64, interactive: bool) -> bool {
+        self.preview_blocked(epoch, version, interactive).is_none()
+    }
+
+    fn preview_blocked(&self, epoch: u64, version: u64, interactive: bool) -> Option<Miss> {
         let now = crate::origin::now_ms();
         let policy = crate::origin::policy_for(self.scope);
         let report = *self.player_reserve.lock().expect("player reserve");
+        let urgent = self.urgent.lock().expect("urgent").off;
+        // The urgent marker may outlive a seek for the whole GET. Require
+        // progress on that GET, not its eventual closure.
+        if self.epoch.load(Ordering::Acquire) != epoch || self.inner.link.version() != version
+            || report.is_some_and(|r| r.epoch == epoch && r.seeking && now.saturating_sub(r.observed_ms) <= 5_000)
+            || (urgent != NO_URGENT && self.cursor.load(Ordering::Acquire) <= urgent)
+            || now < self.settle_until.load(Ordering::Relaxed)
+            || policy.foreground_waiting(self.scope, 0) {
+            return Some(Miss::SeekActive);
+        }
+        if self.throttled() { return Some(self.preview_cooldown(None)); }
+        if self.inner.stop.load(Ordering::Acquire) || self.inner.routes.discovering()
+            || self.origin_reason.lock().expect("origin reason").is_some() {
+            return Some(Miss::Busy);
+        }
+        if self.ahead_hold.load(Ordering::Acquire) { return Some(Miss::ReserveLow); }
         let frame_seen = self.startup.frame_seen();
         let mut pressure = self.scene_preview.lock().expect("preview state").pressure;
         if pressure.source != (epoch, version) { pressure = PreviewPressure::default(); }
@@ -933,7 +1230,7 @@ impl Shared {
         // new player reading raced ahead of decoder_wait, never per poll.
         if let Some(r) = report.filter(|r| frame_seen && r.epoch == epoch
             && now.saturating_sub(r.observed_ms) <= 5_000 && !r.paused && !r.seeking) {
-            if r.ahead.is_none() { return false; }
+            if r.ahead.is_none() { return Some(Miss::ReserveLow); }
             if pressure.sample.is_none_or(|(at, player, _)| at != r.observed_ms || Some(player) != r.ahead) {
                 self.note_preview_reserve(r, version, self.buffered_ahead_secs());
                 pressure = self.scene_preview.lock().expect("preview state").pressure;
@@ -942,16 +1239,7 @@ impl Shared {
         // A brief preview_progress hint must never override a falling reserve.
         let sufficient = pressure.for_remote(interactive).permits(report, now, epoch, interactive, frame_seen,
             self.served.load(Ordering::Relaxed));
-        let urgent = self.urgent.lock().expect("urgent").off;
-        sufficient && !self.inner.stop.load(Ordering::Acquire)
-            && self.epoch.load(Ordering::Acquire) == epoch && self.inner.link.version() == version
-            && !self.inner.routes.discovering() && !self.throttled()
-            && !self.ahead_hold.load(Ordering::Acquire) && now >= self.settle_until.load(Ordering::Relaxed)
-            && !policy.foreground_waiting(self.scope, 0)
-            && self.origin_reason.lock().expect("origin reason").is_none()
-            // The urgent marker can outlive the seek for the entire open GET.
-            // Require actual progress on that GET, not its eventual closure.
-            && (urgent == NO_URGENT || self.cursor.load(Ordering::Acquire) > urgent)
+        (!sufficient).then_some(Miss::ReserveLow)
     }
 }
 
@@ -998,17 +1286,245 @@ mod tests {
         let cache = Mutex::new(HeaderCache::default());
         let mut heads = 0;
         for _ in 0..3 {
-            let result = preview_input(100, ORIGINAL.len(), |at, out| {
+            let mut read = |at, out: &mut [u8]| {
                 let source = if at == 0 { heads += 1; MKV_HEAD } else {
                     assert_eq!(at, 100);
                     ORIGINAL
                 };
                 out[..source.len()].copy_from_slice(source);
                 Some(source.len())
-            }, || panic!("local sample charged remote admission"), Some((&cache, &file)));
+            };
+            let header = resident_header(file.file.total, &mut read, Some((&cache, &file))).unwrap();
+            let mut plan = SamplePlan { header, fragment: false, offset: 100, limit: ORIGINAL.len(), from: 0., to: 2. };
+            let result = preview_input(&mut plan, None, read, || panic!("local sample charged remote admission"));
             assert!(matches!(result, Some(PreviewInput::Local(_))));
         }
         assert_eq!(heads, 1);
+    }
+
+    #[test]
+    fn deferred_replies_are_private_bounded_and_distinguish_recovery_conditions() {
+        for (miss, reason, ms, seconds) in [
+            (Miss::Busy, "slot-busy", 100, 1),
+            (Miss::IndexPending, "index-pending", 350, 1),
+            (Miss::Filling, "filling", 80, 1),
+            (Miss::ReserveLow, "reserve-low", 500, 1),
+            (Miss::SeekActive, "seek-active", 200, 1),
+            (Miss::Cooldown(17), "cooldown", 17000, 17),
+            (Miss::Cooldown(0), "cooldown", 1000, 1),
+        ] {
+            let mut wire = Vec::new();
+            miss.reply(&mut wire).unwrap();
+            assert_eq!(String::from_utf8(wire).unwrap(), format!("HTTP/1.1 202 Accepted\r\n\
+                X-Fastio-Preview-Reason: {reason}\r\nX-Fastio-Retry-Ms: {ms}\r\nRetry-After: {seconds}\r\n\
+                Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"));
+        }
+        for (miss, status) in [(Miss::Empty, "204 No Content"), (Miss::Expired, "410 Gone")] {
+            let mut wire = Vec::new();
+            miss.reply(&mut wire).unwrap();
+            let text = String::from_utf8(wire).unwrap();
+            assert!(text.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+            assert!(!text.contains("Retry") && !text.contains("Preview-Reason"));
+        }
+    }
+
+    fn split_reply(wire: &[u8]) -> (&str, &[u8]) {
+        let body = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let headers = std::str::from_utf8(&wire[..body]).unwrap();
+        assert!(headers.contains(&format!("Content-Length: {}\r\n", wire.len() - body)));
+        (headers, &wire[body..])
+    }
+
+    #[test]
+    fn interactive_http_reuses_published_bytes_during_seek_and_full_flights() {
+        // The socket only supplies the HTTP peer to the handler. All movie
+        // bytes are offline and the fixture asserts no origin pump starts.
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (client, _) = listener.accept().unwrap();
+        let total = 128 * BLOCK;
+        super::super::playback_regressions::offline_sized("offline://media/title.mov", total, 32, |cache| {
+            let s = &cache.shared;
+            let ask = |path| {
+                let mut wire = Vec::new();
+                s.serve_scene_preview(path, &client, &mut wire).unwrap();
+                wire
+            };
+            let waiting = ask("/scene-preview/interactive/2");
+            let (headers, _) = split_reply(&waiting);
+            assert!(headers.starts_with("HTTP/1.1 202 Accepted\r\n"));
+            assert!(headers.contains("X-Fastio-Preview-Reason: index-pending\r\n"));
+            let movie = index::preview_movie_fixture(0, false);
+            let head_len = movie.len() as u64;
+            s.duration_us.store(0, Ordering::Release);
+            s.retain_metadata_span(0, movie);
+            super::super::load_index(s, None, head_len);
+            assert!(s.preview_index.get().is_some(), "a five-point index still identifies exact packets");
+            assert!(s.index.lock().unwrap().is_none(), "short clip does not need a playback grid");
+            let timeline: serde_json::Value = serde_json::from_slice(&s.timeline_plan("main").unwrap()).unwrap();
+            assert_eq!(timeline["times"], serde_json::json!([0., 2., 3.5, 4., 5.]));
+            assert_eq!(timeline["duration"], 6.0);
+            let epoch = s.epoch.load(Ordering::Acquire);
+            let generation = s.req_gen.load(Ordering::Acquire);
+            let file = s.validated_file().unwrap();
+            let cancel = crate::transport::Cancellation::default();
+            s.retain_original(&file, epoch, generation, &cancel, 1021, b"keyframe1234");
+            let key = FrameKey { epoch, version: file.version, original: 1021, alternate: None };
+            s.scene_preview.lock().unwrap().active = vec![key; MAX_PREVIEWS];
+            s.ahead_hold.store(true, Ordering::Release);
+            let cursor = s.cursor.load(Ordering::Acquire);
+            s.urgent.lock().unwrap().off = cursor;
+            for path in ["/scene-preview/interactive/2", "/scene-preview/cache/3.499"] {
+                let wire = ask(path);
+                let (headers, body) = split_reply(&wire);
+                assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+                assert!(headers.contains("X-Fastio-Preview: cache\r\n"));
+                assert!(body.ends_with(b"keyframe1234"));
+            }
+            let missing = ask("/scene-preview/interactive/3.5");
+            assert!(split_reply(&missing).0.contains("X-Fastio-Preview-Reason: seek-active\r\n"));
+            s.urgent.lock().unwrap().off = NO_URGENT;
+            let low = ask("/scene-preview/interactive/3.5");
+            assert!(split_reply(&low).0.contains("X-Fastio-Preview-Reason: reserve-low\r\n"));
+            let empty = ask("/scene-preview/cache/3.5");
+            assert!(split_reply(&empty).0.starts_with("HTTP/1.1 204 No Content\r\n"));
+            assert_eq!(s.req_gen.load(Ordering::Acquire), generation);
+            assert_eq!(s.cursor.load(Ordering::Acquire), cursor);
+            assert_eq!(s.scene_preview.lock().unwrap().active.len(), MAX_PREVIEWS);
+        });
+    }
+
+    #[test]
+    fn mp4_local_hit_serves_only_the_exact_packet_without_reserve_or_slot_admission() {
+        let base = 5u64 << 30;
+        let movie = index::preview_movie_fixture(base, false);
+        let HeadPlan::Index(index) = index::parse_head(&movie, base + 10_000) else { panic!("no grid") };
+        let header = Arc::new(index::PreviewHeader::parse(&movie).unwrap());
+        let mut plan = SamplePlan::new(&index, None, 2., index.total, SAMPLE_LIMIT, header,
+            |at, out| slice_read(&movie, at, out)).unwrap();
+        assert_eq!((plan.offset, plan.limit, plan.from, plan.to), (base + 1021, 12, 2., 3.5));
+        let raw = b"keyframe1234FOLLOWING AUDIO";
+        let mut read = 0;
+        let Some(PreviewInput::Local(frame)) = preview_input(&mut plan, None, |at, out| {
+            assert_eq!(at, base + 1021 + read as u64);
+            assert!(out.len() <= 12 - read);
+            let n = out.len().min(5);
+            out[..n].copy_from_slice(&raw[read..read + n]);
+            read += n;
+            Some(n)
+        }, || panic!("a resident MP4 must not consult playback, origin, slots or pacing"))
+            else { panic!("missing local MP4") };
+        assert_eq!(read, 12);
+        let mut wire = Vec::new();
+        send_frame(&mut wire, frame.bytes(), "cache", &plan).unwrap();
+        let (headers, packet) = split_reply(&wire);
+        for field in ["HTTP/1.1 200 OK", "Content-Type: video/mp4", "X-Fastio-Container: mp4",
+                      "X-Fastio-Codec: avc1", "X-Fastio-Preview: cache", "X-Fastio-Cue-Start: 2",
+                      "X-Fastio-Cue-End: 3.5"] {
+            assert!(headers.lines().any(|line| line == field), "{field}");
+        }
+        let HeadPlan::Index(single) = index::parse_head(packet, packet.len() as u64)
+            else { panic!("invalid MP4 response") };
+        assert_eq!(&packet[single.bytes[0] as usize..], &raw[..12]);
+        assert_eq!(single.len(), 1);
+        assert!(!packet.windows(5).any(|s| s == b"AUDIO"));
+    }
+
+    #[test]
+    fn fragmented_preview_skips_an_uncached_audio_run_and_reads_only_the_video_suffix() {
+        let (init, segment, media) = index::fragment_fixture();
+        let base = init.len() as u64;
+        let total = base + segment.len() as u64;
+        let HeadPlan::Index(grid) = index::parse_head(&init, total) else { panic!("no sidx") };
+        let header = Arc::new(index::PreviewHeader::parse(&init).unwrap());
+        for have in [0, 3, 6] {
+            let mut plan = SamplePlan::new(&grid, None, 0., total, SAMPLE_LIMIT,
+                header.clone(), |_, _| panic!("fragment has no stsz lookup")).unwrap();
+            let input = preview_input(&mut plan, None, |at, out| {
+                let off = (at - base) as usize;
+                if off == 0 { return slice_read(&segment[..media - 4], 0, out); }
+                assert!(off >= media, "requested intervening audio");
+                slice_read(&segment[media..media + have], (off - media) as u64, out)
+            }, || { assert!(have < 6, "resident video consulted the origin"); true }).unwrap();
+            assert_eq!((plan.offset, plan.limit), (base + media as u64, 6));
+            let frame = match input {
+                PreviewInput::Local(frame) => { assert_eq!(have, 6); frame }
+                PreviewInput::Missing(mut prefix) => {
+                    assert_eq!(prefix, &segment[media..media + have]);
+                    let mut body = &segment[media + have..media + 6];
+                    read_mp4_body(&mut body, &plan, &mut prefix, 6, &crate::transport::Cancellation::default(),
+                        Some(&mut |offset, bytes| {
+                            assert_eq!(offset, have);
+                            assert_eq!(bytes, &b"video!"[have..]);
+                        })).unwrap()
+                }
+            };
+            assert_eq!(frame.bytes(), b"video!");
+        }
+    }
+
+    #[test]
+    fn mp4_continuation_reuses_the_prefix_publishes_only_source_bytes_and_rejects_bad_eof() {
+        let movie = index::preview_movie_fixture(0, false);
+        let HeadPlan::Index(index) = index::parse_head(&movie, 10_000) else { panic!("no grid") };
+        let header = Arc::new(index::PreviewHeader::parse(&movie).unwrap());
+        let make = |cap| SamplePlan::new(&index, None, 3.499, index.total, cap,
+            header.clone(), |at, out| slice_read(&movie, at, out));
+        assert!(make(11).is_none());
+        let mut plan = make(12).unwrap();
+        let raw = b"keyframe1234";
+        let start = plan.offset;
+        let Some(PreviewInput::Missing(mut prefix)) = preview_input(&mut plan, None, |at, out|
+            slice_read(&raw[..4], at.checked_sub(start)?, out), || true)
+            else { panic!("a prefix alone cannot be decoded") };
+        assert_eq!(prefix, b"keyf");
+        assert_eq!(plan.next_end(&prefix, 5), Some(12));
+        let before = prefix.as_ptr();
+        let cancel = crate::transport::Cancellation::default();
+        let mut published = Vec::new();
+        let frame = read_mp4_body(&mut &raw[4..], &plan, &mut prefix, 12, &cancel,
+            Some(&mut |relative, bytes| published.push((relative, bytes.to_vec())))).unwrap();
+        assert_eq!(published, [(4, raw[4..].to_vec())]);
+        assert_eq!(frame.bytes(), raw);
+        assert_eq!(frame.bytes().as_ptr(), before, "copied the whole sample during assembly");
+        for (body, cancelled) in [(&raw[4..11], false), (&raw[3..], false), (&raw[4..], true)] {
+            let cancel = crate::transport::Cancellation::default();
+            if cancelled { cancel.cancel(); }
+            let mut prefix = raw[..4].to_vec();
+            let mut body = body;
+            assert!(read_mp4_body(&mut body, &plan, &mut prefix, 12, &cancel,
+                Some(&mut |_, _| panic!("unverified bytes were published"))).is_none());
+            assert_eq!(prefix, &raw[..4]);
+        }
+    }
+
+    #[test]
+    fn local_neighbour_requires_the_identical_half_open_interval_and_a_video_keyframe() {
+        let header = Arc::new(index::PreviewHeader::parse(MKV_HEAD).unwrap());
+        let grid = |from, to, start| SeekIndex { times: vec![from, to], bytes: vec![start, 600],
+            total: 1024, duration_s: Some(8.) };
+        let video = grid(2., 5., 100);
+        let mut plan = SamplePlan::new(&video, None, 2., 1024, SAMPLE_LIMIT, header,
+            |_, _| panic!("Matroska needs no MP4 tables")).unwrap();
+        let mut other = plan.neighbour(&grid(2., 5., 200), 2., 1024).unwrap();
+        let Some(PreviewInput::Local(frame)) = preview_input(&mut plan, Some(&mut other), |at, out|
+            slice_read(ORIGINAL, at.checked_sub(200)?, out), || panic!("resident neighbour charged the origin"))
+            else { panic!("missing local MKV") };
+        let mut wire = Vec::new();
+        send_frame(&mut wire, frame.bytes(), "cache", &plan).unwrap();
+        let (headers, body) = split_reply(&wire);
+        assert!(headers.contains("Content-Type: video/x-matroska\r\n"));
+        assert!(headers.contains("X-Fastio-Container: mkv\r\n"));
+        assert!(body.ends_with(&[0x81, 0, 0, 0x80, 0x42]));
+        assert!(plan.neighbour(&grid(2., 5., 200), 5., 1024).is_none());
+        assert!(plan.neighbour(&grid(2., 6., 200), 4., 1024).is_none());
+        assert!(plan.neighbour(&grid(1., 5., 200), 4., 1024).is_none());
+        assert!(plan.neighbour(&video, 2., 1024).is_none());
+        let mut dependent = ORIGINAL.to_vec();
+        dependent[10] = 0;
+        assert!(preview_input(&mut plan, Some(&mut other), |at, out|
+            slice_read(&dependent, at.checked_sub(200)?, out), || false).is_none());
     }
 
     #[test]
@@ -1268,14 +1784,19 @@ mod tests {
                     0x15, 0x49, 0xa9, 0x66, 0x80, 0x16, 0x54, 0xae, 0x6b, 0x88,
                     0xae, 0x86, 0xd7, 0x81, 1, 0x83, 0x81, 1];
         let cluster = [0x1f, 0x43, 0xb6, 0x75, 0x87, 0xa3, 0x85, 0x81, 0, 0, 0x80, 0x42];
-        let run = |have: usize, admit: &mut dyn FnMut() -> bool| {
-            preview_input(100, cluster.len(), |off, out| {
+        let header = resident_header(1024, |at, out| {
+            let n = out.len().min(7);
+            slice_read(&head, at, &mut out[..n])
+        }, None).unwrap();
+        let mut plan = SamplePlan { header, fragment: false, offset: 100, limit: cluster.len(), from: 0., to: 2. };
+        let mut run = |have: usize, admit: &mut dyn FnMut() -> bool| {
+            preview_input(&mut plan, None, |off, out| {
                 let bytes = if off < 100 { head.get(off as usize..)? }
                     else { cluster[..have].get((off - 100) as usize..)? };
                 let n = bytes.len().min(out.len()).min(7);
                 out[..n].copy_from_slice(&bytes[..n]);
                 (n > 0).then_some(n)
-            }, admit, None)
+            }, admit)
         };
         let mut pressure = PreviewPressure::default();
         let low = playing(10, 0.2);
@@ -1283,27 +1804,27 @@ mod tests {
         assert!(!pressure.permits(Some(low), 10, 1, true, true, 1));
         let Some(PreviewInput::Local(sample)) = run(cluster.len(), &mut || panic!("local consulted origin"))
             else { panic!("missing local frame") };
-        assert!(sample.ends_with(&[0x81, 0, 0, 0x80, 0x42]));
+        assert!(sample.bytes().ends_with(&[0x81, 0, 0, 0x80, 0x42]));
         assert!(run(9, &mut || pressure.permits(Some(low), 10, 1, true, true, 1)).is_none());
         let full = playing(2010, 10.0);
         pressure.observe(full, 1, 0.0);
-        let Some(PreviewInput::Missing(header, mut prefix)) =
+        let Some(PreviewInput::Missing(mut prefix)) =
             run(9, &mut || pressure.permits(Some(full), 2010, 1, true, true, 1))
             else { panic!("recovered hover was not admitted") };
         assert_eq!(prefix, cluster[..9]);
-        let completed = extend_resident(&header, 100, cluster.len(), &mut prefix, |off, out| {
+        let completed = extend_resident(&mut plan, &mut prefix, |off, out| {
             assert_eq!(off, 109, "the resident prefix must never be fetched twice");
             out.copy_from_slice(&cluster[9..]);
             Some(out.len())
         });
-        assert_eq!(completed, Some(sample));
+        assert_eq!(completed.unwrap().bytes(), sample.bytes());
     }
 
     #[test]
     fn throttled_lite_hover_defers_instead_of_falling_back() {
-        let mut busy = false;
-        LiteRead::Hover { interactive: true, busy: &mut busy }.defer();
-        assert!(busy);
+        let mut busy = None;
+        LiteRead::Hover { interactive: true, busy: &mut busy }.defer(Miss::Cooldown(8));
+        assert_eq!(busy, Some(Miss::Cooldown(8)));
     }
 
     #[test]

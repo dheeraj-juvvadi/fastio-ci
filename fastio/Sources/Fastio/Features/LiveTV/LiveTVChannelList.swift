@@ -48,7 +48,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         private let document = Document(frame: .zero)
         private var model: LiveTVChannelList?
         private var visible: [Int: RowView] = [:]
-        private var times: [Date: (text: String, width: CGFloat)] = [:]
+        private var times: [Date: (text: String, size: CGSize)] = [:]
         private var titles: [String: CGSize] = [:]
         private var locale = Locale.current
         private var zone = TimeZone.current
@@ -56,7 +56,14 @@ struct LiveTVChannelList: NSViewRepresentable {
         private var viewportHeight: CGFloat = 0
         private(set) var selectedSlot: Int?
         private var attachedSlots = 0..<0
-        var slots: Range<Int> { model?.isFiltering == true ? 0..<0 : attachedSlots }
+        private static let rowsPerLayout = 4
+        private var preparedCount: Int?
+        private var continuation: Task<Void, Never>?
+        var slots: Range<Int> {
+            if model?.isFiltering == true { return 0..<0 }
+            guard let preparedCount, attachedSlots.lowerBound == 0 else { return attachedSlots }
+            return 0..<min(preparedCount, attachedSlots.upperBound)
+        }
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -84,6 +91,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         }
 
         private func discardRows() {
+            finishBatch()
             if !visible.isEmpty { document.subviews = [] }
             visible.removeAll(keepingCapacity: true)
             times.removeAll()
@@ -109,13 +117,14 @@ struct LiveTVChannelList: NSViewRepresentable {
 
         // Neighbouring listings often share start times and programme names.
         // Bound both caches independently of the size of the scrolling lineup.
-        fileprivate func time(at date: Date, font: NSFont) -> (text: String, width: CGFloat) {
+        fileprivate func time(at date: Date, font: NSFont) -> (text: String, size: CGSize) {
             if let cached = times[date] { return cached }
             let text = liveTVTime(date)
-            let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+            var size = (text as NSString).size(withAttributes: [.font: font])
+            size.width = ceil(size.width)
             if times.count >= 64 { times.removeAll(keepingCapacity: true) }
-            times[date] = (text, width)
-            return (text, width)
+            times[date] = (text, size)
+            return (text, size)
         }
 
         fileprivate func titleSize(_ title: String, font: NSFont) -> CGSize {
@@ -141,14 +150,16 @@ struct LiveTVChannelList: NSViewRepresentable {
             if reset {
                 select(nil)
                 if changedSource { discardRows() }
+                else { finishBatch() }
+                if next.count > Self.rowsPerLayout { preparedCount = Self.rowsPerLayout }
             } else if let slot = selectedSlot, slot >= next.count {
                 selectedSlot = nil
             }
             if next.isFiltering, !document.isHidden { suspendRows() }
             synchronize(reset: reset, changed: true)
             if !next.isFiltering, document.isHidden {
-                // Only expose the document after all retained slots have
-                // received fresh content or been removed.
+                // Unfinished slots have no content or actions until their
+                // batch is ready, so it is safe to show the first results.
                 document.setAccessibilityHidden(false)
                 document.isHidden = false
             }
@@ -172,6 +183,32 @@ struct LiveTVChannelList: NSViewRepresentable {
         override func viewDidUnhide() {
             super.viewDidUnhide()
             synchronize()
+        }
+
+        private func finishBatch() {
+            continuation?.cancel()
+            continuation = nil
+            preparedCount = nil
+        }
+
+        /// Publish the final document height once, including on first mount.
+        /// Build the native rows of each new viewport over successive layouts
+        /// without toggling the scrollbar or changing the clip view geometry.
+        private func prepareRows(in range: Range<Int>) {
+            guard let preparedCount, !range.isEmpty else { return }
+            guard range.lowerBound == 0, range.count > preparedCount else {
+                finishBatch()
+                return
+            }
+            guard continuation == nil else { return }
+            continuation = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                await BrowseMount.afterLayout()
+                guard !Task.isCancelled, let self else { return }
+                self.continuation = nil
+                self.preparedCount = preparedCount + Self.rowsPerLayout
+                self.synchronize(changed: true)
+            }
         }
 
         private func synchronize(reset: Bool = false, changed: Bool = false) {
@@ -206,14 +243,21 @@ struct LiveTVChannelList: NSViewRepresentable {
             }
             let range = LiveTVChannelList.visibleSlots(in: clip.bounds, count: model.count)
             guard changed || range != attachedSlots || (!range.isEmpty && visible[range.lowerBound]?.frame.width != size.width) else { return }
+            prepareRows(in: range)
             for slot in attachedSlots where !range.contains(slot) {
                 visible.removeValue(forKey: slot)?.removeFromSuperview()
             }
             attachedSlots = range
             for slot in range {
+                let row = visible[slot]
+                if let preparedCount, slot >= preparedCount {
+                    // Retain the container but never leave a stale label,
+                    // interrupted click or VoiceOver action in the viewport.
+                    if let row, row.row != nil { row.suspend(as: slot) }
+                    continue
+                }
                 let position = model.rows.position(at: slot)
                 let frame = CGRect(x: 0, y: CGFloat(slot) * height, width: size.width, height: height)
-                let row = visible[slot]
                 if row?.frame != frame { row?.frame = frame }
                 guard let content = VisibleRow(position: position, model: model, previous: row?.row) else { continue }
                 if let row {
@@ -252,6 +296,10 @@ struct LiveTVChannelList: NSViewRepresentable {
         func move(to slot: Int) {
             guard let model, model.count > 0, !slots.isEmpty else { return }
             let target = max(0, min(model.count - 1, slot))
+            if let preparedCount, target >= preparedCount {
+                finishBatch()
+                synchronize(changed: true)
+            }
             let height = LiveTVChannelList.height
             let top = CGFloat(target) * height
             let clip = contentView
@@ -437,6 +485,7 @@ struct LiveTVChannelList: NSViewRepresentable {
             controls = nil
             subviews = []
             self.slot = slot
+            needsDisplay = true
         }
 
         func update(_ next: VisibleRow) {
@@ -449,10 +498,6 @@ struct LiveTVChannelList: NSViewRepresentable {
                 let play = Action("Play " + next.channel.name, favorite: false)
                 let favorite = Action("Toggle favorite for " + next.channel.name, favorite: true)
                 controls = (play, favorite)
-                if row == nil {
-                    addSubview(play)
-                    addSubview(favorite)
-                } else { subviews = [play, favorite] }
             }
             guard let (play, favorite) = controls else { return }
             if configure || row?.column != next.column {
@@ -468,6 +513,9 @@ struct LiveTVChannelList: NSViewRepresentable {
             if configure || row?.current != next.current {
                 play.setAccessibilityValue(next.current.map { "On now, " + $0.title } ?? "")
             }
+            // Attach the controls only once their frames and accessibility
+            // values are final, so AppKit sees one complete replacement.
+            if configure { subviews = [play, favorite] }
             let redraw = next.needsRedraw(after: row)
             row = next
             if redraw { needsDisplay = true }
@@ -542,10 +590,17 @@ struct LiveTVChannelList: NSViewRepresentable {
             path.stroke()
         }
 
-        private func text(_ string: String, x: CGFloat, width: CGFloat, font: NSFont, color: NSColor) {
+        private func text(_ string: String, x: CGFloat, width: CGFloat, font: NSFont, color: NSColor,
+                          measured: CGSize? = nil) {
             guard width > 0 else { return }
             let height = ceil(font.ascender - font.descender + font.leading)
             let rect = CGRect(x: x, y: bounds.midY - height / 2, width: width, height: height)
+            // Repeated guide labels already have a measured size. Skip
+            // paragraph layout when the entire line fits in its cell.
+            if let measured, measured.width <= width, measured.height <= height {
+                (string as NSString).draw(at: rect.origin, withAttributes: [.font: font, .foregroundColor: color])
+                return
+            }
             (string as NSString).draw(in: rect, withAttributes: [.font: font, .foregroundColor: color,
                                                                   .paragraphStyle: Self.singleLine])
         }
@@ -572,11 +627,12 @@ struct LiveTVChannelList: NSViewRepresentable {
             let programme = cell.programme
             let time = frame.width >= 140 ? list.time(at: programme.start, font: Self.mono) : nil
             let size = list.titleSize(programme.title, font: Self.title)
-            let title = cell.titleFrame(size: size, timeWidth: time?.width).offsetBy(dx: row.column, dy: 0)
+            let title = cell.titleFrame(size: size, timeWidth: time?.size.width).offsetBy(dx: row.column, dy: 0)
             let color = live ? Self.ink : programme.stop <= row.now ? Self.muted : Self.secondary
-            text(programme.title, x: title.minX, width: title.width, font: Self.title, color: color)
+            text(programme.title, x: title.minX, width: title.width, font: Self.title, color: color, measured: size)
             if let time {
-                text(time.text, x: title.maxX + 8, width: time.width, font: Self.mono, color: Self.muted)
+                text(time.text, x: title.maxX + 8, width: time.size.width, font: Self.mono,
+                     color: Self.muted, measured: time.size)
             }
         }
     }

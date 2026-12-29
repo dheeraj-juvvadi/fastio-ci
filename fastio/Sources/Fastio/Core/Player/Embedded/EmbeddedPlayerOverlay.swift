@@ -3,6 +3,87 @@ import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// A layer, never an NSView or tracking area. Lua remains the sole owner
+/// of hit testing, the timestamp/chapter readout, dragging and release.
+@MainActor
+final class ScenePreviewLayer {
+    let container = CALayer()
+    private let surface = CALayer()
+    private(set) var image: CGImage?
+
+    init() {
+        container.isHidden = true
+        container.zPosition = 1
+        container.shadowColor = CGColor(gray: 0, alpha: 1)
+        container.shadowOpacity = 0.32
+        container.shadowRadius = 6
+        container.shadowOffset = CGSize(width: 0, height: -2)
+        surface.masksToBounds = true
+        surface.contentsGravity = .resizeAspect
+        surface.backgroundColor = CGColor(gray: 0.05, alpha: 1)
+        surface.borderColor = CGColor(gray: 1, alpha: 0.25)
+        container.addSublayer(surface)
+    }
+
+    /// Convert from the *render* raster, which may be smaller than the
+    /// screen backing. Pin the bottom of the fitted picture to the rail.
+    nonisolated static func frame(for request: ScenePreviewRequest, imageSize: CGSize,
+                                  in bounds: CGRect, flipped: Bool, scale: CGFloat) -> CGRect? {
+        guard let p = request.placement, bounds.width > 0, bounds.height > 0,
+              imageSize.width > 0, imageSize.height > 0, scale.isFinite, scale > 0 else { return nil }
+        let sx = bounds.width / CGFloat(p.canvasWidth), sy = bounds.height / CGFloat(p.canvasHeight)
+        let fit = min(CGFloat(request.width) * sx / imageSize.width,
+                      CGFloat(request.height) * sy / imageSize.height)
+        let w = min(bounds.width, (imageSize.width * fit * scale).rounded() / scale)
+        let h = min(bounds.height, (imageSize.height * fit * scale).rounded() / scale)
+        guard w > 0, h > 0 else { return nil }
+        let center = bounds.minX + (CGFloat(p.x) + CGFloat(request.width) / 2) * sx
+        let baseline = CGFloat(p.y + request.height) * sy
+        let y = flipped ? bounds.minY + baseline - h : bounds.maxY - baseline
+        let x = ((center - w / 2) * scale).rounded() / scale
+        return CGRect(x: min(bounds.maxX - w, max(bounds.minX, x)),
+                      y: min(bounds.maxY - h, max(bounds.minY, (y * scale).rounded() / scale)),
+                      width: w, height: h)
+    }
+
+    func update(_ request: ScenePreviewRequest?, image next: CGImage?, in bounds: CGRect,
+                flipped: Bool, scale: CGFloat) {
+        guard image != nil || next != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let request, let picture = next ?? image,
+              let rect = Self.frame(for: request, imageSize: CGSize(width: picture.width, height: picture.height),
+                                    in: bounds, flipped: flipped, scale: scale) else {
+            container.isHidden = true
+            surface.contents = nil
+            image = nil
+            return
+        }
+        if image !== picture {
+            image = picture
+            surface.contents = picture
+        }
+        if container.bounds.size != rect.size || surface.contentsScale != scale {
+            container.bounds = CGRect(origin: .zero, size: rect.size)
+            surface.frame = container.bounds
+            surface.contentsScale = scale
+            surface.borderWidth = 1 / scale
+            let radius = min(9, rect.height * 0.08)
+            surface.cornerRadius = radius
+            container.shadowPath = CGPath(roundedRect: container.bounds, cornerWidth: radius,
+                                          cornerHeight: radius, transform: nil)
+        }
+        // Keep the last valid image during a miss. No layer replacement,
+        // implicit animation, or constraint work occurs as the cursor moves.
+        let opacity: Float = next == nil ? 0.88 : 1
+        if surface.opacity != opacity { surface.opacity = opacity }
+        let position = CGPoint(x: rect.midX, y: rect.midY)
+        if container.position != position { container.position = position }
+        if container.isHidden { container.isHidden = false }
+    }
+}
+
 /// Native top controls and track menus over the embedded video. The OSC owns
 /// title, timeline, lower control groups and seek input; its shared visibility
 /// keeps native chrome and cursor presentation synchronized.
@@ -13,6 +94,7 @@ final class EmbeddedPlayerOverlay: NSView {
 
     private let chrome = PassThroughView()
     private let shade = CAGradientLayer()
+    private let preview = ScenePreviewLayer()
     private let backButton = NSHostingView(rootView: AnyView(EmptyView()))
     private let fullscreenButton = NSHostingView(rootView: AnyView(EmptyView()))
     let sleepTimer = PlayerSleepTimer()
@@ -54,6 +136,13 @@ final class EmbeddedPlayerOverlay: NSView {
         chrome.translatesAutoresizingMaskIntoConstraints = false
         addSubview(playerView)
         addSubview(chrome)
+        playerView.layer?.addSublayer(preview.container)
+        mpv.onScene = { [weak self] request, image in
+            guard let self else { return }
+            self.preview.update(request, image: image, in: self.playerView.bounds,
+                                flipped: self.playerView.isFlipped, scale: self.window?.backingScaleFactor ?? 1)
+        }
+        mpv.setProperty("user-data/fastio-native-preview", "1")
 
         chrome.wantsLayer = true
         chrome.alphaValue = 0
@@ -117,6 +206,45 @@ final class EmbeddedPlayerOverlay: NSView {
     }
 
     override var isOpaque: Bool { true }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification,
+                                                      object: window)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowVisibilityChanged),
+                                                    name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        windowVisibilityChanged()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        windowVisibilityChanged()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        windowVisibilityChanged()
+    }
+
+    @objc private func windowVisibilityChanged() {
+        let visible = !isHiddenOrHasHiddenAncestor && (window?.occlusionState.contains(.visible) == true
+            || window is OffscreenPlaybackDestination)
+        let player = playerView.mpv
+        guard player.sceneVisible != visible else { return }
+        player.sceneVisible = visible
+        if !visible {
+            if pointerRegion == "outside" { player.invalidateHover(.hidden) }
+            else { setPointerRegion("outside", reason: .hidden) }
+        }
+    }
 
     private func updatePointerCanvas() {
         let canvas = convertToBacking(bounds.size)
@@ -466,10 +594,10 @@ final class EmbeddedPlayerOverlay: NSView {
         }
     }
 
-    private func setPointerRegion(_ region: String) {
+    private func setPointerRegion(_ region: String, reason: SceneInterruption = .leave) {
         guard region != pointerRegion else { return }
         pointerRegion = region
-        if region == "outside" { playerView.mpv.invalidateHover() }
+        if region == "outside" { playerView.mpv.invalidateHover(reason) }
         playerView.mpv.setProperty("user-data/fastio-native-hover", region)
     }
 

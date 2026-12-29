@@ -159,15 +159,16 @@ keys.WHEEL_DOWN(); assert(props.volume == 95)
 keys.WHEEL_UP(); assert(props.volume == 100 and #commands == commandCount, 'wheel outside timeline should adjust volume')
 keys.DOWN(); assert(props.volume == 95)
 keys.UP(); assert(props.volume == 100 and #commands == commandCount, 'volume keys must never seek')
--- Precision trackpad axes stay distinct. A right swipe commits a single
--- relative fine seek at rest; a vertical swipe on the video adjusts volume.
+-- Precision trackpad axes stay distinct. The first step is immediate and
+-- rapid repeats are sent as one net delta when the gesture rests.
 messages['fastio-trackpad-step']('horizontal 2')
+assert(#commands == commandCount + 1 and commands[#commands][2] == '2.000')
 messages['fastio-trackpad-step']('horizontal -1')
-assert(#commands == commandCount)
-now = now + 0.36; api.flush_relative()
-assert(#commands == commandCount + 1 and commands[#commands][1] == 'seek' and commands[#commands][2] == '1.000')
+assert(#commands == commandCount + 1)
+now = now + 0.136; api.flush_relative()
+assert(#commands == commandCount + 2 and commands[#commands][1] == 'seek' and commands[#commands][2] == '-1.000')
 messages['fastio-trackpad-step']('vertical -2')
-assert(props.volume == 95 and #commands == commandCount + 1)
+assert(props.volume == 95 and #commands == commandCount + 2)
 props.volume = 100
 -- The level sets volume directly, unmutes, clamps, and never seeks.
 local bar = api.state.rects.vol_bar
@@ -196,19 +197,29 @@ api.queue_drag(api.state.seek.x + api.state.seek.w * 0.6)
 assert(#commands == before, 'drag must not seek before release')
 api.commit_drag(); assert(#commands == before + 1, 'release must seek exactly once')
 api.commit_drag(); assert(#commands == before + 1, 'second release must be inert')
--- Arrow repeats coalesce until input rests for the existing 350ms interval.
+-- Isolated arrows and wheel notches seek on the input edge. The first
+-- delta must not be counted again when the trailing timer fires.
 before = #commands
-api.queue_relative(5); api.queue_relative(5); api.flush_relative()
-assert(#commands == before, 'arrow seek fired before idle')
-now = now + 0.36; api.flush_relative()
-assert(#commands == before + 1 and commands[#commands][2] == '10.000', 'arrows did not coalesce')
+keys.RIGHT()
+assert(#commands == before + 1 and commands[#commands][2] == '5.000'
+    and commands[#commands][3] == 'relative+exact', 'isolated arrow was delayed')
+now = now + .02; keys.RIGHT()
+now = now + .02; keys.RIGHT()
+now = now + .12; api.flush_relative()
+assert(#commands == before + 1, 'arrow repeats fired before idle')
+now = now + .016; api.flush_relative()
+assert(#commands == before + 2 and commands[#commands][2] == '10.000', 'arrows did not coalesce')
+now = now + 1; keys['Shift+WHEEL_DOWN']()
+assert(#commands == before + 3 and commands[#commands][2] == '-5.000', 'isolated wheel notch was delayed')
 -- A second press continues the visible angle. It cannot create another timer
 -- or move the underlying button. Mouse and keyboard use the same animation.
 now = now + 1
 local right = api.state.rects.fwd10
 props['mouse-pos'] = {x = right.x + right.w / 2, y = right.y + right.h / 2}
+local before_click = #commands
 keys.MBTN_LEFT({event = 'down'})
 keys.MBTN_LEFT({event = 'up'})
+assert(#commands == before_click + 1 and commands[#commands][2] == '5.000', 'skip button was delayed')
 local feedback = api.state.seek_feedback
 assert(feedback.dir == 1 and feedback.seconds == 5)
 local initial = api.overlay.data
@@ -275,7 +286,7 @@ assert(props['user-data/fastio-party-input']:match('|17.000|1|1.000$'))
 for _, kind in ipairs({'relative', 'drag'}) do
     api.state.duration, api.state.time_pos = 1000, 400
     api.render()
-    if kind == 'relative' then api.queue_relative(5)
+    if kind == 'relative' then api.queue_relative(5); api.queue_relative(5)
     else api.queue_drag(api.state.seek.x + api.state.seek.w * 0.6) end
     api.state.grid = {100, 800}
     api.state.cache_time = 600
@@ -330,7 +341,7 @@ do
     keys.RIGHT(); now = now + 0.1; api.bezel.step()
     assert(api.bezel.overlay.data:find('}+10', 1, true), 'repeats must add up')
     now = now + 0.36; api.flush_relative()
-    assert(#commands == before + 1 and commands[#commands][2] == '10.000', 'hidden seek must commit once')
+    assert(#commands == before + 2 and commands[#commands][2] == '5.000', 'two isolated hidden seeks should fire immediately')
     messages['event:seek'](); api.tick()
     assert(not api.state.visible, "the seek's own report woke the dock")
     keys.LEFT(); now = now + 0.1; api.bezel.step()
@@ -527,7 +538,7 @@ assert(commands[#commands][1] == 'overlay-remove' and props[scene_property] == '
 messages['fastio-pointer-entered']()
 local sweep = {}
 for _, x in ipairs({479, 480, 1075, 690}) do
-    now = now + .04
+    now = now + .081
     props['mouse-pos'] = {x = x, y = 788}
     api.render()
     sweep[#sweep + 1] = assert(props[scene_property]:match('^(%d+)|'))
@@ -562,7 +573,9 @@ for x = 721, 730 do
 end
 props['mouse-pos'] = {x = 732, y = 788}
 api.render()
-assert(props[scene_property] ~= held and not api.state.scene_image, 'stale cue was retained')
+assert(props[scene_property] ~= held and not api.state.scene_image and api.scene.held
+    and api.state.scene_overlay and commands[#commands][5] == '/same.bgra',
+    'cue miss blanked the surface or counted the held image as a hit')
 print('OSC presentation, seek, replacement reset and scene preview contracts pass (inert fixture).')
 -- A moving pointer should be served synchronously for all rendered cues
 -- it crosses on a reverse sweep. Use exact synthetic, nonoverlapping ranges.
@@ -667,7 +680,7 @@ do
     print('PASS on demand by default and after file switch')
 end
 
--- Even a 120 Hz sweep must never display an image from another cue.
+-- Keep the last displayed surface during a sweep. Never install an unrelated late reply.
 do
     messages['fastio-reset']()
     api.state.visible, api.state.first_frame, api.state.loading = true, true, false
@@ -677,17 +690,18 @@ do
     local start = #commands
     point(320)
     local one = api.state.scene_request
-    assert(not api.state.scene_image and not api.state.scene_overlay)
-    assert(commands[#commands][1] == 'overlay-remove', 'previous cue remained at a new timestamp')
+    assert(not api.state.scene_image and api.state.scene_overlay and api.scene.held)
+    local held_path = api.scene.held.path
     for i=1,25 do
         point(320 + 4*i)
-        assert(not api.state.scene_image and not api.state.scene_overlay, 'wrong cue during motion')
+        assert(not api.state.scene_image and api.scene.held.path == held_path, 'wrong cue during motion')
     end
     for i=start+1,#commands do
-        assert(commands[i][1]~='overlay-add', 'carried a stale image into a new cue')
+        assert(commands[i][1] ~= 'overlay-remove', 'cold sweep blinked off')
+        if commands[i][1] == 'overlay-add' then assert(commands[i][5] == held_path) end
     end
     local two = api.state.scene_request
-    point(460, .04)
+    point(460, .081)
     local current=api.state.scene_request
     local function deliver(id, sampled, path)
         files[path] = current.w * current.h * 4
@@ -695,11 +709,11 @@ do
         messages['fastio-scene-stored'](string.format('%d\n%s\n%d\n%d\n%d', id, path, first, first + 1, sampled.id))
     end
     deliver(current.id,two,'/progress.still.bgra')
-    assert(not api.state.scene_image and not api.state.scene_overlay, 'late cue followed the cursor')
+    assert(not api.state.scene_image and api.scene.held.path == held_path, 'late cue followed the cursor')
     deliver(current.id,one,'/late.still.bgra')
-    assert(not api.state.scene_overlay, 'out of order reply rolled picture backwards')
+    assert(api.scene.held.path == held_path, 'out of order reply rolled picture backwards')
     messages['fastio-scene-preview'](current.id..'\n/wrong.still.bgra\n0\n0.1')
-    assert(not api.state.scene_overlay and not api.state.scene_image, 'wrong interval accepted for current request')
+    assert(api.scene.held.path == held_path and not api.state.scene_image, 'wrong interval accepted for current request')
     local at=current.time/1000
     local path='/correct.still.bgra'
     files[path]=current.w*current.h*4
@@ -708,16 +722,16 @@ do
     deliver(current.id,one,'/stale.still.bgra')
     assert(commands[#commands][5]==path)
     point(640)
-    assert(not api.state.scene_overlay and commands[#commands][1]=='overlay-remove')
+    assert(api.state.scene_overlay and commands[#commands][5] == path)
     now=now+.21; api.render()
-    assert(not api.state.scene_overlay and not api.state.scene_image and api.state.scene_request,
-        'a stopped pointer retained a different scene')
+    assert(api.scene.held.path == path and not api.state.scene_image and api.state.scene_request,
+        'a stopped pointer lost continuity or accepted an unrelated cue')
     local pending=api.state.scene_request
     deliver(pending.id,two,'/stopped.still.bgra')
-    assert(not api.state.scene_overlay,'late image reappeared after settling')
+    assert(api.scene.held.path == path,'late image reappeared after settling')
     point(660)
     messages['fastio-pointer-left']()
-    assert(not api.state.scene_overlay and props[scene_property]=='')
+    assert(not api.state.scene_overlay and not api.scene.held and props[scene_property]=='')
     messages['fastio-pointer-entered']()
     point(800)
     deliver(api.state.scene_request.id,one,'/previous.still.bgra')
@@ -765,7 +779,7 @@ local function player_fixture()
 end
 
 -- Exercise the observer path, the same request wire as Swift and the actual
--- overlay commands. No timer should be needed to remove a wrong picture.
+-- overlay commands. A held picture is distinct from a resolved cue.
 local function timeline_fixture()
     player_fixture()
     api.state.duration, api.state.time_pos = 120, 10
@@ -803,12 +817,12 @@ do
     assert(api.state.scene_image.path == first and api.state.scene_request == opening)
     hover_at(60, 0)
     local middle = assert(api.state.scene_request)
-    assert(middle.time == 60000 and not api.state.scene_image and not api.state.scene_overlay)
-    assert(commands[#commands][1] == 'overlay-remove' and api.overlay.data:find('Arrakeen', 1, true)
+    assert(middle.time == 60000 and not api.state.scene_image and api.scene.held.path == first)
+    assert(commands[#commands][5] == first and api.overlay.data:find('Arrakeen', 1, true)
         and api.overlay.data:find('}1:00 / 2:00', 1, true) and api.overlay.data:find('pos(719.5,784.5)', 1, true),
-        'first miss kept the old scene or lost the marker, dock time or chapter')
+        'first miss lost continuity, the marker, dock time or chapter')
     local left = reply(middle, 'left', 59, 60, true)
-    assert(not api.state.scene_overlay, 'exclusive limit displayed the preceding cue')
+    assert(api.scene.held.path == first and not api.state.scene_image, 'exclusive limit accepted the preceding cue')
     local right = reply(middle, 'right', 60, 61)
     assert(api.state.scene_image.path == right)
     local writes = props[scene_property]
@@ -823,7 +837,7 @@ do
     end
     hover_at(120)
     local last = assert(api.state.scene_request)
-    assert(last.time == 119999 and not api.state.scene_overlay and api.overlay.data:find('}2:00 / 2:00', 1, true))
+    assert(last.time == 119999 and api.scene.held.path == right and api.overlay.data:find('}2:00 / 2:00', 1, true))
     local ending = reply(last, 'last', 119, 120)
     hover_at(119.1)
     assert(api.state.scene_image.path == ending)
@@ -840,14 +854,14 @@ do
     local request = assert(api.state.scene_request)
     local left = reply(request, 'fraction-a', 60, 60.0004)
     hover_at(60.0005, 0)
-    assert(not api.state.scene_overlay and api.state.scene_request == request and not api.scene.timer,
-        'fractional cut kept a wrong image or requested the same millisecond again')
+    assert(api.scene.held.path == left and not api.state.scene_image and api.state.scene_request == request and not api.scene.timer,
+        'fractional cut accepted a wrong image or requested the same millisecond again')
     local right = reply(request, 'fraction-b', 60.0004, 60.001, true)
     assert(api.state.scene_image.path == right, 'request rounding crossed a fractional cue cut')
     hover_at(60.0002, 0)
     assert(api.state.scene_image.path == left)
     hover_at(60.002, 0)
-    assert(not api.state.scene_overlay and not api.state.scene_image)
+    assert(api.scene.held.path == left and not api.state.scene_image)
     assert_quiet(start, party)
     print('PASS cursor membership is independent of request millisecond rounding')
 end
@@ -858,15 +872,16 @@ do
     hover_at(18.25)
     local a = assert(api.state.scene_request)
     hover_at(19.25, .001)
-    assert(api.state.scene_request == a and api.scene.timer, 'a cold burst churned native requests')
+    assert(api.state.scene_request == a and api.scene.timer, 'a cold burst churned requests')
+    assert(math.abs(api.scene.timer.interval - .079) < .000001, 'cold coalescing deadline must be 80 ms')
     local old = reply(a, 'before-retarget', 18, 19)
     assert(not api.state.scene_overlay, 'old reply flashed before the next request went out')
     fire_once(api.scene.timer)
     local b = assert(api.state.scene_request)
     assert(b.id > a.id and b.time == 19250, 'last unsent destination was lost')
-    hover_at(35.25, .04)
+    hover_at(35.25, .081)
     local c = assert(api.state.scene_request)
-    hover_at(77.25, .04)
+    hover_at(77.25, .081)
     local d = assert(api.state.scene_request)
     local at35 = reply(d, 'stored-late', 35, 36, true, c)
     local at19 = reply(b, 'preview-late', 19, 20)
@@ -900,9 +915,10 @@ do
     props['mouse-pos'] = {x = 720, y = 788}
     local before = #commands
     reply(ahead, 'interleaved', 79, 81)
-    assert(#commands == before and not api.state.scene_image, 'reply outran a queued pointer event')
+    assert(not api.state.scene_image and api.scene.held.path == resolved, 'reply outran a queued pointer event')
+    for i = before + 1, #commands do assert(commands[i][5] == resolved) end
     observers['mouse-pos']('', props['mouse-pos'])
-    assert(not api.state.scene_overlay)
+    assert(api.state.scene_overlay and api.scene.held.path == resolved)
     assert_quiet(start, party)
     print('PASS coalesced cold loads, interleaved pointer, exact delayed and out-of-order replies')
 end
@@ -937,8 +953,11 @@ do
     local after_miss = #commands
     for i = 1, 120 do hover_at(55 + i * .4) end
     fire_once(api.scene.timer)
-    assert(requests > 1 and requests <= 32, 'cold sweep published a request for every move')
-    for i = after_miss + 1, #commands do assert(commands[i][1] ~= 'overlay-add', 'cold sweep carried a stale bitmap') end
+    assert(requests >= 12 and requests <= 14, 'cold sweep did not use an 80 ms cadence')
+    for i = after_miss + 1, #commands do
+        assert(commands[i][1] ~= 'overlay-remove' and commands[i][5] == '/smooth.still.bgra',
+            'a cold sweep blanked or accepted an unrelated bitmap')
+    end
     assert(math.abs(api.state.scene_request.time - 103000) <= 1, 'last cold position did not load')
     api.overlay.update, mp.get_property_native, mp.set_property = update, get, set
     assert_quiet(start, party)
@@ -967,8 +986,8 @@ do
     local redraw = assert(api.timeline.timer)
     props['mouse-pos'] = {x = 1064, y = 788}
     fire_once(redraw)
-    assert(not api.state.scene_overlay and api.state.scene_request.time == 90000,
-        'deferred redraw presented an image outside its cue')
+    assert(api.scene.held.path == ready and not api.state.scene_image and api.state.scene_request.time == 90000,
+        'deferred redraw accepted an image outside its cue')
     hover_at(89, .001)
     local load = assert(api.scene.timer)
     props['mouse-pos'] = {x = 376, y = 788}
@@ -1014,7 +1033,7 @@ do
         elseif event == 'seeking' then observers.seeking('', true); observers.seeking('', false)
         elseif event == 'reset' then messages['fastio-reset']()
         else messages['event:' .. event]() end
-        assert(not api.state.scene_overlay and not api.state.scene_image and not api.state.scene_request
+        assert(not api.state.scene_overlay and not api.state.scene_image and not api.scene.held and not api.state.scene_request
             and not api.timeline.timer and not api.scene.timer and props[scene_property] == '', event .. ' left hover work alive')
         reply(request, 'retired', 60, 61)
         now = now + .4
@@ -1072,8 +1091,74 @@ do
     observers['mouse-pos']('', props['mouse-pos'])
     assert(not api.state.scene_request and props[rail] == '90.000|120.000|0|0|0|0|0|0|',
         'a delayed mouse observer restored the released hover')
+    props['time-pos'], api.state.time_pos = 30, 30
+    now = now + 1
+    messages['fastio-desktop-action']('forward')
+    assert(#commands == start + 2 and table.concat(commands[#commands], ' ') == 'seek 10.000 relative+exact')
+    assert(api.state.seek_preview == 40, 'desktop lost the leading skip before time-pos')
+    now = now + .02
+    messages['fastio-desktop-action']('forward')
+    assert(api.state.seek_preview == 50 and #commands == start + 2, 'repeat lost the leading skip')
+    props['time-pos'] = 40
+    observers['time-pos']('', 40)
+    now = now + .136; api.flush_relative()
+    assert(#commands == start + 3 and commands[#commands][2] == '10.000', 'leading skip was counted twice')
+    props['time-pos'] = 50
+    observers['time-pos']('', 50)
+    now = now + 1
+    messages['fastio-desktop-action']('backward')
+    assert(#commands == start + 4 and table.concat(commands[#commands], ' ') == 'seek -10.000 relative+exact')
+    observers['time-pos']('', 40)
+    assert(not api.state.seek_preview, 'desktop did not return to the reported clock')
     api.state.desktop = nil
-    print('PASS native nine-field rail, queued input and one exact release at the live pointer')
+    print('PASS native nine-field rail, exact release and immediate desktop +/-10 with coalesced repeats')
+end
+
+-- Native placement travels with the exact pointer time. The standalone
+-- bitmap path, including file checks, must be completely dormant.
+do
+    timeline_fixture()
+    observers['user-data/fastio-native-preview']('', 1)
+    local before, checks, party = #commands, stats, props['user-data/fastio-party-input']
+    local writes, original_set = 0, mp.set_property
+    mp.set_property = function(name, value)
+        if name == scene_property and value ~= '' then writes = writes + 1 end
+        return original_set(name, value)
+    end
+    hover_at(60)
+    local first = assert(api.state.scene_request)
+    assert(props[scene_property] == first.id .. '|60|288|162|576|608|1440|900',
+        'native placement disagrees with the standalone OSC rectangle')
+    assert(api.overlay.data:find('Arrakeen', 1, true) and api.overlay.data:find('}1:00 / 2:00', 1, true))
+    reply(first, 'ignored-native', 60, 61)
+    for i = 1, 100 do hover_at(60 + i * .000005, .00001) end
+    fire_once(api.timeline.timer)
+    assert(writes == 2 and math.abs(api.state.scene_request.at - 60.0005) < 1e-8,
+        'native movement lost fractional cue precision or flooded the event queue')
+    for i = 1, 120 do hover_at(60 + .25 * i, 1/120) end
+    assert(writes >= 121 and writes <= 122 and not api.scene.timer, 'native tracking waited for a remote deadline')
+    assert(api.state.scene_request.at == 90 and api.overlay.data:find('}1:30 / 2:00', 1, true))
+    local stable = props[scene_property]
+    api.render()
+    assert(stable == props[scene_property], 'stationary repaint emitted a new destination')
+    hover_at(120)
+    assert(api.state.scene_request.at == 119.999, 'final pixel requested an unavailable endpoint')
+    assert(stats == checks and #commands == before, 'native movement used a disk path or bitmap IPC')
+    assert_quiet(before, party)
+    keys.MBTN_LEFT({event = 'down'})
+    hover_at(42, .001)
+    props['mouse-pos'] = {x = 720, y = 788}
+    keys.MBTN_LEFT({event = 'up'})
+    keys.MBTN_LEFT({event = 'up'})
+    assert(#commands == before + 1 and table.concat(commands[#commands], ' ') == 'seek 60.000 absolute+exact')
+    assert(props[scene_property] == '' and not api.timeline.timer and not api.state.scene_request)
+    hover_at(30)
+    messages['fastio-pointer-left']()
+    assert(props[scene_property] == '' and not api.scene.point and not api.scene.held)
+    assert(stats == checks and #commands == before + 1, 'native teardown emitted a bitmap command')
+    mp.set_property = original_set
+    observers['user-data/fastio-native-preview']('', 0)
+    print('PASS native 120 Hz geometry, no disk or overlay IPC, exact release and immediate leave')
 end
 
 local function hit_button(rect)
@@ -1340,22 +1425,27 @@ do
         now = now + t.interval
         t.callback()
     end
-    assert(not active(.05) and not active(.35) and not active(3), 'idle input left a timer active')
+    assert(not active(.05) and not active(.135) and not active(3), 'idle input left a timer active')
     local before = #commands
     api.queue_relative(5)
-    local original = assert(active(.35))
+    assert(#commands == before + 1 and not active(.135), 'isolated seek armed a deadline')
     now = now + .1
     api.queue_relative(5)
-    assert(not original.enabled and #commands == before, 'second press left original timer running')
-    fire(active(.35))
-    assert(#commands == before + 1 and commands[#commands][1] == 'seek' and commands[#commands][2] == '10.000')
-    assert(not active(.35))
+    local original = assert(active(.135))
+    now = now + .01
+    api.queue_relative(5)
+    assert(not original.enabled and #commands == before + 1, 'repeat left its original timer running')
+    fire(active(.135))
+    assert(#commands == before + 2 and commands[#commands][1] == 'seek' and commands[#commands][2] == '10.000')
+    assert(not active(.135))
+    now = now + 1
+    api.queue_relative(5)
     api.queue_relative(5)
     api.queue_relative(-5)
-    assert(not active(.35), 'opposite presses must not arm a zero seek')
+    assert(not active(.135), 'opposite repeats must not arm a zero seek')
     api.queue_relative(5)
     messages['fastio-reset']()
-    assert(not active(.35), 'replacement inherited a deadline')
+    assert(not active(.135), 'replacement inherited a deadline')
 
     player_fixture()
     api.state.pause = true

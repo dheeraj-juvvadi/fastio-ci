@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 import zlib
 
 enum IPTVKind: String, CaseIterable, Codable { case playlist = "M3U playlist", xtream = "Xtream" }
@@ -81,11 +82,21 @@ struct IPTVChannel: Identifiable, Equatable, Sendable {
     }
 
     init(id: String, name: String, group: String, guideID: String, url: URL, compactAddress: Bool = false) {
+        self.init(id: id, name: name, group: group, guideID: guideID,
+                  address: compactAddress ? Address(validating: url) : .original(url))
+    }
+
+    init(id: String, name: String, group: String, guideID: String, archivedSpelling: String) throws {
+        self.init(id: id, name: name, group: group, guideID: guideID,
+                  address: try Address(restoring: archivedSpelling))
+    }
+
+    private init(id: String, name: String, group: String, guideID: String, address: Address) {
         self.id = id
         self.name = name
         self.group = group
         self.guideID = guideID
-        address = compactAddress ? Address(validating: url) : .original(url)
+        self.address = address
     }
 
     /// A large playlist needs the address of every channel but only the
@@ -107,6 +118,17 @@ struct IPTVChannel: Identifiable, Equatable, Sendable {
             self = .validated(text)
         }
 
+        /// A base-free archive entry already starts with the spelling.
+        /// Decode it strictly once and keep it only if it round-trips exactly.
+        init(restoring text: String) throws {
+            guard let url = Self.decode(text), url.relativeString.utf8.elementsEqual(text.utf8) else {
+                throw IPTVError.archive
+            }
+            if url.baseURL == nil, !url.isFileURL, url.absoluteString.utf8.elementsEqual(text.utf8) {
+                self = .validated(text)
+            } else { self = .original(url) }
+        }
+
         private static func decode(_ text: String) -> URL? {
             URL(string: text, encodingInvalidCharacters: false)
         }
@@ -115,7 +137,7 @@ struct IPTVChannel: Identifiable, Equatable, Sendable {
             switch self {
             case .original(let url): return url
             case .validated(let text):
-                // The sole constructor checks this exact decoder and the
+                // Both import and restore check this exact decoder and the
                 // immutable bytes. No decoded state survives between tunes.
                 return Self.decode(text)!
             }
@@ -392,17 +414,7 @@ struct IPTVProvider: Sendable {
 
     func fetch(_ url: URL) async throws -> Data {
         let limit = 32 * 1024 * 1024
-        let (bytes, response) = try await session.bytes(from: url)
-        guard let http = response as? HTTPURLResponse else { throw IPTVError.response }
-        if [401,403].contains(http.statusCode) { throw IPTVError.rejected }
-        if http.statusCode == 429 { throw IPTVError.busy }
-        guard (200..<300).contains(http.statusCode) else { throw IPTVError.response }
-        guard response.expectedContentLength <= limit else { throw IPTVError.tooLarge }
-        var result = Data(capacity: Int(max(0, response.expectedContentLength)))
-        for try await byte in bytes {
-            guard result.count < limit else { throw IPTVError.tooLarge }
-            result.append(byte)
-        }
+        let result = try await IPTVFeedReader(limit: limit).read(url, using: session)
         try Task.checkCancellation()
         return try Self.inflateIfNeeded(result, limit: limit)
     }
@@ -430,5 +442,93 @@ struct IPTVProvider: Sendable {
                 guard status == Z_OK, count > 0 || stream.avail_in > 0 else { throw IPTVError.archive }
             }
         }
+    }
+}
+
+/// One reader per request, including the two concurrent Xtream requests.
+/// Reject oversized responses before accepting the body or retaining a
+/// chunk. XMLTV feeds otherwise require millions of async iterator calls.
+private final class IPTVFeedReader: NSObject, URLSessionDataDelegate, Sendable {
+    private struct State: Sendable {
+        var continuation: CheckedContinuation<Data, Error>?
+        var data = Data()
+        var rejection: IPTVError?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let limit: Int
+
+    init(limit: Int) { self.limit = limit }
+
+    func read(_ url: URL, using session: URLSession) async throws -> Data {
+        try Task.checkCancellation()
+        let task = session.dataTask(with: url)
+        task.delegate = self
+        defer { withExtendedLifetime(self) {} }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                state.withLock { $0.continuation = continuation }
+                // Cancellation can complete the data task before we install
+                // its continuation. Either completion may consume it once.
+                if Task.isCancelled { finish(task, error: CancellationError()) }
+                else { task.resume() }
+            }
+        } onCancel: {
+            // The caller can be the main actor during navigation. It must
+            // never wait for the delegate to finish copying a large chunk.
+            task.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        SourceRedirectPolicy().urlSession(session, task: task, willPerformHTTPRedirection: response,
+                                          newRequest: request, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        let allowed = state.withLock { state in
+            guard state.continuation != nil else { return false }
+            switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+            case 401, 403: state.rejection = .rejected
+            case 429: state.rejection = .busy
+            case 200..<300:
+                if response.expectedContentLength > Int64(limit) { state.rejection = .tooLarge }
+            default: state.rejection = .response
+            }
+            return state.rejection == nil
+        }
+        completionHandler(allowed ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let allowed = state.withLock { state in
+            guard state.continuation != nil, state.rejection == nil else { return false }
+            guard chunk.count <= limit - state.data.count else {
+                state.rejection = .tooLarge
+                return false
+            }
+            if state.data.isEmpty { state.data = chunk }
+            else { state.data.append(chunk) }
+            return true
+        }
+        if !allowed { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(task, error: error)
+    }
+
+    private func finish(_ task: URLSessionTask, error: Error?) {
+        let completed = state.withLock { state -> (CheckedContinuation<Data, Error>, Result<Data, Error>)? in
+            guard let continuation = state.continuation else { return nil }
+            defer { state.continuation = nil; state.data = Data() }
+            if let rejection = state.rejection { return (continuation, .failure(rejection)) }
+            if let error { return (continuation, .failure(error)) }
+            guard task.response is HTTPURLResponse else { return (continuation, .failure(IPTVError.response)) }
+            return (continuation, .success(state.data))
+        }
+        if let (continuation, result) = completed { continuation.resume(with: result) }
     }
 }

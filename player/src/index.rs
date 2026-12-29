@@ -143,16 +143,28 @@ pub enum HeadPlan {
     None,
 }
 
-/// The codec setup and first video track for a standalone preview sample.
-/// Keep the original Info/Tracks (including codec private data and color
-/// metadata), but omit the original file's offsets, attachments and cues.
+/// A generation-scoped codec setup. Matroska keeps Info/Tracks. ISO BMFF
+/// keeps only a one-sample moov template and positions in the resident
+/// tables, never the source movie or an expanded table of video frames.
 pub(crate) struct PreviewHeader {
     bytes: Vec<u8>,
     pub(crate) video: u64,
+    pub(crate) codec: &'static str,
+    mp4: Option<mp4::Preview>,
 }
 
 impl PreviewHeader {
+    pub(crate) fn is_mp4_head(head: &[u8]) -> bool { mp4::recognizes(head) }
+
     pub(crate) fn parse(head: &[u8]) -> Option<Self> {
+        if mp4::recognizes(head) {
+            return Self::read_mp4(head.len() as u64, |at, out| {
+                let src = head.get(usize::try_from(at).ok()?..)?;
+                let n = src.len().min(out.len());
+                out[..n].copy_from_slice(&src[..n]);
+                Some(n)
+            });
+        }
         let mut cursor = Cursor::new(head);
         let (0x1A45_DFA3, _, ebml_end) = complete_element(&mut cursor, head.len())? else { return None };
         let (0x1853_8067, _) = cursor.vint(true)? else { return None };
@@ -169,10 +181,58 @@ impl PreviewHeader {
             }
         }
         let (track_bytes, start, end) = tracks?;
-        let video = first_video_track(&head[start..end])?;
+        let (video, codec) = video_description(&head[start..end])?;
         let segment = [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         let bytes = [&head[..ebml_end], &segment, info?, track_bytes].concat();
-        Some(Self { bytes, video })
+        Some(Self { bytes, video, codec, mp4: None })
+    }
+
+    pub(crate) fn read_mp4(total: u64, read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<Self> {
+        mp4::preview(total, read)
+    }
+
+    pub(crate) fn is_mp4(&self) -> bool { self.mp4.is_some() }
+
+    pub(crate) fn fragmented(&self) -> bool {
+        matches!(self.mp4, Some(mp4::Preview::Fragment { .. }))
+    }
+
+    pub(crate) fn sync_size(&self, cue: usize, cues: usize,
+        read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<usize> {
+        self.mp4.as_ref()?.sync_size(cue, cues, read)
+    }
+
+    // The alternate rendition has no playback cache. Keep one u32 per
+    // sync point instead of pinning its entire opening response. Fixed
+    // sizes and fragment defaults already need no auxiliary storage.
+    pub(crate) fn retain_sync_sizes(&mut self, cues: usize, mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>)
+        -> Option<()> {
+        if !matches!(self.mp4, Some(mp4::Preview::Samples { fixed: 0, .. })) { return Some(()); }
+        if cues == 0 || cues > MAX_POINTS { return None; }
+        let mut lengths = Vec::with_capacity(cues);
+        for cue in 0..cues {
+            lengths.push(u32::try_from(self.sync_size(cue, cues, &mut read)?).ok()?);
+        }
+        self.mp4 = Some(mp4::Preview::Lengths(lengths.into_boxed_slice()));
+        Some(())
+    }
+
+    pub(crate) fn fragment_sample(&self, prefix: &[u8], base: u64, limit: usize)
+        -> Option<std::ops::Range<usize>> {
+        self.mp4.as_ref()?.fragment_sample(self.video, prefix, base, limit)
+    }
+
+    /// The last two stsz fields and mdat header vary with sample length.
+    /// Scatter-write them between the shared template and the original NALs.
+    pub(crate) fn mp4_init(&self, length: usize) -> Option<(&[u8], [u8; 16])> {
+        self.mp4.as_ref()?;
+        let size = u32::try_from(length).ok().filter(|n| *n > 0)?;
+        let mut tail = [0; 16];
+        tail[..4].copy_from_slice(&size.to_be_bytes());
+        tail[4..8].copy_from_slice(&1u32.to_be_bytes());
+        tail[8..12].copy_from_slice(&size.checked_add(8)?.to_be_bytes());
+        tail[12..].copy_from_slice(b"mdat");
+        Some((&self.bytes, tail))
     }
 
     /// If the range stopped inside a video keyframe, the block header
@@ -263,6 +323,7 @@ fn complete_element(cursor: &mut Cursor<'_>, limit: usize) -> Option<(u64, usize
 const DEFAULT_SCALE_NS: u64 = 1_000_000;
 // The cache always opens at least this much of a file (or through EOF).
 const OPEN_PREFIX: u64 = 1 << 20;
+const MAX_POINTS: usize = 1 << 20; // at most 16 MiB across the two seek arrays
 
 fn segment_info(buf: &[u8]) -> (u64, Option<f64>) {
     let mut info = Cursor::new(buf);
@@ -557,21 +618,35 @@ fn build_color(v: VideoMeta) -> Option<SourceColor> {
 }
 
 fn first_video_track(tracks: &[u8]) -> Option<u64> {
+    video_description(tracks).map(|v| v.0)
+}
+
+fn video_description(tracks: &[u8]) -> Option<(u64, &'static str)> {
     let mut track = Cursor::new(tracks);
     while let Some((id, start, end)) = complete_element(&mut track, tracks.len()) {
         if id != 0xAE { continue; }
         let mut properties = Cursor { b: tracks, p: start };
         let mut kind = None;
         let mut number = None;
+        let mut codec = "unknown";
         while let Some((id, data, stop)) = complete_element(&mut properties, end) {
             match id {
                 0x83 => kind = read_uint(tracks, data, stop),
                 0xD7 => number = read_uint(tracks, data, stop),
+                // Codec IDs are file-controlled. Only emit known constants in HTTP.
+                0x86 => codec = match &tracks[data..stop] {
+                    b"V_MPEG4/ISO/AVC" => "avc1",
+                    b"V_MPEGH/ISO/HEVC" => "hvc1",
+                    b"V_VP8" => "vp08",
+                    b"V_VP9" => "vp09",
+                    b"V_AV1" => "av01",
+                    _ => "unknown",
+                },
                 _ => continue,
             }
-            if kind.is_some() && number.is_some() { break; }
+            if kind.is_some_and(|kind| kind != 1) || (number.is_some() && kind == Some(1) && codec != "unknown") { break; }
         }
-        if kind == Some(1) { return number; }
+        if kind == Some(1) { return Some((number?, codec)); }
     }
     None
 }
@@ -802,6 +877,7 @@ fn parse_cue_body(buf: &[u8], seg_start: u64, scale_ns: u64,
             let offset = seg_start.saturating_add(position);
             if offset < total && idx.times.last().is_none_or(|last| seconds > *last)
                 && idx.bytes.last().is_none_or(|last| offset > *last) {
+                if idx.len() == MAX_POINTS { return SeekIndex { total, ..Default::default() }; }
                 idx.times.push(seconds);
                 idx.bytes.push(offset);
             }
@@ -816,10 +892,10 @@ fn parse_cue_body(buf: &[u8], seg_start: u64, scale_ns: u64,
 // ISO BMFF. Only walk declared box boundaries. In particular never scan a
 // multi-gigabyte mdat for a byte sequence that happens to spell "moov".
 mod mp4 {
-    use super::{HeadPlan, SeekIndex, OPEN_PREFIX};
+    use super::{HeadPlan, PreviewHeader, SeekIndex, MAX_POINTS, OPEN_PREFIX};
+    use std::ops::Range;
 
     const MAX_METADATA: u64 = 32 << 20; // same ceiling as the opening range
-    const MAX_POINTS: usize = 1 << 20; // two 8-byte arrays, even for all-sync video
 
     pub(super) fn recognizes(buf: &[u8]) -> bool {
         matches!(buf.get(4..8), Some(b"ftyp" | b"styp" | b"moov" | b"sidx" | b"mdat"
@@ -856,6 +932,336 @@ mod mp4 {
 
     fn child<'a>(b: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
         children(b).find_map(|(kind, data)| (kind == name).then_some(data))
+    }
+
+    // The opening parser keeps the validated sync offsets in SeekIndex.
+    // Reuse them. A hover needs at most one stss and one stsz row to learn
+    // the exact length, even for an all-intra movie with millions of frames.
+    pub(super) enum Preview {
+        Samples { count: u32, fixed: u32, sizes: u64, sync: Option<(u64, u32)> },
+        Lengths(Box<[u32]>),
+        Fragment { size: u32, flags: u32, description: u32 },
+    }
+
+    fn read_at(mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>, mut at: u64,
+               mut out: &mut [u8]) -> Option<()> {
+        while !out.is_empty() {
+            let n = read(at, out).filter(|&n| n > 0 && n <= out.len())?;
+            at = at.checked_add(n as u64)?;
+            out = &mut out[n..];
+        }
+        Some(())
+    }
+
+    impl Preview {
+        pub(super) fn sync_size(&self, cue: usize, cues: usize,
+            mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Option<usize> {
+            if let Self::Lengths(lengths) = self {
+                if lengths.len() != cues { return None; }
+                return Some(*lengths.get(cue)? as usize);
+            }
+            let &Self::Samples { count, fixed, sizes, sync } = self else { return None };
+            if cue >= cues { return None; }
+            // samples() collapses sync points trimmed to t=0, retaining
+            // the last such sample. The suffix stays in one-to-one order.
+            let points = sync.map_or(count, |(_, n)| n) as usize;
+            let pos = points.checked_sub(cues)?.checked_add(cue)?;
+            let mut row = |table: u64, index: usize| {
+                let mut word = [0; 4];
+                read_at(&mut read, table.checked_add(index as u64 * 4)?, &mut word)?;
+                Some(u32::from_be_bytes(word))
+            };
+            if fixed != 0 { return Some(fixed as usize); }
+            let sample = match sync {
+                Some((start, _)) => row(start, pos)?.checked_sub(1)? as usize,
+                None => pos,
+            };
+            if sample >= count as usize { return None; }
+            let size = row(sizes, sample)?;
+            (size != 0).then_some(size as usize)
+        }
+    }
+
+    // Read box headers by absolute position from resident spans. This also
+    // handles a tail moov, extended mdat, and a moov split across cache
+    // blocks without copying either the movie or its large sample tables.
+    struct Boxes<R> {
+        read: R,
+        remaining: usize,
+    }
+
+    impl<R: FnMut(u64, &mut [u8]) -> Option<usize>> Boxes<R> {
+        fn field<const N: usize>(&mut self, parent: &Range<u64>, at: u64) -> Option<[u8; N]> {
+            let start = parent.start.checked_add(at)?;
+            if start.checked_add(N as u64)? > parent.end { return None; }
+            let mut bytes = [0; N];
+            read_at(&mut self.read, start, &mut bytes)?;
+            Some(bytes)
+        }
+
+        fn word(&mut self, parent: &Range<u64>, at: u64) -> Option<u32> {
+            Some(u32::from_be_bytes(self.field(parent, at)?))
+        }
+
+        fn next(&mut self, parent: &mut Range<u64>) -> Option<([u8; 4], Range<u64>)> {
+            self.remaining = self.remaining.checked_sub(1)?;
+            let mut head = [0; 16];
+            head[..8].copy_from_slice(&self.field::<8>(parent, 0)?);
+            if u32_at(&head, 0)? == 1 {
+                head[8..].copy_from_slice(&self.field::<8>(parent, 8)?);
+            }
+            let (kind, width, size) = header(&head, parent.end.checked_sub(parent.start)?)?;
+            let start = parent.start + width as u64;
+            parent.start += size;
+            Some((kind.try_into().ok()?, start..parent.start))
+        }
+
+        fn find(&mut self, mut parent: Range<u64>, wanted: &[u8; 4]) -> Option<Range<u64>> {
+            while !parent.is_empty() {
+                let (kind, data) = self.next(&mut parent)?;
+                if &kind == wanted { return Some(data); }
+            }
+            None
+        }
+    }
+
+    pub(super) fn preview(total: u64, read: impl FnMut(u64, &mut [u8]) -> Option<usize>)
+        -> Option<PreviewHeader> {
+        let mut boxes = Boxes { read, remaining: 1024 };
+        let moov = boxes.find(0..total, b"moov")?;
+        if moov.end - moov.start > MAX_METADATA { return None; }
+        let mut tracks = moov.clone();
+        let (video, media) = loop {
+            let (kind, track) = boxes.next(&mut tracks)?;
+            if &kind != b"trak" { continue; }
+            let Some(media) = boxes.find(track.clone(), b"mdia") else { continue };
+            let Some(handler) = boxes.find(media.clone(), b"hdlr") else { continue };
+            if &boxes.field::<4>(&handler, 8)? != b"vide" { continue; }
+            let video = if let Some(tkhd) = boxes.find(track, b"tkhd") {
+                let at = match boxes.field::<1>(&tkhd, 0)?[0] { 0 => 12, 1 => 20, _ => return None };
+                u64::from(boxes.word(&tkhd, at)?)
+            } else { 0 };
+            break (video, media);
+        };
+        let minf = boxes.find(media, b"minf")?;
+        let mut tables = boxes.find(minf, b"stbl")?;
+        let (mut description, mut sizes, mut sync) = (None, None, None);
+        while !tables.is_empty() {
+            let (kind, data) = boxes.next(&mut tables)?;
+            match &kind {
+                b"stsd" => description = Some(data),
+                b"stsz" => sizes = Some(data),
+                b"stss" => sync = Some(data),
+                _ => {}
+            }
+        }
+        // Never feed encrypted or changing sample descriptions to a decoder
+        // initialized for another stream. The seek index remains usable.
+        let mut stsd = description?;
+        if boxes.word(&stsd, 4)? != 1 { return None; }
+        stsd.start += 8;
+        let (entry, mut visual) = boxes.next(&mut stsd)?;
+        let (codec, config) = match &entry {
+            b"avc1" => ("avc1", b"avcC"), b"avc3" => ("avc3", b"avcC"),
+            b"hvc1" => ("hvc1", b"hvcC"), b"hev1" => ("hev1", b"hvcC"),
+            b"av01" => ("av01", b"av1C"), b"vp09" => ("vp09", b"vpcC"),
+            _ => return None,
+        };
+        let dimensions = boxes.word(&visual, 24)?;
+        if dimensions >> 16 == 0 || dimensions & 0xffff == 0 { return None; }
+        visual.start = visual.start.checked_add(78)?;
+        let config_data = boxes.find(visual, config)?;
+        let config_len = usize::try_from(config_data.end - config_data.start).ok()?;
+        if !(1..=64 * 1024).contains(&config_len) { return None; }
+        let mut bytes = single_movie(entry, dimensions, config, config_len, |out|
+            read_at(&mut boxes.read, config_data.start, out))?;
+        let count = match sizes.as_ref() { Some(table) => boxes.word(table, 8)?, None => 0 };
+        let layout = if count > 0 {
+            let sizes = sizes?;
+            let fixed = boxes.word(&sizes, 4)?;
+            if fixed == 0 && sizes.end - sizes.start - 12 < u64::from(count) * 4 { return None; }
+            let sync = if let Some(table) = sync {
+                let points = boxes.word(&table, 4)?;
+                if points == 0 || points > count || table.end - table.start - 8 < u64::from(points) * 4 {
+                    return None;
+                }
+                Some((table.start + 8, points))
+            } else { None };
+            Preview::Samples { count, fixed, sizes: sizes.start + 12, sync }
+        } else {
+            if video == 0 { return None; }
+            let mut defaults = Preview::Fragment { size: 0, flags: 0, description: 1 };
+            if let Some(mut mvex) = boxes.find(moov, b"mvex") {
+                while !mvex.is_empty() {
+                    let (kind, data) = boxes.next(&mut mvex)?;
+                    if &kind != b"trex" || u64::from(boxes.word(&data, 4)?) != video { continue; }
+                    defaults = Preview::Fragment { description: boxes.word(&data, 8)?,
+                        size: boxes.word(&data, 16)?, flags: boxes.word(&data, 20)? };
+                    break;
+                }
+            }
+            defaults
+        };
+        // stsz.sample_size, stsz.sample_count and the mdat header are
+        // written independently by mp4_init for each requested frame.
+        bytes.truncate(bytes.len() - 16);
+        Some(PreviewHeader { bytes, video, codec, mp4: Some(layout) })
+    }
+
+    // Construct a self-contained, streaming-friendly one-frame movie. The
+    // source's sample tables, URLs, other tracks and tags are never copied.
+    // In particular stco is relative to this response, even for co64 input.
+    fn single_movie(entry: [u8; 4], dimensions: u32, config: &[u8; 4], len: usize,
+                    fill: impl FnOnce(&mut [u8]) -> Option<()>) -> Option<Vec<u8>> {
+        fn words(out: &mut Vec<u8>, values: &[u32]) {
+            for value in values { out.extend_from_slice(&value.to_be_bytes()); }
+        }
+        fn begin(out: &mut Vec<u8>, name: &[u8; 4]) -> usize {
+            let at = out.len();
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(name);
+            at
+        }
+        fn finish(out: &mut [u8], at: usize) {
+            let size = (out.len() - at) as u32;
+            out[at..at + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        fn atom(out: &mut Vec<u8>, name: &[u8; 4], values: &[u32]) {
+            let at = begin(out, name);
+            words(out, values);
+            finish(out, at);
+        }
+        const MATRIX: [u32; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
+        let mut out = Vec::with_capacity(len + 640);
+        atom(&mut out, b"ftyp", &[u32::from_be_bytes(*b"isom"), 512,
+            u32::from_be_bytes(*b"isom"), u32::from_be_bytes(*b"iso2"), u32::from_be_bytes(*b"mp41")]);
+        let moov = begin(&mut out, b"moov");
+        let mvhd = begin(&mut out, b"mvhd");
+        words(&mut out, &[0, 0, 0, 1000, 1000, 1 << 16, 1 << 24, 0, 0]);
+        words(&mut out, &MATRIX);
+        words(&mut out, &[0, 0, 0, 0, 0, 0, 2]);
+        finish(&mut out, mvhd);
+        let trak = begin(&mut out, b"trak");
+        let tkhd = begin(&mut out, b"tkhd");
+        words(&mut out, &[3, 0, 0, 1, 0, 1000, 0, 0, 0, 0]);
+        words(&mut out, &MATRIX);
+        words(&mut out, &[dimensions & 0xffff_0000, dimensions << 16]);
+        finish(&mut out, tkhd);
+        let mdia = begin(&mut out, b"mdia");
+        atom(&mut out, b"mdhd", &[0, 0, 0, 1000, 1000, 0x55c4_0000]);
+        atom(&mut out, b"hdlr", &[0, 0, u32::from_be_bytes(*b"vide"), 0, 0, 0, 0]);
+        let minf = begin(&mut out, b"minf");
+        atom(&mut out, b"vmhd", &[1, 0, 0]);
+        let dinf = begin(&mut out, b"dinf");
+        atom(&mut out, b"dref", &[0, 1, 12, u32::from_be_bytes(*b"url "), 1]);
+        finish(&mut out, dinf);
+        let stbl = begin(&mut out, b"stbl");
+        let stsd = begin(&mut out, b"stsd");
+        words(&mut out, &[0, 1]);
+        let visual = begin(&mut out, &entry);
+        words(&mut out, &[0, 1, 0, 0, 0, 0, dimensions, 72 << 16, 72 << 16, 0]);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0; 32]);
+        words(&mut out, &[0x0018_ffff]);
+        let private = begin(&mut out, config);
+        out.resize(private + 8 + len, 0);
+        fill(&mut out[private + 8..])?;
+        finish(&mut out, private);
+        finish(&mut out, visual);
+        finish(&mut out, stsd);
+        atom(&mut out, b"stts", &[0, 1, 1, 1000]);
+        atom(&mut out, b"stsc", &[0, 1, 1, 1, 1]);
+        atom(&mut out, b"stco", &[0, 1, 0]);
+        let chunk = out.len() - 4;
+        atom(&mut out, b"stsz", &[0, 0, 1]);
+        for at in [stbl, minf, mdia, trak, moov] { finish(&mut out, at); }
+        atom(&mut out, b"mdat", &[]);
+        let start = out.len() as u32;
+        out[chunk..chunk + 4].copy_from_slice(&start.to_be_bytes());
+        Some(out)
+    }
+
+    impl Preview {
+        // A sidx points at a segment, not a packet. Resolve only the first
+        // independent video sample, honoring tfhd/trex defaults and signed
+        // trun offsets. A second track's bytes must never be treated as NALs.
+        pub(super) fn fragment_sample(&self, video: u64, prefix: &[u8], base: u64, limit: usize)
+            -> Option<Range<usize>> {
+            let &Self::Fragment { size, flags, description } = self else { return None };
+            let mut cursor = 0usize;
+            let mut sample = None;
+            for _ in 0..64 {
+                let tail = prefix.get(cursor..)?;
+                let (kind, width, length) = header(tail, u64::MAX)?;
+                let start = cursor.checked_add(width)?;
+                if kind == b"mdat" {
+                    let range: Range<usize> = sample?;
+                    return (range.start >= start && range.end <= limit
+                        && (range.end - cursor) as u64 <= length).then_some(range);
+                }
+                let end = cursor.checked_add(usize::try_from(length).ok()?)?;
+                let data = prefix.get(start..end)?;
+                if kind == b"moof" {
+                    if sample.is_some() { return None; }
+                    for (n, (_, traf)) in children(data).filter(|(k, _)| *k == b"traf").enumerate() {
+                        let tfhd = child(traf, b"tfhd")?;
+                        if u64::from(u32_at(tfhd, 4)?) != video { continue; }
+                        if child(traf, b"senc").is_some() { return None; }
+                        let control = u32_at(tfhd, 0)?;
+                        if control & 0x010000 != 0 { return None; } // duration-is-empty
+                        let mut p = 8;
+                        let anchor = if control & 1 != 0 {
+                            p += 8;
+                            u64_at(tfhd, 8)?
+                        } else {
+                            if n != 0 && control & 0x020000 == 0 { return None; }
+                            base.checked_add(cursor as u64)?
+                        };
+                        let description = if control & 2 != 0 {
+                            p += 4;
+                            u32_at(tfhd, p - 4)?
+                        } else { description };
+                        if description != 1 { return None; }
+                        if control & 8 != 0 { p += 4; }
+                        let size = if control & 0x10 != 0 {
+                            p += 4;
+                            u32_at(tfhd, p - 4)?
+                        } else { size };
+                        let flags = if control & 0x20 != 0 { u32_at(tfhd, p)? } else { flags };
+                        let run = child(traf, b"trun")?;
+                        let fields = u32_at(run, 0)?;
+                        let count = u32_at(run, 4)? as usize;
+                        if count == 0 || fields & 0x404 == 0x404 { return None; }
+                        let mut p = 8;
+                        let at = if fields & 1 != 0 {
+                            p += 4;
+                            anchor.checked_add_signed(i64::from(u32_at(run, 8)? as i32))?
+                        } else { anchor };
+                        let flags = if fields & 4 != 0 {
+                            p += 4;
+                            u32_at(run, p - 4)?
+                        } else { flags };
+                        let stride = (fields & 0xf00).count_ones() as usize * 4;
+                        if count.checked_mul(stride)? > run.len().checked_sub(p)? { return None; }
+                        if fields & 0x100 != 0 { p += 4; }
+                        let size = if fields & 0x200 != 0 {
+                            p += 4;
+                            u32_at(run, p - 4)?
+                        } else { size };
+                        let flags = if fields & 0x400 != 0 { u32_at(run, p)? } else { flags };
+                        if size == 0 || flags & 0x10000 != 0 || flags & 0x0300_0000 == 0x0100_0000 {
+                            return None;
+                        }
+                        let from = usize::try_from(at.checked_sub(base)?).ok()?;
+                        sample = Some(from..from.checked_add(size as usize)?);
+                        break;
+                    }
+                    if sample.is_none() { return None; }
+                }
+                cursor = end;
+            }
+            None
+        }
     }
 
     fn range(off: u64, len: u64) -> HeadPlan {
@@ -1035,6 +1441,7 @@ mod mp4 {
         let mut composition_version = None;
         let (mut chunks, mut mapping, mut sizes) = (None, None, None);
         let mut sync = None;
+        let mut descriptions = None;
         for (kind, data) in children(stbl) {
             match kind {
                 b"stts" => decoding.rows = table(data, 8)?,
@@ -1045,6 +1452,7 @@ mod mp4 {
                     composition.rows = table(data, 8)?;
                 }
                 b"stss" => sync = Some(table(data, 4)?),
+                b"stsd" => descriptions = Some(u32_at(data, 4)?),
                 b"stsc" => mapping = Some(table(data, 12)?),
                 b"stco" => chunks = Some((table(data, 4)?, 4)),
                 b"co64" => chunks = Some((table(data, 8)?, 8)),
@@ -1078,7 +1486,10 @@ mod mp4 {
             // below are zero-based, and all calculated ends are exclusive.
             let first = (u32_at(mapping, 0)? as usize).checked_sub(1)?;
             let per_chunk = u32_at(mapping, 4)? as usize;
-            if per_chunk == 0 || u32_at(mapping, 8)? == 0 { return None; }
+            let description = u32_at(mapping, 8)?;
+            if per_chunk == 0 || description == 0 || descriptions.is_some_and(|count| description > count) {
+                return None;
+            }
             mapping = &mapping[12..];
             let end = if mapping.is_empty() { chunk_count }
                 else { (u32_at(mapping, 0)? as usize).checked_sub(1)? };
@@ -1197,6 +1608,9 @@ mod mp4 {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{fragment_fixture, video_movie as preview_movie_fixture};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1267,8 +1681,25 @@ mod tests {
     }
 
     #[test]
+    fn preview_codec_metadata_is_whitelisted_and_belongs_to_the_selected_video() {
+        for (id, expected) in [(b"V_MPEGH/ISO/HEVC".as_slice(), "hvc1"),
+            (b"V_MPEG4/ISO/AVC", "avc1"), (b"V_AV1", "av01"), (b"V_VP9", "vp09"),
+            (b"V_unknown\r\nX-Fastio-Preview: network", "unknown")] {
+            let tracks = ebml(0x1654_AE6B, &cat(&[
+                ebml(0xAE, &cat(&[uint_el(0xD7, 1), ebml(0x86, b"V_VP8"), uint_el(0x83, 2)])),
+                ebml(0xAE, &cat(&[uint_el(0xD7, 3), uint_el(0x83, 1), ebml(0x86, id)])),
+            ]));
+            let doc = cat(&[ebml(0x1A45_DFA3, &[]), ebml(0x1853_8067,
+                &cat(&[ebml(0x1549_A966, &[]), tracks]))]);
+            let header = PreviewHeader::parse(&doc).unwrap();
+            assert_eq!((header.video, header.codec), (3, expected));
+            assert!(!header.is_mp4());
+        }
+    }
+
+    #[test]
     fn continuation_only_finishes_a_verified_partial_video_block() {
-        let header = PreviewHeader { bytes: Vec::new(), video: 1 };
+        let header = PreviewHeader { bytes: Vec::new(), video: 1, codec: "unknown", mp4: None };
         for (track, flags, eligible) in [(0x81, 0x80, true), (0x82, 0x80, false),
                                            (0x81, 0x82, false), (0x81, 0, false)] {
             let block = ebml(0xA3, &[track, 0, 0, flags, 5, 6, 7]);
@@ -1477,8 +1908,21 @@ mod tests {
         values.iter().flat_map(|n| n.to_be_bytes()).collect()
     }
 
-    fn video_movie(base: u64, all_sync: bool) -> Vec<u8> {
+    fn description(entry: &[u8; 4], config: &[u8; 4], private: &[u8]) -> Vec<u8> {
+        let mut visual = vec![0; 78];
+        visual[7] = 1;
+        visual[24..28].copy_from_slice(&[0x07, 0x80, 0x04, 0x38]);
+        visual.extend(atom(config, private));
+        atom(b"stsd", &cat(&[words(&[0, 1]), atom(entry, &visual)]))
+    }
+
+    pub(crate) fn video_movie(base: u64, all_sync: bool) -> Vec<u8> {
+        movie_with_description(base, all_sync, description(b"avc1", b"avcC", &[1, 100, 0, 31, 255, 225, 0, 1, 103, 1, 0, 1, 104]))
+    }
+
+    fn movie_with_description(base: u64, all_sync: bool, stsd: Vec<u8>) -> Vec<u8> {
         let mut tables = vec![
+            stsd,
             atom(b"stsc", &words(&[0, 2, 1, 3, 1, 3, 2, 1])),
             atom(b"stts", &words(&[0, 2, 4, 1000, 4, 500])),
             atom(b"ctts", &words(&[0, 2, 4, 500, 4, 0])),
@@ -1526,6 +1970,167 @@ mod tests {
             else { panic!("missing implicit stss") };
         assert_eq!(all.bytes, [1000, 1005, 1010, 4000, 4005, 4010, 8000, 8005]);
         assert_eq!(all.times, [0., 1., 2., 3., 3.5, 4., 4.5, 5.]);
+    }
+
+    #[test]
+    fn mp4_preview_resolves_exact_sync_lengths_and_rebuilds_one_indexed_track() {
+        let base = 5u64 << 30;
+        for (entry, config, private) in [
+            (b"avc1", b"avcC", &[1, 100, 0, 40, 255, 225, 0, 1, 103, 1, 0, 1, 104][..]),
+            (b"hvc1", b"hvcC", &[1, 1, 96, 0, 0, 0, 144, 0, 0, 0, 0, 0, 90, 240, 0, 252, 253, 248, 248, 0, 0, 15, 0][..]),
+        ] {
+            let movie = movie_with_description(base, false, description(entry, config, private));
+            let doc = cat(&[atom(b"ftyp", b"qt  "), movie]);
+            let HeadPlan::Index(index) = parse_head(&doc, base + 10_000) else { panic!("no grid") };
+            let header = PreviewHeader::parse(&doc).unwrap();
+            assert!(header.is_mp4() && !header.fragmented());
+            assert_eq!(header.codec.as_bytes(), entry);
+            assert_eq!(header.video, 42);
+            for (cue, (off, length)) in [(1000, 10), (1021, 12), (4013, 14), (4027, 15), (8016, 17)]
+                .into_iter().enumerate() {
+                let mut read = 0;
+                let size = header.sync_size(cue, index.len(), |at, out| {
+                    let at = at as usize;
+                    out.copy_from_slice(doc.get(at..at + out.len())?);
+                    read += out.len();
+                    Some(out.len())
+                });
+                assert_eq!((index.bytes[cue], size, read), (base + off, Some(length), 8));
+                let (prefix, tail) = header.mp4_init(length).unwrap();
+                let mut packet = [prefix, &tail].concat();
+                let sample_start = packet.len();
+                assert_eq!(&packet[4..8], b"ftyp");
+                assert_eq!(&packet[sample_start - 4..], b"mdat");
+                let private_box = atom(config, private);
+                assert!(packet.windows(private_box.len()).any(|data| data == private_box));
+                assert!(!packet.windows(4).any(|word| word == b"co64" || word == b"soun"));
+                packet.resize(sample_start + length, 0xa5);
+                let HeadPlan::Index(single) = parse_head(&packet, packet.len() as u64)
+                    else { panic!("rebuilt movie does not round-trip") };
+                assert_eq!(single.times, [0.0]);
+                assert_eq!(single.bytes, [sample_start as u64]);
+                assert_eq!(single.duration_s, Some(1.0));
+                let one = PreviewHeader::parse(&packet).unwrap();
+                assert_eq!(one.sync_size(0, 1, |_, _| panic!("constant size needs no reads")), Some(length));
+                assert_eq!(one.codec, header.codec);
+            }
+        }
+    }
+
+    #[test]
+    fn mp4_preview_finds_a_tail_moov_without_reading_mdat_or_copying_tables() {
+        let mut head = atom(b"ftyp", b"isom");
+        let mdat = 7u64 << 30;
+        let tail = head.len() as u64 + mdat;
+        head.extend_from_slice(b"\0\0\0\x01mdat");
+        head.extend(mdat.to_be_bytes());
+        let moov = video_movie(5u64 << 30, false);
+        let mut read_bytes = 0;
+        let mut read = |at: u64, out: &mut [u8]| {
+            let data = if at >= tail { moov.get((at - tail) as usize..)? } else {
+                assert!(at < head.len() as u64, "read inside mdat");
+                head.get(at as usize..)?
+            };
+            let n = 3.min(out.len()).min(data.len());
+            out[..n].copy_from_slice(&data[..n]);
+            read_bytes += n;
+            Some(n)
+        };
+        let mut header = PreviewHeader::read_mp4(tail + moov.len() as u64, &mut read).unwrap();
+        assert_eq!(header.sync_size(4, 5, &mut read), Some(17));
+        assert!(header.sync_size(5, 5, |_, _| panic!("invalid cue")).is_none());
+        assert!(header.sync_size(0, 6, |_, _| panic!("wrong grid")).is_none());
+        assert!(header.sync_size(0, 5, |_, _| None).is_none());
+        header.retain_sync_sizes(5, &mut read).unwrap();
+        assert!(read_bytes < moov.len());
+        for (i, length) in [10, 12, 14, 15, 17].into_iter().enumerate() {
+            assert_eq!(header.sync_size(i, 5, |_, _| panic!("lite metadata already dropped")), Some(length));
+        }
+    }
+
+    #[test]
+    fn mp4_preview_respects_trimmed_zero_and_fixed_sizes_without_stss() {
+        let mut movie = video_movie(0, false);
+        let edit = movie.windows(4).position(|s| s == b"elst").unwrap() + 16;
+        movie[edit..edit + 4].copy_from_slice(&2500u32.to_be_bytes());
+        let HeadPlan::Index(index) = parse_head(&movie, 10_000) else { panic!("missing edited grid") };
+        assert_eq!(index.bytes, [1021, 4013, 4027, 8016]);
+        let header = PreviewHeader::parse(&movie).unwrap();
+        let size = header.sync_size(0, index.len(), |at, out| {
+            let at = at as usize;
+            out.copy_from_slice(movie.get(at..at + out.len())?);
+            Some(out.len())
+        });
+        assert_eq!(size, Some(12));
+        let fixed = PreviewHeader::parse(&video_movie(0, true)).unwrap();
+        for i in [0, 3, 7] {
+            assert_eq!(fixed.sync_size(i, 8, |_, _| panic!("fixed stsz lookup")), Some(5));
+        }
+    }
+
+    #[test]
+    fn mp4_preview_rejects_unknown_encrypted_oversize_or_incomplete_configuration() {
+        for stsd in [
+            description(b"encv", b"avcC", &[1, 2, 3]),
+            description(b"avc1", b"hvcC", &[1, 2, 3]),
+            description(b"hvc1", b"hvcC", &[]),
+            description(b"avc3", b"avcC", &vec![1; 65537]),
+        ] {
+            let movie = movie_with_description(0, false, stsd);
+            assert!(matches!(parse_head(&movie, 100_000), HeadPlan::Index(_)));
+            assert!(PreviewHeader::parse(&movie).is_none());
+        }
+        let mut movie = video_movie(0, false);
+        for n in 0..movie.len() { assert!(PreviewHeader::parse(&movie[..n]).is_none()); }
+        let at = movie.windows(4).position(|s| s == b"stsc").unwrap() + 20;
+        movie[at..at + 4].copy_from_slice(&2u32.to_be_bytes());
+        assert!(matches!(parse_head(&movie, 10_000), HeadPlan::None));
+    }
+
+    fn fragment_moof(offset: u32, flags: u32) -> Vec<u8> {
+        atom(b"moof", &cat(&[
+            atom(b"traf", &atom(b"tfhd", &words(&[0x020000, 3]))),
+            atom(b"traf", &cat(&[
+                atom(b"tfhd", &words(&[0x020000, 42])),
+                atom(b"trun", &words(&[5, 1, offset, flags])),
+            ])),
+        ]))
+    }
+
+    pub(crate) fn fragment_fixture() -> (Vec<u8>, Vec<u8>, usize) {
+        let track = atom(b"trak", &cat(&[
+            atom(b"tkhd", &words(&[0, 0, 0, 42])),
+            atom(b"mdia", &cat(&[
+                atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide"),
+                atom(b"minf", &atom(b"stbl", &description(b"hev1", b"hvcC", &[1, 2, 3, 4]))),
+            ])),
+        ]));
+        let movie = atom(b"moov", &cat(&[track, atom(b"mvex",
+            &atom(b"trex", &words(&[0, 42, 1, 1000, 6, 0x0200_0000])))]));
+        let start = fragment_moof(0, 0).len() + 8 + 4;
+        let payload = atom(b"mdat", b"audivideo!unrelated");
+        let segment = cat(&[fragment_moof(start as u32, 0x0200_0000), payload]);
+        let sidx = atom(b"sidx", &words(&[0, 42, 1000, 0, 0, 1, segment.len() as u32, 1000, 0x9000_0000]));
+        (cat(&[movie, sidx]), segment, start)
+    }
+
+    #[test]
+    fn sidx_preview_selects_the_video_trun_and_rejects_partial_or_dependent_samples() {
+        let (init, segment, start) = fragment_fixture();
+        let base = init.len() as u64;
+        let HeadPlan::Index(index) = parse_head(&init, base + segment.len() as u64) else { panic!("no sidx") };
+        assert_eq!(index.bytes, [base]);
+        let header = PreviewHeader::parse(&init).unwrap();
+        assert!(header.fragmented());
+        let range = header.fragment_sample(&segment[..start - 4], base, segment.len()).unwrap();
+        assert_eq!(&segment[range], b"video!");
+        assert!(header.fragment_sample(&segment[..start - 5], base, segment.len()).is_none());
+        assert!(header.fragment_sample(&segment, base, start + 5).is_none());
+        for (offset, flags) in [(0, 0), (u32::MAX, 0), (start as u32, 0x10000),
+                                (start as u32, 0x0100_0000), (segment.len() as u32 - 1, 0)] {
+            let bad = cat(&[fragment_moof(offset, flags), atom(b"mdat", b"audivideo!unrelated")]);
+            assert!(header.fragment_sample(&bad, base, bad.len()).is_none());
+        }
     }
 
     #[test]

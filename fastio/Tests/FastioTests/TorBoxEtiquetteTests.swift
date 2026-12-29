@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import Fastio
 
@@ -9,15 +10,23 @@ private actor MintStub: DebridProvider {
     private(set) var dlCalls = 0
     private(set) var dlKeys: [String] = []
     private let slowCheckMs: UInt64
+    private var remainingCheckFailures: Int
+    private var remainingMintFailures: Int
 
-    init(slowCheckMs: UInt64 = 0) {
+    init(slowCheckMs: UInt64 = 0, checkFailures: Int = 0, mintFailures: Int = 0) {
         self.slowCheckMs = slowCheckMs
+        remainingCheckFailures = checkFailures
+        remainingMintFailures = mintFailures
     }
 
     func validateCredentials() async throws -> DebridAccount { DebridAccount() }
     func listTorrents() async throws -> [DebridTorrent] { [] }
     func checkCached(hashes: [String]) async throws -> [String: Bool] {
         checkCalls += 1
+        if remainingCheckFailures > 0 {
+            remainingCheckFailures -= 1
+            throw DebridError.emptyResponse
+        }
         if slowCheckMs > 0 { try? await Task.sleep(nanoseconds: slowCheckMs * 1_000_000) }
         return Dictionary(uniqueKeysWithValues: hashes.map { ($0, true) })
     }
@@ -29,6 +38,10 @@ private actor MintStub: DebridProvider {
     func requestDownloadURL(torrentID: String, fileID: Int?) async throws -> URL {
         dlCalls += 1
         dlKeys.append(torrentID)
+        if remainingMintFailures > 0 {
+            remainingMintFailures -= 1
+            throw DebridError.emptyResponse
+        }
         return URL(string: "https://cdn.test/\(torrentID)")!
     }
 }
@@ -121,45 +134,177 @@ final class TorBoxEtiquetteTests: XCTestCase {
         StubURLProtocol.install { _ in StubURLProtocol.Reply(status: 429) }
         HTTP.sessionOverride = stubSession()
         let client = TorBoxClient(apiKey: "k", baseURL: base)
-        do { _ = try await client.requestDownloadURL(torrentID: "1", fileID: 1) } catch {}
+        do {
+            _ = try await client.requestDownloadURL(torrentID: "1", fileID: 1)
+            XCTFail("An unadvertised TorBox 429 must fail")
+        } catch DebridError.rateLimited(let wait) {
+            XCTAssertEqual(wait, 300, accuracy: 1)
+        }
+        await RateLimiter.shared.recordFailure(host: base.host!, status: 503, retryAfter: nil, kind: .torbox)
+        await RateLimiter.shared.allowManualRetry(host: base.host!)
+        await RateLimiter.shared.recordSuccess(host: base.host!)
         let blocked = await RateLimiter.shared.blockedFor(host: base.host!)
-        XCTAssertGreaterThan(blocked, 290)
-        XCTAssertLessThanOrEqual(blocked, 320)
+        XCTAssertEqual(blocked, 300, accuracy: 1, "Late replies and Refresh must not lift a 429")
+    }
+
+    func testTorBoxMintPropagatesShortServerBackoffAndAdvertisedDelay() async throws {
+        let base = URL(string: "https://tb-outage-\(UUID().uuidString).test/v1/api")!
+        let client = TorBoxClient(apiKey: "k", baseURL: base)
+        HTTP.sessionOverride = stubSession()
+        StubURLProtocol.install { _ in .init(status: 502) }
+        do {
+            _ = try await client.requestDownloadURL(torrentID: "1", fileID: 1)
+            XCTFail("A gateway failure must surface")
+        } catch DebridError.rateLimited(let wait) {
+            XCTAssertEqual(wait, 2, accuracy: 0.1)
+        }
+        await RateLimiter.shared.allowManualRetry(host: base.host!)
+        StubURLProtocol.handler = { _ in .init(status: 503, headers: ["Retry-After": "17"]) }
+        do {
+            _ = try await client.requestDownloadURL(torrentID: "1", fileID: 1)
+            XCTFail("A requested delay must surface")
+        } catch DebridError.rateLimited(let wait) {
+            XCTAssertEqual(wait, 17)
+        }
+        XCTAssertEqual(StubURLProtocol.requests.count, 2)
+    }
+
+    func testRegionTransportFallbackOnlyAppliesToTorBox429() throws {
+        let url = TorBoxClient.defaultBaseURL
+        let outage = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil))
+        let limited = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: nil))
+        XCTAssertNil(RetryAfterParser.advertised(by: outage))
+        XCTAssertEqual(RetryAfterParser.seconds(from: outage), 0)
+        XCTAssertEqual(RetryAfterParser.seconds(from: limited), 300)
+        XCTAssertEqual(RetryAfterParser.seconds(from: outage, fallback: 7), 7)
     }
 
     func testHoverMintsSixAndCallsCreateTorrent() async throws {
         let provider = MintStub()
         let resolver = SpeculativeResolver(linkCache: DebridLinkCache())
         for index in 0..<20 {
+            let hash = String(format: "%040d", index)
             await resolver.prepare(
-                hash: String(format: "%040d", index), fileIdx: 1,
+                hash: hash, fileIdx: 1,
                 season: 1, episode: index + 1, title: "episode-\(index)",
                 playbackKey: "show:1:\(index + 1)", provider: provider
             )
-            try await Task.sleep(nanoseconds: 100_000_000)
+            let key = DebridResolveKey.make(hash: hash, fileIdx: 1, season: 1, episode: index + 1)
+            await resolver.finishPreparation(for: key)
         }
-        try await Task.sleep(nanoseconds: 1_500_000_000)
         let creates = await provider.createCalls
         let dls = await provider.dlCalls
         XCTAssertEqual(creates + dls, 6, "createtorrent and requestdl share the 6/min speculative budget")
         XCTAssertGreaterThan(creates, 0, "cached hover must still createtorrent to mint")
     }
 
-    func testSameTitleHoverMintsOncePerWindow() async throws {
+    func testFinalSlotCanMintAKnownFileButCannotStartACreateAndDownloadPair() async {
         let provider = MintStub()
         let resolver = SpeculativeResolver(linkCache: DebridLinkCache())
-        for episode in 0..<5 {
-            await resolver.prepare(
-                hash: String(format: "%040d", episode), fileIdx: 1,
-                season: 1, episode: episode + 1, title: "episode-\(episode)",
-                playbackKey: "show:1:\(episode + 1)", budgetKey: "the-title",
-                provider: provider
-            )
+        func known(_ file: Int) async -> DebridLinkEntry? {
+            await resolver.prepareKnown(key: "key-\(file)", torrentID: "show", fileID: file,
+                budgetKey: "episode-\(file)", playbackKey: nil, refresh: false, provider: provider)
         }
-        try await Task.sleep(nanoseconds: 1_000_000_000)
+        for id in 1...5 {
+            let entry = await known(id)
+            XCTAssertNotNil(entry)
+        }
+        let hash = String(repeating: "f", count: 40)
+        await resolver.prepare(hash: hash, fileIdx: 1, season: nil, episode: nil, title: "Movie",
+                               playbackKey: "movie", provider: provider)
+        await resolver.finishPreparation(for: DebridResolveKey.make(hash: hash, fileIdx: 1, season: nil, episode: nil))
+        let created = await provider.createCalls
+        XCTAssertEqual(created, 0)
+        let last = await known(6)
+        let excess = await known(7)
+        XCTAssertNotNil(last)
+        XCTAssertNil(excess)
+    }
+
+    func testSameTitlePreparesThreeDistinctRowsEvenAfterTheGlobalWindowRolls() async {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let provider = MintStub()
+        let resolver = SpeculativeResolver(linkCache: DebridLinkCache(), clock: { time.withLock { $0 } })
+        func hover(_ index: Int) async {
+            let hash = String(format: "%040d", index)
+            await resolver.prepare(hash: hash, fileIdx: 1, season: nil, episode: nil, title: "Movie",
+                                   playbackKey: "movie", budgetKey: " the-title ", provider: provider)
+            await resolver.finishPreparation(for: DebridResolveKey.make(hash: hash, fileIdx: 1, season: nil, episode: nil))
+        }
+        for index in [1, 1, 2, 3] { await hover(index) }
+        time.withLock { $0.addTimeInterval(60) }
+        await hover(4) // Global budget is full again, but this title already has three rows.
+        let checks = await provider.checkCalls
         let creates = await provider.createCalls
         let dls = await provider.dlCalls
-        XCTAssertLessThanOrEqual(creates + dls, 2, "one title may mutate at most one create+requestdl pair")
+        XCTAssertEqual(checks, 3)
+        XCTAssertEqual(creates, 3)
+        XCTAssertEqual(dls, 3)
+        time.withLock { $0.addTimeInterval(8_040) }
+        await hover(4)
+        let afterExpiry = await provider.dlCalls
+        XCTAssertEqual(afterExpiry, 4)
+    }
+
+    func testFailedCheckBacksOffOnlyThatFileForThirtyThenOneHundredTwentySeconds() async {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let provider = MintStub(checkFailures: 2)
+        let resolver = SpeculativeResolver(linkCache: DebridLinkCache(), clock: { time.withLock { $0 } })
+        let hash = String(repeating: "a", count: 40)
+        let key = DebridResolveKey.make(hash: hash, fileIdx: 1, season: nil, episode: nil)
+        func hover(after delay: TimeInterval, expectedChecks: Int) async {
+            time.withLock { $0.addTimeInterval(delay) }
+            await resolver.prepare(hash: hash, fileIdx: 1, season: nil, episode: nil, title: "Movie",
+                                   playbackKey: "movie", provider: provider)
+            await resolver.finishPreparation(for: key)
+            let checks = await provider.checkCalls
+            XCTAssertEqual(checks, expectedChecks)
+        }
+        await hover(after: 0, expectedChecks: 1)
+        let sibling = await resolver.prepareKnown(key: "other", torrentID: "other", fileID: 2,
+            budgetKey: "movie", playbackKey: "movie", refresh: false, provider: provider)
+        XCTAssertNotNil(sibling)
+        await hover(after: 29, expectedChecks: 1)
+        await hover(after: 1, expectedChecks: 2)
+        await hover(after: 119, expectedChecks: 2)
+        await hover(after: 1, expectedChecks: 3)
+        let created = await provider.createCalls
+        XCTAssertEqual(created, 1)
+    }
+
+    func testFailedDownloadAfterCreateReleasesItsTitleReservation() async {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let provider = MintStub(mintFailures: 1)
+        let resolver = SpeculativeResolver(linkCache: DebridLinkCache(), clock: { time.withLock { $0 } })
+        let hash = String(repeating: "e", count: 40)
+        let key = DebridResolveKey.make(hash: hash, fileIdx: 1, season: nil, episode: nil)
+        for (elapsed, expected) in [(0, 1), (29, 1), (1, 2)] {
+            time.withLock { $0.addTimeInterval(TimeInterval(elapsed)) }
+            await resolver.prepare(hash: hash, fileIdx: 1, season: nil, episode: nil, title: "Movie",
+                                   playbackKey: "movie", provider: provider)
+            await resolver.finishPreparation(for: key)
+            let creates = await provider.createCalls
+            let downloads = await provider.dlCalls
+            XCTAssertEqual(creates, expected)
+            XCTAssertEqual(downloads, expected)
+        }
+        let entry = await resolver.cachedOrPrepared(for: key, playbackKey: "movie")
+        XCTAssertNotNil(entry)
+    }
+
+    func testKnownFileMintErrorsBackOffAcrossAliasesAndRefresh() async {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let provider = MintStub(mintFailures: 2)
+        let resolver = SpeculativeResolver(linkCache: DebridLinkCache(), clock: { time.withLock { $0 } })
+        for (elapsed, expected, refresh) in [(0, 1, false), (29, 1, true), (1, 2, false),
+                                             (119, 2, false), (1, 3, true)] {
+            time.withLock { $0.addTimeInterval(TimeInterval(elapsed)) }
+            let entry = await resolver.prepareKnown(key: refresh ? "indexed" : "by-name", torrentID: "pack",
+                fileID: 2, budgetKey: "show:1:2", playbackKey: "show:1:2", refresh: refresh, provider: provider)
+            let calls = await provider.dlCalls
+            XCTAssertEqual(calls, expected)
+            XCTAssertEqual(entry != nil, expected == 3)
+        }
     }
 
     func testRehoveringSameStreamKeepsItsWarm() async throws {

@@ -3,7 +3,7 @@ import Foundation
 
 /// Private, process-local storage for an idle lineup. A worker owns the
 /// conversion in both directions. Never persist or print the provider bytes.
-struct LiveTVArchive: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+final class LiveTVArchive: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     private struct Block: Sendable {
         let length: Int
         let bytes: Data
@@ -21,6 +21,19 @@ struct LiveTVArchive: Sendable, CustomStringConvertible, CustomDebugStringConver
     private let channelCount: Int
     private let mappingCount: Int
     let byteCount: Int
+
+    private init(_ writer: Writer, channelCount: Int, mappingCount: Int) {
+        blocks = writer.blocks
+        byteCount = writer.storedBytes
+        self.channelCount = channelCount
+        self.mappingCount = mappingCount
+    }
+
+    // The last owner may be the store switching away from a packed source.
+    // Retire its compressed buffers on the same queue as the live index.
+    deinit {
+        if !blocks.isEmpty { IPTVRetirement.retire(blocks) }
+    }
 
     var description: String { "<private Live TV archive>" }
     var debugDescription: String { description }
@@ -89,8 +102,7 @@ struct LiveTVArchive: Sendable, CustomStringConvertible, CustomDebugStringConver
         }
         try writer.flush()
         try Task.checkCancellation()
-        return Self(blocks: writer.blocks, channelCount: index.channels.count,
-                    mappingCount: mappings.count, byteCount: writer.storedBytes)
+        return Self(writer, channelCount: index.channels.count, mappingCount: mappings.count)
     }
 
     func unpack() throws -> (index: IPTVChannelIndex, guide: IPTVGuide) {
@@ -106,13 +118,17 @@ struct LiveTVArchive: Sendable, CustomStringConvertible, CustomDebugStringConver
             let guideID = try reader.string()
             let hasBase = try reader.number(UInt8.self)
             guard hasBase <= 1 else { throw IPTVError.archive }
-            let base = hasBase == 1 ? try reader.string() : nil
-            let url = try Self.address(reader.string(), base: base)
-            channels.append(IPTVChannel(id: id, name: name, group: group, guideID: guideID,
-                                        url: url, compactAddress: true))
+            if hasBase == 1 {
+                let base = try reader.string()
+                let url = try Self.address(reader.string(), base: base)
+                channels.append(IPTVChannel(id: id, name: name, group: group, guideID: guideID, url: url))
+            } else {
+                channels.append(try IPTVChannel(id: id, name: name, group: group, guideID: guideID,
+                                                archivedSpelling: reader.string()))
+            }
         }
         try Task.checkCancellation()
-        let index = IPTVChannelIndex(channels: channels)
+        let index = try IPTVChannelIndex(channels: channels) { try Task.checkCancellation() }
         var schedules: [String: IPTVGuide.Schedule] = [:]
         schedules.reserveCapacity(mappingCount)
         var references: [IPTVGuide.Schedule] = []

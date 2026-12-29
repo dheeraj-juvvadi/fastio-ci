@@ -1,4 +1,5 @@
 import CryptoKit
+import os
 import XCTest
 @testable import Fastio
 
@@ -70,13 +71,65 @@ final class AddonLinkRecoveryTests: XCTestCase {
         XCTAssertTrue(blocked)
     }
 
-    func testTorBoxServerErrorsKeepTheirLongBlock() async throws {
+    func testTorBoxServerErrorsStartAtTwoSecondsAndAllowRefresh() async throws {
         let host = "torbox-\(UUID().uuidString.lowercased()).invalid"
         StubURLProtocol.install { _ in .init(status: 500) }
         _ = try await HTTP.data(for: HTTP.request(url: URL(string: "https://\(host)/x")!), kind: .torbox)
+        let initial = await RateLimiter.shared.blockedFor(host: host)
+        XCTAssertGreaterThan(initial, 0)
+        XCTAssertLessThanOrEqual(initial, 2)
         await RateLimiter.shared.allowManualRetry(host: host)
         let blocked = await RateLimiter.shared.blockedFor(host: host)
-        XCTAssertGreaterThan(blocked, 290)
+        XCTAssertEqual(blocked, 0)
+    }
+
+    func testTorBoxFailuresAndAddonLimitsCountOneStrikePerParallelBatch() async {
+        let time = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_000))
+        let limiter = RateLimiter(clock: { time.withLock { $0 } })
+        for (kind, status) in [(RateLimiter.Kind.torboxRequestDL, 503), (.addon, 429)] {
+            let host = "\(kind.rawValue).invalid"
+            let steps: [TimeInterval] = [2, 5, 15, 30, 30]
+            for delay in steps {
+                for _ in 0..<8 {
+                    await limiter.recordFailure(host: host, status: status, retryAfter: nil, kind: kind)
+                }
+                await limiter.recordSuccess(host: host) // an older parallel request
+                let blocked = await limiter.blockedFor(host: host)
+                XCTAssertEqual(blocked, delay, "\(kind) must advance only once per batch")
+                time.withLock { $0.addTimeInterval(delay) }
+                await limiter.recordSuccess(host: host)
+            }
+            time.withLock { $0.addTimeInterval(30) } // 60 s since the last strike
+            await limiter.recordFailure(host: host, status: status, retryAfter: nil, kind: kind)
+            let restarted = await limiter.blockedFor(host: host)
+            XCTAssertEqual(restarted, 2)
+            await limiter.recordFailure(host: host, status: status, retryAfter: 75, kind: kind)
+            let advertised = await limiter.blockedFor(host: host)
+            XCTAssertEqual(advertised, 75)
+        }
+    }
+
+    func testAddon429RespectsRetryAfterEvenOnRefresh() async throws {
+        let client = try makeClient()
+        StubURLProtocol.install { _ in .init(status: 429, headers: ["Retry-After": "42"]) }
+        let host = try XCTUnwrap(client.baseURL.host)
+        _ = try await HTTP.data(for: HTTP.request(url: client.baseURL), kind: .addon)
+        await RateLimiter.shared.allowManualRetry(host: host)
+        let remaining = await RateLimiter.shared.blockedFor(host: host)
+        XCTAssertEqual(remaining, 42, accuracy: 1)
+    }
+
+    func testRateLimitOutlastingDeadlineFailsImmediately() async throws {
+        let limiter = RateLimiter()
+        let host = "blocked.invalid"
+        await limiter.recordFailure(host: host, status: 429, retryAfter: 90, kind: .addon)
+        let start = ContinuousClock.now
+        do {
+            try await limiter.acquire(host: host, kind: .addon)
+            XCTFail("An unreachable deadline must fail")
+        } catch RateLimiter.WaitError.exceeded {
+            XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
+        }
     }
 
     @MainActor
@@ -90,10 +143,13 @@ final class AddonLinkRecoveryTests: XCTestCase {
         let savedStore = StoreLocation.overrideDirectory
         StoreLocation.overrideDirectory = directory
         let settings = Settings.shared, savedAddons = AddonStore.shared.addons
+        let savedDebrid = settings.debrid
         defer {
+            settings.debrid = savedDebrid
             AddonStore.shared.addons = savedAddons
             StoreLocation.overrideDirectory = savedStore
         }
+        settings.debrid = DebridSettings(enabled: true, torboxAPIKey: "fixture")
         AddonStore.shared.addons = [InstalledAddon(
             name: "Links", manifestURL: client.manifestURL.absoluteString,
             manifest: AddonManifest(id: "test.links", name: "Links", types: ["movie"],
@@ -103,8 +159,14 @@ final class AddonLinkRecoveryTests: XCTestCase {
         await loader.load(item: item, video: nil, settings: settings)
         XCTAssertEqual(loader.streams.count, 0)
         XCTAssertEqual(loader.failedAddons, ["Links"])
+        let api = try XCTUnwrap(TorBoxClient.defaultBaseURL.host)
+        await RateLimiter.shared.recordFailure(host: api, status: 503, retryAfter: 75, kind: .torbox)
+        let before = await RateLimiter.shared.blockedFor(host: api)
+        XCTAssertGreaterThan(before, 70)
         let started = Date()
         await loader.retry(item: item, video: nil, settings: settings)
+        let after = await RateLimiter.shared.blockedFor(host: api)
+        XCTAssertEqual(after, 0, "An explicit source refresh also retries the TorBox API")
         XCTAssertEqual(loader.streams.count, 3)
         XCTAssertLessThan(Date().timeIntervalSince(started), 3, "Refresh must not wait out our own backoff")
     }

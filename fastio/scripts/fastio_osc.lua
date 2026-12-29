@@ -20,7 +20,7 @@ local NEXT_STILL_ID = 7
 local NEXT_COUNTDOWN_S = 5
 local SCENE_FADE_S = 0.040
 local SCENE_CACHE_LIMIT = 256
-local SCENE_REQUEST_S, HOVER_FRAME_S = 1 / 30, 1 / 120
+local SCENE_REQUEST_S, HOVER_FRAME_S = 0.080, 1 / 120
 local CHROME_FADE_S = 0.20
 local SEEK_FEEDBACK_S = 0.65
 local SEEK_TURN_S = 0.34
@@ -1211,8 +1211,8 @@ local function chrome_opacity(now)
     return motion.from + (motion.target - motion.from) * eased, progress
 end
 
--- The cursor advances independently of Swift's last sample. Only the exact
--- cue under it may occupy overlay 8, including between coalesced requests.
+-- Embedded playback uses one native layer. Overlay 8 is the standalone
+-- fallback only. A held bitmap never counts as a hit for the new position.
 local function remove_scene_overlay()
     if state.scene_overlay then
         mp.commandv("overlay-remove", SCENE_ID)
@@ -1236,6 +1236,7 @@ local function clear_scene()
     if not scene.point then return end
     remove_scene_overlay()
     scene.cancel_load()
+    scene.held = nil
     scene.point, state.scene_image, scene.requests = nil, nil, {}
 end
 
@@ -1266,7 +1267,7 @@ end
 -- immediate. During a cold sweep only the latest destination needs a read.
 function scene.load()
     local point = scene.point
-    if not point or state.scene_image then return end
+    if scene.native or not point or state.scene_image then return end
     local old = state.scene_request
     -- If a sub-millisecond boundary splits this sample, asking for the same
     -- millisecond again cannot resolve it. A genuinely evicted hit can retry.
@@ -1308,23 +1309,42 @@ function scene.move(time, duration, x, y, width, height)
     local at = time < duration and time or ms / 1000
     local point = { at = at, time = ms, x = x, y = y, w = width, h = height }
     scene.point = point
+    -- A native move only changes the destination. Swift owns the cache,
+    -- admission timer and reads. Publish once from the 120 Hz paint pass.
+    if scene.native then return end
     if old and old.at == at then
         if scene.timer then scene.load() end
         return
     end
     if state.scene_image and scene.matches(state.scene_image, point) then return end
+    scene.held = state.scene_image or scene.held
     state.scene_image = remembered_scene(point)
     if state.scene_image then
+        scene.held = nil
         if scene.timer or (state.scene_request and not state.scene_request.resolved) then scene.cancel_load() end
     else
-        remove_scene_overlay()
         scene.load()
     end
 end
 
 function scene.place(now)
-    local image, point = state.scene_image, scene.point
-    if not image or not scene.matches(image, point) then return end
+    local point = scene.point
+    if not point then return end
+    if scene.native then
+        local previous, layout = state.scene_request, timeline.frame.layout
+        if previous and previous.at == point.at and previous.x == point.x and previous.y == point.y
+            and previous.canvas_w == layout.w and previous.canvas_h == layout.h then return end
+        scene.sequence = scene.sequence + 1
+        point.id, point.canvas_w, point.canvas_h = scene.sequence, layout.w, layout.h
+        state.scene_request = point
+        -- Exact cursor time and the OSC's own top-left pixel rectangle. The
+        -- render raster can differ from both window points and Retina pixels.
+        mp.set_property("user-data/fastio-scene-preview", string.format("%d|%.17g|%d|%d|%d|%d|%d|%d",
+            point.id, point.at, point.w, point.h, point.x, point.y, layout.w, layout.h))
+        return
+    end
+    local image = state.scene_image or scene.held
+    if not image then return end
     local age = now - image.at
     local phase = math.min(3, 1 + math.floor(math.max(0, age) / (SCENE_FADE_S / 3)))
     if state.reduce_motion or age >= SCENE_FADE_S then phase = 0 end
@@ -1336,7 +1356,7 @@ function scene.place(now)
     if err then
         -- A file can be evicted between the cache check and overlay-add.
         remove_scene_overlay()
-        state.scene_image = nil
+        state.scene_image, scene.held = nil, nil
         for i = #scene.recent, 1, -1 do
             if scene.recent[i] == image then table.remove(scene.recent, i); break end
         end
@@ -2283,9 +2303,9 @@ end
 -- time-pos property alone can jump there provisionally, then return to the
 -- old frame while the source is still waiting for bytes.
 local relative_pending = 0
-local last_seek_event = 0
+local last_seek_event = -math.huge
 local flush_relative
-local relative_delay = 0.35
+local relative_delay = 0.135
 -- Relative presses and a committed drag are mutually exclusive. Only
 -- wake for a real deadline. Position, restart and buffering changes
 -- already notify us while a seek is in flight.
@@ -2300,7 +2320,7 @@ end
 local function reset_timeline()
     timeline.suspend()
     scene.recent, state.chapters = {}, nil
-    relative_pending, last_seek_event = 0, 0
+    relative_pending, last_seek_event, state.relative_landing = 0, -math.huge, nil
     schedule_seek()
     state.held_seek, state.seek_preview, state.volume_drag = nil, nil, false
 end
@@ -2408,13 +2428,23 @@ local function queue_relative(delta)
     if drag_active then return end
     timeline.suspend()
     state.held_seek = nil
-    local base = state.time_pos or 0
+    local now = mp.get_time()
+    if relative_pending ~= 0 and now - last_seek_event >= relative_delay then flush_relative() end
+    local isolated = relative_pending == 0 and now - last_seek_event >= relative_delay
+    -- Until time-pos catches up, repeat feedback starts at the command
+    -- already sent. Only the unsent delta belongs in the trailing seek.
+    if isolated then state.relative_landing = nil end
+    local base = state.relative_landing or state.time_pos or 0
     local before = base + relative_pending
     local target = clamp(before + delta, 0, state.duration or math.huge)
     relative_pending = target - base
-    last_seek_event = mp.get_time()
-    schedule_seek(relative_delay, relative_pending ~= 0 and flush_relative or nil)
-    state.seek_preview = relative_pending ~= 0 and target or nil
+    last_seek_event = now
+    state.seek_preview = target ~= state.time_pos and target or nil
+    if isolated and relative_pending ~= 0 then
+        flush_relative(true)
+    else
+        schedule_seek(relative_delay, relative_pending ~= 0 and flush_relative or nil)
+    end
     local dir = delta < 0 and -1 or 1
     local previous = state.seek_feedback
     local seconds = math.abs(target - before)
@@ -2435,26 +2465,28 @@ local function queue_relative(delta)
     render()
 end
 
-flush_relative = function()
+flush_relative = function(immediate)
     if relative_pending == 0 then return end
     local now = mp.get_time()
     local remaining = last_seek_event + relative_delay - now
-    if remaining > 0 then schedule_seek(remaining, flush_relative); return end
+    if not immediate and remaining > 0.000001 then schedule_seek(remaining, flush_relative); return end
     schedule_seek()
-    local intended = clamp((mp.get_property_number("time-pos") or state.time_pos or 0) + relative_pending, 0, state.duration or math.huge)
+    local origin = state.relative_landing or mp.get_property_number("time-pos") or state.time_pos or 0
+    local intended = clamp(origin + relative_pending, 0, state.duration or math.huge)
     -- mpv reports this seek back; with the dock hidden it must stay hidden.
     if not state.visible then state.quiet_until = now + 3 end
     timeline.suspend()
-    mp.commandv("seek", string.format("%.3f", relative_pending), "relative+exact")
-    party_input(intended)
+    local _, err = mp.commandv("seek", string.format("%.3f", relative_pending), "relative+exact")
+    if not err then party_input(intended) end
     relative_pending = 0
-    state.seek_preview = nil
-    render()
+    state.relative_landing = immediate and not err and intended or nil
+    state.seek_preview = state.desktop and state.relative_landing or nil
+    if not immediate then render() end
 end
 
 local function queue_drag(x)
     if (state.duration or 0) <= 0 or not state.rects or not state.rects.seek then return end
-    relative_pending, state.held_seek = 0, nil
+    relative_pending, state.held_seek, last_seek_event, state.relative_landing = 0, nil, -math.huge, nil
     schedule_seek()
     drag_active, state.preview_blocked = true, false
     state.seek_preview = drag_time(x)
@@ -2637,7 +2669,7 @@ local function adjust_volume(direction)
 end
 
 -- macOS precision trackpads send physical gesture steps separately from mouse
--- wheel notches. Reuse keyboard seek coalescing so a swipe commits once at rest.
+-- wheel notches. Respond to the first step, then batch the remaining steps.
 mp.register_script_message("fastio-trackpad-step", function(payload)
     local axis, raw = (payload or ""):match("^(%a+) ([%-]?%d+)$")
     local steps = tonumber(raw)
@@ -2802,6 +2834,13 @@ observe_app("user-data/fastio-reduce-motion", function(_, value)
     if state.reduce_motion then state.seek_feedback = nil end
     render()
 end)
+observe_app("user-data/fastio-native-preview", function(_, value)
+    local native = value == "1" or value == "true"
+    if native == (scene.native == true) then return end
+    clear_scene()
+    scene.native, scene.recent = native, {}
+    render()
+end)
 observe_app("user-data/fastio-native-hover", function(_, v)
     state.native_hover = v
     if v == "outside" then
@@ -2841,6 +2880,10 @@ observe("duration", "native", function(_, v)
     end
 end)
 observe("time-pos", "native", function(_, v)
+    if state.relative_landing and v ~= nil then
+        state.relative_landing = nil
+        if relative_pending == 0 and not drag_active then state.seek_preview = nil end
+    end
     state.time_pos = v
     update_held_seek(false)
 end)
@@ -3115,6 +3158,7 @@ end
 -- A stored notification can describe a prepared neighbour. A preview must
 -- describe its own sample. Neither ID is evidence of where the cursor is now.
 function scene.receive(payload, stored)
+    if scene.native then return end
     local lines = payload_lines(payload)
     local id, path = tonumber(lines[1]), lines[2]
     local request = scene.requests[id]
@@ -3152,7 +3196,7 @@ function scene.receive(payload, stored)
     else
         scene.cancel_timer()
     end
-    state.scene_image = image
+    state.scene_image, scene.held = image, nil
     if not single and chrome_motion.timer and not state.reduce_motion then chrome_motion.timer:resume() end
     if timeline.timer then timeline.paint() else scene.place(mp.get_time()) end
 end

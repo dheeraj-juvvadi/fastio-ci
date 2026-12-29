@@ -8,8 +8,8 @@ import Foundation
 //
 // Quiet by design: no player text, no state change on the player. The only
 // network it spends is the TorBox mint itself (one per ~2 h 15 m, plus at most
-// one extra mint when the answer measured slow, plus at most two measured
-// server switches per session). Health samples come from the local daemon.
+// one extra mint when the answer measured slow). Measured server switches
+// have a separate allowance. Health samples come from the local daemon.
 
 /// Why a renewal runs.
 enum LinkRenewalReason: String, Sendable, Equatable {
@@ -45,36 +45,78 @@ struct LinkRenewalPolicy: Sendable, Equatable {
     static let renewAge: TimeInterval = 2 * 3600 + 15 * 60
     static let minGap: TimeInterval = 45
     static let maxBackoff: TimeInterval = 300
-    /// Measured server switches (degraded + outage) per session.
+    /// Two measured switches in a burst, then one back per clean ten minutes.
     static let maxHostSwitches = 2
+    static let switchRecoveryInterval: TimeInterval = 10 * 60
 
     private(set) var lastAttempt: Date?
     private(set) var failures = 0
     private(set) var blockedUntil = Date.distantPast
     private(set) var hostSwitches = 0
+    private var lastFailure: Date?
+    private var attempted: LinkRenewalReason?
+    private var urgentFailures = 0
+    private var cleanSince: TimeInterval?
 
     static func ageDue(mintedAt: Date, now: Date) -> Bool {
         now.timeIntervalSince(mintedAt) >= renewAge
     }
 
+    /// Proactive maintenance keeps the original quiet schedule.
     var gap: TimeInterval {
         failures == 0 ? Self.minGap : min(Self.maxBackoff, Self.minGap * pow(2, Double(failures)))
     }
 
+    func nextAttempt(for reason: LinkRenewalReason) -> Date {
+        guard let lastAttempt else { return blockedUntil }
+        let earliest = reason.urgent
+            ? max(lastAttempt, lastFailure ?? .distantPast).addingTimeInterval(TransientBackoff.delay(after: urgentFailures))
+            : lastAttempt.addingTimeInterval(gap)
+        return max(blockedUntil, earliest)
+    }
+
     func allows(_ reason: LinkRenewalReason, now: Date) -> Bool {
-        guard now >= blockedUntil else { return false }
-        if let lastAttempt, now.timeIntervalSince(lastAttempt) < gap { return false }
+        guard now >= nextAttempt(for: reason) else { return false }
         return !reason.avoidsCurrentHost || hostSwitches < Self.maxHostSwitches
+    }
+
+    /// Uptime excludes time the Mac spends asleep. Pause, seek, buffering,
+    /// and another unhealthy observation interrupt the clean interval.
+    mutating func observePlayback(clean: Bool, at uptime: TimeInterval) {
+        guard clean, hostSwitches > 0 else { cleanSince = nil; return }
+        guard let cleanSince, uptime >= cleanSince else { self.cleanSince = uptime; return }
+        if uptime - cleanSince >= Self.switchRecoveryInterval {
+            hostSwitches -= 1
+            self.cleanSince = hostSwitches == 0 ? nil : uptime
+        }
     }
 
     mutating func began(_ reason: LinkRenewalReason, now: Date) {
         lastAttempt = now
+        attempted = reason
+        if reason != .expiring { cleanSince = nil }
         if reason.avoidsCurrentHost { hostSwitches += 1 }
     }
 
-    mutating func succeeded() { failures = 0 }
+    mutating func succeeded() {
+        attempted = nil
+        lastFailure = nil
+        failures = 0
+        urgentFailures = 0
+    }
 
-    mutating func failed(now: Date, retryAfter: TimeInterval? = nil) {
+    mutating func cancelAttempt() {
+        if attempted?.avoidsCurrentHost == true { hostSwitches -= 1 }
+        attempted = nil
+    }
+
+    mutating func failed(now: Date, retryAfter: TimeInterval? = nil, sameServer: Bool = false) {
+        // A provider or IPC failure never made a switch. A repeated answer
+        // on the same host does count, to bound futile re-minting.
+        if attempted?.avoidsCurrentHost == true, !sameServer { hostSwitches -= 1 }
+        if attempted?.urgent == true { urgentFailures = min(urgentFailures + 1, 4) }
+        attempted = nil
+        lastFailure = now
         failures = min(failures + 1, 8)
         if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
             blockedUntil = max(blockedUntil, now.addingTimeInterval(min(retryAfter, 3600)))
@@ -246,6 +288,7 @@ final class PlaybackLinkRenewer {
     private var detector = CDNDegradationDetector()
     private var bitrateMbps: Double?
     private var task: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
     private var eventsTask: Task<Void, Never>?
     private var clockTask: Task<Void, Never>?
     private var generation = 0
@@ -296,6 +339,7 @@ final class PlaybackLinkRenewer {
         stopped = true
         generation &+= 1
         task?.cancel(); task = nil
+        retryTask?.cancel(); retryTask = nil
         eventsTask?.cancel(); eventsTask = nil
         clockTask?.cancel(); clockTask = nil
         pending = nil
@@ -305,9 +349,11 @@ final class PlaybackLinkRenewer {
     /// flight so its answer is never installed over the owner's. What is
     /// pending stays, and waits until the owner reports ready again.
     func cancelInFlight() {
+        retryTask?.cancel(); retryTask = nil
         guard task != nil else { return }
         generation &+= 1
         task?.cancel(); task = nil
+        policy.cancelAttempt()
     }
 
     /// The session switched to another file (quick-start upgrade) or the
@@ -316,6 +362,8 @@ final class PlaybackLinkRenewer {
     func adopt(target newTarget: LinkRenewalTarget?, url newURL: URL, mintedAt newMintedAt: Date) {
         generation &+= 1
         task?.cancel(); task = nil
+        retryTask?.cancel(); retryTask = nil
+        policy.cancelAttempt()
         guard let newTarget, CDNRegion.isTorBoxMediaHost(newURL.host) else { stop(); return }
         if newTarget.torrentID != target.torrentID || newTarget.fileID != target.fileID {
             policy = LinkRenewalPolicy()
@@ -334,6 +382,7 @@ final class PlaybackLinkRenewer {
         guard next != activity else { return }
         let wasPlaying = activity.playing
         activity = next
+        observePlayback()
         if !next.playing { meter.reset() }
         if next.playing, !wasPlaying { evaluate() }
         else if pending?.urgent == true { evaluate() }
@@ -365,6 +414,7 @@ final class PlaybackLinkRenewer {
             playbackSpeed?.observe(health, mbps: mbps, host: currentHost)
         }
         let excused = !active || (health.budgetWaitSeconds ?? 0) > 0 || (health.throttleSeconds ?? 0) > 0 || health.down
+        if excused { policy.observePlayback(clean: false, at: now) }
         if detector.observe(mbps: mbps, bitrateMbps: bitrateMbps, aheadSeconds: health.aheadSeconds,
                             now: now, excused: excused) {
             request(.degraded)
@@ -399,31 +449,63 @@ final class PlaybackLinkRenewer {
     }
 
     private func request(_ reason: LinkRenewalReason) {
+        if reason != .expiring {
+            observePlayback()
+            policy.observePlayback(clean: false, at: environment.uptime())
+        }
         if let pending, rank(pending) >= rank(reason) { evaluate(); return }
         pending = reason
         evaluate()
     }
 
+    private func observePlayback() {
+        let clean = activity.playing && !activity.buffering && !renewing && pending == nil
+        policy.observePlayback(clean: clean, at: environment.uptime())
+    }
+
     func evaluate() {
         guard !stopped, !disabled, task == nil else { return }
+        observePlayback()
         if pending == nil, LinkRenewalPolicy.ageDue(mintedAt: mintedAt, now: environment.now()) { pending = .expiring }
         guard let reason = pending else { return }
         // Expiring and degraded wait for clean playback (no renewal during a
         // seek or pause). A dead link is needed even mid-seek, never while paused.
         let eligible = reason.urgent ? activity.ready && !activity.paused : activity.playing
-        guard eligible else { return }
+        guard eligible else {
+            retryTask?.cancel(); retryTask = nil
+            return
+        }
         let now = environment.now()
         guard policy.allows(reason, now: now) else {
             // Out of measured switches: drop the wish instead of retrying forever.
-            if reason.avoidsCurrentHost, policy.hostSwitches >= LinkRenewalPolicy.maxHostSwitches { pending = nil }
+            if reason.avoidsCurrentHost, policy.hostSwitches >= LinkRenewalPolicy.maxHostSwitches {
+                pending = nil
+            } else if reason.urgent {
+                scheduleRetry(for: reason, now: now)
+            }
             return
         }
         guard sessionMatches() else { return }
+        retryTask?.cancel(); retryTask = nil
         policy.began(reason, now: now)
         generation &+= 1
         let generation = generation
         let avoid = reason.avoidsCurrentHost ? currentHost : nil
         task = Task { [weak self] in await self?.perform(reason, avoid: avoid, generation: generation) }
+    }
+
+    /// A one-shot wakeup lets a dead link retry before the next 5 s stats tick.
+    private func scheduleRetry(for reason: LinkRenewalReason, now: Date) {
+        guard retryTask == nil else { return }
+        let delay = policy.nextAttempt(for: reason).timeIntervalSince(now)
+        guard delay > 0 else { return }
+        let sleep = environment.sleep
+        retryTask = Task { [weak self] in
+            do { try await sleep(delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.retryTask = nil
+            self.evaluate()
+        }
     }
 
     private func sessionMatches() -> Bool {
@@ -444,7 +526,18 @@ final class PlaybackLinkRenewer {
     }
 
     private func perform(_ reason: LinkRenewalReason, avoid: String?, generation: Int) async {
-        defer { if generation == self.generation { task = nil } }
+        defer {
+            if generation == self.generation {
+                task = nil
+                // Cancellation or a profile change can end the mint before
+                // a success or failure consumes the reservation.
+                policy.cancelAttempt()
+                observePlayback()
+                if let pending, pending.urgent, activity.ready, !activity.paused {
+                    scheduleRetry(for: pending, now: environment.now())
+                }
+            }
+        }
         do {
             // The link's clock starts when its mint was REQUESTED: the earliest
             // moment TorBox can have minted it. Dating it from the install would
@@ -501,10 +594,15 @@ final class PlaybackLinkRenewer {
             policy.succeeded()
             pending = nil
         } else {
-            policy.failed(now: environment.now())
-            // A measured switch that did not happen is not retried: TorBox
-            // keeps handing out the same server, so churn would only burn mints.
-            if let pending, pending.avoidsCurrentHost { self.pending = nil }
+            if case .sameServer(let reason) = outcome {
+                policy.failed(now: environment.now(), sameServer: true)
+                if pending == reason { pending = nil }
+            } else {
+                policy.failed(now: environment.now())
+                // A fresh measurement must justify another proactive switch.
+                // Outages and expired links stay pending across transient errors.
+                if pending == .degraded { pending = nil }
+            }
         }
     }
 

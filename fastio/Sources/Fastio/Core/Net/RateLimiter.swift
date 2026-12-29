@@ -4,9 +4,17 @@ import Foundation
 //
 // One per-host token bucket plus the shared TorBox budgets from the policy:
 // 240/min total (headroom under 300), requestdl 20/min, uncached creates 60/h.
-// A 429/5xx blocks the whole host until Retry-After, or for a default that
-// depends on the host and status, with exponential backoff and jitter so
-// retries never storm.
+// A 429 and a server error on the same host have independent deadlines.
+// Refreshing a failed request must never lift an API rate limit.
+
+/// Short recovery delays shared by the transport and urgent link renewal.
+enum TransientBackoff {
+    private static let delays: [TimeInterval] = [2, 5, 15, 30]
+
+    static func delay(after failures: Int) -> TimeInterval {
+        delays[max(1, min(failures, delays.count)) - 1]
+    }
+}
 
 public actor RateLimiter {
     public static let shared = RateLimiter()
@@ -63,11 +71,54 @@ public actor RateLimiter {
         var count: Int
     }
 
+    static let torboxRateLimit: TimeInterval = 300
+    private struct Cooldown {
+        var until = Date.distantPast
+        var lastStrike = Date.distantPast
+        var strikes = 0
+        var allowsRefresh = false
+        var progressive = false
+
+        mutating func record(at now: Date, status: Int, retryAfter: TimeInterval?, kind: Kind) {
+            let requested = retryAfter.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            // Concurrent replies from one fan-out count as one strike. A
+            // trailing Retry-After can still impose a longer deadline.
+            if now < until {
+                if let requested {
+                    until = max(until, now.addingTimeInterval(requested))
+                    allowsRefresh = status != 429 && kind.isTorBox
+                }
+                return
+            }
+            if now.timeIntervalSince(lastStrike) >= 60 { strikes = 0 }
+            strikes = min(strikes + 1, 6)
+            lastStrike = now
+            allowsRefresh = status != 429 && (kind.isTorBox || requested == nil)
+            progressive = status == 429 ? kind == .addon : kind.isTorBox
+            let delay: TimeInterval
+            if let requested {
+                delay = requested
+            } else if progressive {
+                delay = TransientBackoff.delay(after: strikes)
+            } else if kind.isTorBox {
+                delay = RateLimiter.torboxRateLimit
+            } else {
+                let base: TimeInterval = status == 429 ? 30 : 5
+                let exponential = min(base * pow(2, Double(strikes - 1)), 300)
+                delay = exponential + Double.random(in: 0...min(15, exponential * 0.15))
+            }
+            until = now.addingTimeInterval(delay)
+        }
+
+        func needsHistory(at now: Date) -> Bool {
+            progressive && (now < until || now.timeIntervalSince(lastStrike) < 60)
+        }
+    }
+
+    private let clock: @Sendable () -> Date
     private var buckets: [String: Bucket] = [:]
-    private var blockedUntil: [String: Date] = [:]
-    /// Hosts blocked by our own backoff after a 5xx, with no delay requested.
-    private var guessedBlocks: Set<String> = []
-    private var failures: [String: Int] = [:]
+    private var rateLimits: [String: Cooldown] = [:]
+    private var serverErrors: [String: Cooldown] = [:]
     private var torboxMinute = Budget(start: .distantPast, count: 0)
     private var torboxHour = Budget(start: .distantPast, count: 0)
     private var requestDLMinute = Budget(start: .distantPast, count: 0)
@@ -80,14 +131,24 @@ public actor RateLimiter {
     /// spinning; loaders turn that into a visible error well under 15 s.
     private var waitLimit: TimeInterval = 10
 
+    init(clock: @escaping @Sendable () -> Date = { Date() }) {
+        self.clock = clock
+    }
+
+    private func blockedUntil(_ host: String) -> Date {
+        max(rateLimits[host]?.until ?? .distantPast, serverErrors[host]?.until ?? .distantPast)
+    }
+
     public func acquire(host: String, kind: Kind = .general) async throws {
         let key = "\(host)|\(kind.rawValue)"
-        let deadline = Date().addingTimeInterval(waitLimit)
+        let deadline = clock().addingTimeInterval(waitLimit)
         while true {
             try Task.checkCancellation()
-            guard Date() < deadline else { throw WaitError.exceeded }
-            let now = Date()
-            if let until = blockedUntil[host], until > now {
+            let now = clock()
+            guard now < deadline else { throw WaitError.exceeded }
+            let until = blockedUntil(host)
+            if until > now {
+                guard until <= deadline else { throw WaitError.exceeded }
                 try await pause(min(until.timeIntervalSince(now), 5), deadline: deadline)
                 continue
             }
@@ -99,8 +160,9 @@ public actor RateLimiter {
                 try await pause(min(wait, 2), deadline: deadline)
                 continue
             }
-            guard consumeBudgets(kind: kind, now: now) else {
-                try await pause(1, deadline: deadline)
+            if let until = consumeBudgets(kind: kind, now: now) {
+                guard until <= deadline else { throw WaitError.exceeded }
+                try await pause(until.timeIntervalSince(now), deadline: deadline)
                 continue
             }
             bucket.tokens -= 1
@@ -115,33 +177,31 @@ public actor RateLimiter {
         retryAfter: TimeInterval?,
         kind: Kind = .general
     ) {
-        let attempt = min((failures[host] ?? 0) + 1, 6)
-        failures[host] = attempt
-
-        let isTorBox = kind.isTorBox
-        let base: TimeInterval
+        let now = clock()
         if status == 429 {
-            base = retryAfter ?? (isTorBox ? 300 : 30)
+            rateLimits[host, default: Cooldown()].record(at: now, status: status, retryAfter: retryAfter, kind: kind)
         } else {
-            base = retryAfter ?? 5
+            serverErrors[host, default: Cooldown()].record(at: now, status: status, retryAfter: retryAfter, kind: kind)
         }
-        let cap: TimeInterval = isTorBox ? (status == 429 ? 1800 : 300) : 300
-        let exponential = min(base * pow(2, Double(attempt - 1)), cap)
-        let jitter = Double.random(in: 0...min(15, exponential * 0.15))
-        blockedUntil[host] = Date().addingTimeInterval(exponential + jitter)
-        if status != 429, retryAfter == nil, !isTorBox { guessedBlocks.insert(host) } else { guessedBlocks.remove(host) }
     }
 
-    /// Someone pressed Refresh. Our own backoff after a server error must not
-    /// answer for the server; a 429 or a requested delay still stands.
+    /// An explicit Refresh can retry a TorBox server error or a locally
+    /// estimated addon delay. Never override a 429 or an addon Retry-After.
     public func allowManualRetry(host: String) {
-        if guessedBlocks.remove(host) != nil { blockedUntil[host] = nil }
+        guard serverErrors[host]?.allowsRefresh == true else { return }
+        serverErrors[host]?.until = .distantPast
     }
 
     public func recordSuccess(host: String) {
-        failures[host] = nil
-        blockedUntil[host] = nil
-        guessedBlocks.remove(host)
+        // A success can arrive from an older parallel request. Keep active
+        // limits and the progressive strike history until a full clean minute.
+        let now = clock()
+        if let limit = rateLimits[host], now >= limit.until, !limit.needsHistory(at: now) {
+            rateLimits[host] = nil
+        }
+        if let error = serverErrors[host], !error.needsHistory(at: now) {
+            serverErrors[host] = nil
+        }
     }
 
     /// Test-only: shortens the wait before acquire throws.
@@ -153,26 +213,23 @@ public actor RateLimiter {
     func resetForTests() {
         waitLimit = 10
         buckets = [:]
-        blockedUntil = [:]
-        guessedBlocks = []
-        failures = [:]
+        rateLimits = [:]
+        serverErrors = [:]
         torboxMinute = Budget(start: .distantPast, count: 0)
         torboxHour = Budget(start: .distantPast, count: 0)
         requestDLMinute = Budget(start: .distantPast, count: 0)
     }
 
     public func isBlocked(host: String) -> Bool {
-        guard let until = blockedUntil[host] else { return false }
-        return until > Date()
+        blockedUntil(host) > clock()
     }
 
     public func blockedFor(host: String) -> TimeInterval {
-        guard let until = blockedUntil[host] else { return 0 }
-        return max(0, until.timeIntervalSinceNow)
+        max(0, blockedUntil(host).timeIntervalSince(clock()))
     }
 
     private func pause(_ seconds: TimeInterval, deadline: Date) async throws {
-        let remaining = deadline.timeIntervalSinceNow
+        let remaining = deadline.timeIntervalSince(clock())
         guard remaining > 0 else { throw WaitError.exceeded }
         let slice = max(0.01, min(seconds, remaining))
         try await Task.sleep(nanoseconds: UInt64(slice * 1_000_000_000))
@@ -186,24 +243,25 @@ public actor RateLimiter {
         buckets[key] = bucket
     }
 
-    private func consumeBudgets(kind: Kind, now: Date) -> Bool {
-        guard kind.isTorBox else { return true }
+    /// Returns the next possible admission time when a budget is exhausted.
+    private func consumeBudgets(kind: Kind, now: Date) -> Date? {
+        guard kind.isTorBox else { return nil }
         roll(&torboxMinute, window: 60, now: now)
-        guard torboxMinute.count < torboxPerMinute else { return false }
+        guard torboxMinute.count < torboxPerMinute else { return torboxMinute.start.addingTimeInterval(60) }
 
         if kind == .torboxRequestDL {
             roll(&requestDLMinute, window: 60, now: now)
-            guard requestDLMinute.count < requestDLPerMinute else { return false }
+            guard requestDLMinute.count < requestDLPerMinute else { return requestDLMinute.start.addingTimeInterval(60) }
         }
         if kind == .torboxCreateTorrentUncached {
             roll(&torboxHour, window: 3600, now: now)
-            guard torboxHour.count < uncachedCreatesPerHour else { return false }
+            guard torboxHour.count < uncachedCreatesPerHour else { return torboxHour.start.addingTimeInterval(3600) }
         }
 
         torboxMinute.count += 1
         if kind == .torboxRequestDL { requestDLMinute.count += 1 }
         if kind == .torboxCreateTorrentUncached { torboxHour.count += 1 }
-        return true
+        return nil
     }
 
     private func roll(_ budget: inout Budget, window: TimeInterval, now: Date) {

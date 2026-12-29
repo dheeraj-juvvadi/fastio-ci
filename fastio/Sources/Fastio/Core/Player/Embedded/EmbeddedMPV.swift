@@ -338,7 +338,9 @@ final class EmbeddedMPV: @unchecked Sendable {
     private let startup = EmbeddedIPCStartup()
 
     var onEvent: (@MainActor (Event) -> Void)?
-    @MainActor var onPreviewInvalidated: (@MainActor () -> Void)?
+    @MainActor var onPreviewInvalidated: (@MainActor (SceneInterruption) -> Void)?
+    @MainActor var onScene: (@MainActor (ScenePreviewRequest?, CGImage?) -> Void)?
+    @MainActor var sceneVisible = true
     @MainActor weak var pointerView: EmbeddedPlayerView?
     var onUpdate: (() -> Void)?
     var onShutdown: (() -> Void)?
@@ -783,14 +785,13 @@ final class EmbeddedMPV: @unchecked Sendable {
         pointerLock.withLock { previews.currentID == id }
     }
 
-    func presentScene(id: Int, timing: String, payload: String?) {
+    // Pixel data and tracking stay entirely in AppKit. Only diagnostics
+    // are sent back to mpv, once per resolved destination.
+    func reportScene(id: Int, timing: String) {
         queue.async { [weak self] in
             guard let self, self.lifetime.isRunning, let handle = self.handle,
                   self.isCurrentScene(id) else { return }
             _ = mpv_set_property_string(handle, "user-data/fastio-preview-timing", timing)
-            if let payload, self.isCurrentScene(id) {
-                self.commandDirect(["script-message", "fastio-scene-preview", payload])
-            }
         }
     }
 
@@ -911,10 +912,32 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     private static let noopUpdate: mpv_render_update_fn = { _ in }
 
+    /// Match the exact endpoint and session ownership used by loadCommand.
+    /// Per-file options are restored by mpv before the next load, including
+    /// after a quick-start switch. Direct HTTP keeps its reconnect policy.
+    static func streamLavfOptions(url: String, proxyMemory: EmbeddedPlaybackMemory?) -> String? {
+        guard proxyMemory != nil, let port = URLComponents(string: url)?.port,
+              (1...65535).contains(port), url == "http://127.0.0.1:\(port)/stream" else { return nil }
+        return "reconnect=0,reconnect_streamed=0,max_redirects=0"
+    }
+
+    static func loadCommand(url: String, start: Double, proxyMemory: EmbeddedPlaybackMemory?, supplyBps: Double?) -> [String] {
+        var args = EmbeddedPlaybackMemory.loadCommand(url: url, start: start, proxyMemory: proxyMemory,
+                                                      supplyBps: supplyBps)
+        if let options = streamLavfOptions(url: url, proxyMemory: proxyMemory) {
+            // loadfile takes one comma-separated option list. Quote its nested
+            // key/value list so neither reconnect_streamed nor max_redirects
+            // becomes a top-level mpv option.
+            let setting = "stream-lavf-o=\"\(options)\""
+            if args.count == 5 { args[4] += "," + setting }
+            else { args += ["-1", setting] }
+        }
+        return args
+    }
+
     func loadFile(url: String, start: Double, proxyMemory: EmbeddedPlaybackMemory? = nil, supplyBps: Double? = nil) {
         guard rendererReady else { return }
-        command(EmbeddedPlaybackMemory.loadCommand(url: url, start: start, proxyMemory: proxyMemory,
-                                                   supplyBps: supplyBps))
+        command(Self.loadCommand(url: url, start: start, proxyMemory: proxyMemory, supplyBps: supplyBps))
     }
 
     func quit() { command(["quit"]) }
@@ -962,14 +985,14 @@ final class EmbeddedMPV: @unchecked Sendable {
                           let sink = pipLock.withLock({ windowSink }) {
                     readStartupOutput = true
                     sink.setWindowSource(WindowVideoRaster.initialOutput(handle))
-                } else if id == MPV_EVENT_SEEK {
-                    emit("seek", nil)
-                } else if id == MPV_EVENT_PLAYBACK_RESTART {
-                    // The next time-pos notification can trail this event. Read
-                    // the landed time on the event pump before reporting a seek.
+                } else if id == MPV_EVENT_SEEK || id == MPV_EVENT_PLAYBACK_RESTART {
+                    // Observed time-pos can trail both events. Read mpv's
+                    // absolute seek destination here, then its actual landing
+                    // on restart. Never substitute the preceding playhead.
                     var seconds = Double.nan
                     let result = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &seconds)
-                    emit("playback-restart", result >= 0 && seconds.isFinite && seconds >= 0 ? seconds : nil)
+                    emit(id == MPV_EVENT_SEEK ? "seek" : "playback-restart",
+                         result >= 0 && seconds.isFinite && seconds >= 0 ? seconds : nil)
                 }
             }
         }
@@ -1134,9 +1157,9 @@ final class EmbeddedMPV: @unchecked Sendable {
         }
     }
 
-    @MainActor func invalidateHover() {
+    @MainActor func invalidateHover(_ reason: SceneInterruption = .leave) {
         discardHover()
-        onPreviewInvalidated?()
+        onPreviewInvalidated?(reason)
     }
 
     /// Press and release are separate so the OSC sees a drag on the seek bar

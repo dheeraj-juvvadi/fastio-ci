@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
@@ -22,6 +23,9 @@ fn can_preempt(priority: u8, request_scope: u64, generation: u64,
 
 thread_local! {
     static PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // A hover admitted against a checked-in socket has no permission to
+    // open a new one if playback wins checkout before ureq gets there.
+    static REUSE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PRIORITY: std::cell::RefCell<Priority> =
         const { std::cell::RefCell::new(Priority::PLAYBACK) };
     static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -164,10 +168,16 @@ pub(crate) fn current_cancellation() -> Option<Arc<Cancellation>> {
 pub fn preview<T>(enabled: bool, operation: impl FnOnce() -> T) -> T {
     PREVIEW.with(|flag| {
         let old = flag.replace(enabled);
+        let previous = REUSE_ONLY.with(|reuse| reuse.replace(false));
         let result = operation();
+        REUSE_ONLY.with(|reuse| reuse.set(previous));
         flag.set(old);
         result
     })
+}
+
+pub(crate) fn preview_reuse_only(idle: bool) {
+    REUSE_ONLY.with(|flag| flag.set(idle));
 }
 
 pub fn background<T>(operation: impl FnOnce() -> T) -> T {
@@ -207,15 +217,15 @@ pub fn without_seek_pause<T>(operation: impl FnOnce() -> T) -> T {
     })
 }
 
-/// The caller already charged the one connection and one request gate for the
-/// next send, before it took a lock that the origin budget wait must not hold.
-/// Only that first send is exempt: redirect hops are still charged normally.
+/// The caller charged the request and either paid for a new connection or
+/// restricted this send to pool reuse. Redirect hops pay their own gates.
 pub fn preadmitted<T>(operation: impl FnOnce() -> T) -> T {
     ADMIT_CONN.with(|admitted| {
         let old_conn = admitted.replace(true);
         let old_req = ADMIT_REQ.with(|admitted| admitted.replace(true));
         let result = operation();
         admitted.set(old_conn);
+        REUSE_ONLY.with(|reuse| reuse.set(false));
         ADMIT_REQ.with(|admitted| admitted.set(old_req));
         result
     })
@@ -234,12 +244,13 @@ fn take_request_admission() -> bool {
     // A pooled first hop did not run SocketConnector. Its unused connection
     // exemption must not carry over to a redirect on another authority.
     ADMIT_CONN.with(|admitted| admitted.set(false));
+    REUSE_ONLY.with(|reuse| reuse.set(false));
     ADMIT_REQ.with(|admitted| admitted.replace(false))
 }
 
 fn pausable() -> bool { PAUSABLE.with(std::cell::Cell::get) }
 
-fn scope() -> u64 { SCOPE.with(std::cell::Cell::get) }
+pub(crate) fn scope() -> u64 { SCOPE.with(std::cell::Cell::get) }
 
 fn generation() -> u64 { GENERATION.with(std::cell::Cell::get) }
 
@@ -383,7 +394,7 @@ pub fn budget() -> &'static Arc<Budget> {
 }
 
 #[derive(Debug)]
-struct Socket {
+pub(crate) struct Socket {
     transport: Mutex<Option<TcpStream>>,
     shutdown: Mutex<Option<TcpStream>>,
     busy: AtomicBool,
@@ -395,12 +406,38 @@ struct Socket {
     closed: AtomicBool,
     id: usize,
     node: u64,
+    pool: u64,
+    idle_since_ms: AtomicU64,
     permit: Mutex<Option<OriginLease>>,
     owner: Mutex<Option<Weak<Cancellation>>>,
     budget: Arc<Budget>,
 }
 
+// ureq pools by scheme and authority within one agent. A playback scope
+// has its own seek agent. Do not retain URL paths, queries or user info.
+pub(crate) fn pool_key(uri: &ureq::http::Uri) -> u64 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    uri.scheme().hash(&mut hash);
+    uri.authority().hash(&mut hash);
+    hash.finish()
+}
+
 impl Socket {
+    pub(crate) fn is_busy(&self) -> bool { self.busy.load(Ordering::Acquire) }
+
+    pub(crate) fn idle_for(&self, requested_scope: u64, pool: u64) -> bool {
+        if self.pool != pool || self.is_busy() || self.closed.load(Ordering::Acquire)
+            || self.scope.load(Ordering::Relaxed) != requested_scope
+            || crate::origin::now_ms().saturating_sub(self.idle_since_ms.load(Ordering::Relaxed)) >= 60_000 {
+            return false;
+        }
+        // A peer may have closed a checked-in socket. Never block on a
+        // concurrent checkout, and leave the final decision to ureq.
+        self.transport.try_lock().is_ok_and(|stream| stream.as_ref().is_some_and(|stream|
+            matches!(peek_now(stream), Err(error) if error.kind() == io::ErrorKind::WouldBlock)))
+            && !self.is_busy() && !self.closed.load(Ordering::Acquire)
+    }
+
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) { self.finish_close(); }
     }
@@ -492,9 +529,61 @@ fn before_send_error(policy: &crate::origin::Policy, error: impl Into<ureq::Erro
     if obsolete(policy) { crate::origin::cancelled_before_send() } else { error.into() }
 }
 
+fn note_network_error(policy: &crate::origin::Policy, node: u64, error: &io::Error) {
+    let reason = match error.kind() {
+        io::ErrorKind::ConnectionRefused => "connection refused",
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "network timeout",
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe => "connection reset",
+        _ => return,
+    };
+    policy.block(node, reason);
+}
+
+/// Validate the final response of a ranged media GET before promoting its
+/// authority. A partial JSON/error page or a range at the wrong offset
+/// must never qualify an API or a redirector for playback pacing.
+pub(crate) fn valid_media_range(headers: &ureq::http::HeaderMap, offset: u64) -> bool {
+    if headers.get_all("content-range").iter().count() != 1
+        || headers.get_all("content-length").iter().count() > 1
+        || headers.get_all("content-type").iter().count() > 1
+        || headers.contains_key("location")
+        || headers.get_all("content-encoding").iter().count() > 1
+        || headers.get_all("transfer-encoding").iter().count() > 1
+        || headers.get_all("content-encoding").iter().any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        || headers.get("transfer-encoding").is_some_and(|v|
+            headers.contains_key("content-length") || !v.as_bytes().eq_ignore_ascii_case(b"chunked")) {
+        return false;
+    }
+    if let Some(value) = headers.get("content-type") {
+        let Ok(value) = value.to_str() else { return false; };
+        let kind = value.split(';').next().unwrap_or("").trim();
+        let Some((family, subtype)) = kind.split_once('/') else { return false; };
+        if subtype.is_empty() || !(family.eq_ignore_ascii_case("video") || family.eq_ignore_ascii_case("audio")
+            || ["application/octet-stream", "binary/octet-stream", "application/x-matroska",
+                "application/mp4", "application/ogg", "application/force-download"]
+                .iter().any(|allowed| kind.eq_ignore_ascii_case(allowed))) { return false; }
+    }
+    let Some(value) = headers.get("content-range").and_then(|v| v.to_str().ok()) else { return false; };
+    let Some((unit, range)) = value.trim().split_once(' ') else { return false; };
+    let Some((span, total)) = range.trim().split_once('/') else { return false; };
+    let Some((first, last)) = span.split_once('-') else { return false; };
+    let number = |field: &str| field.bytes().all(|c| c.is_ascii_digit())
+        .then(|| field.parse::<u64>().ok()).flatten();
+    let (Some(first), Some(last), Some(total)) = (number(first), number(last), number(total))
+        else { return false; };
+    unit.eq_ignore_ascii_case("bytes") && first == offset && first <= last && last < total
+        && headers.get("content-length").is_none_or(|v| v.to_str().ok()
+            .and_then(|s| number(s.trim())) == Some(last - first + 1))
+}
+
 fn respect_backoff(policy: &crate::origin::Policy, host: &str, node: u64) -> Result<(), ureq::Error> {
     // A cooldown observed by a sibling download also ends clean seek pacing.
-    if crate::transfer_slots::cooling_down(host) { policy.note_pressure(node); }
+    // Reading back our own lease must not keep extending the minute
+    // of pressure with each attempted retry.
+    if crate::transfer_slots::cooling_down(host) && policy.provider_ready(node) {
+        policy.note_pressure(node);
+    }
     crate::transfer_slots::respect_backoff(host, || obsolete(policy))
         .map_err(|error| before_send_error(policy, error))
 }
@@ -526,6 +615,9 @@ fn ordered_addresses<'a>(addresses: impl IntoIterator<Item = &'a SocketAddr>) ->
 // reservation or evict an active reader.
 fn prepare_connection<'a>(policy: &crate::origin::Policy, details: &'a ConnectionDetails)
     -> Result<Target<'a>, ureq::Error> {
+    if ADMIT_CONN.with(std::cell::Cell::get) && REUSE_ONLY.with(std::cell::Cell::get) {
+        return Err(ureq::Error::ConnectionFailed);
+    }
     let host = details.uri.host().unwrap_or("");
     let node = crate::origin::key(details.uri);
     respect_backoff(policy, host, node)?;
@@ -627,13 +719,7 @@ fn connect_with(policy: &Arc<crate::origin::Policy>, details: &ConnectionDetails
         result.map(Ok)
     });
     let mut stream = result.inspect_err(|error| {
-        if !obsolete(policy) {
-            match error.kind() {
-                io::ErrorKind::ConnectionRefused => policy.block(node, "connection refused"),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => policy.block(node, "network timeout"),
-                _ => {}
-            }
-        }
+        if !obsolete(policy) { note_network_error(policy, node, error); }
     })??;
     if obsolete(policy) { return Err(crate::origin::cancelled_before_send().into()); }
     configure_tcp(&stream)?;
@@ -782,8 +868,12 @@ impl<In: Transport> Connector<In> for SocketConnector {
             generation: AtomicU64::new(generation()),
             scope: AtomicU64::new(scope()),
             closed: AtomicBool::new(false), id, node: crate::origin::key(details.uri),
+            pool: pool_key(details.uri), idle_since_ms: AtomicU64::new(0),
             permit: Mutex::new(Some(permit)), owner: Mutex::new(None), budget: self.budget.clone(),
         });
+        if let Some(lease) = socket.permit.lock().expect("origin permit").as_ref() {
+            lease._host.attach_socket(&socket);
+        }
         if let Some((_, entry)) = self.budget.state.lock().expect("socket budget")
             .sockets.iter_mut().find(|(entry, _)| *entry == id) {
             *entry = Arc::downgrade(&socket);
@@ -797,15 +887,14 @@ impl<In: Transport> Connector<In> for SocketConnector {
 
 impl Socket {
     fn note_error(&self, error: &std::io::Error, reused: bool) {
-        if self.closed.load(Ordering::Acquire) { return; }
+        if self.closed.load(Ordering::Acquire) || cancelled() { return; }
         // A server can close an idle HTTP connection between peek and the
         // next response. Leave that race to the cache's bounded fresh-socket
-        // retry instead of blocking the entire node for 30 minutes.
-        if reused { return; }
-        if !matches!(error.kind(), std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::ConnectionRefused) { return; }
-        crate::origin::policy_for(self.scope.load(Ordering::Relaxed)).block(self.node, "connection reset");
+        // retry. Once a response is in progress, a real mid-body reset
+        // counts as one transport failure just like a fresh dial failure.
+        if reused && !matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) { return; }
+        let policy = crate::origin::policy_for(self.scope.load(Ordering::Relaxed));
+        note_network_error(&policy, self.node, error);
     }
 }
 
@@ -847,9 +936,10 @@ impl Transport for SocketTransport {
             self.write_timeout = next;
         }
         transport.write_all(&self.buffers.output()[..amount]).map_err(|error| {
+            self.socket.note_error(&error, self.reused);
             if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
                 ureq::Error::Timeout(timeout.reason)
-            } else { self.socket.note_error(&error, self.reused); error.into() }
+            } else { error.into() }
         })
     }
 
@@ -864,9 +954,10 @@ impl Transport for SocketTransport {
             self.read_timeout = next;
         }
         let amount = transport.read(self.buffers.input_append_buf()).map_err(|error| {
+            self.socket.note_error(&error, self.reused);
             if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
                 ureq::Error::Timeout(timeout.reason)
-            } else { self.socket.note_error(&error, self.reused); ureq::Error::from(error) }
+            } else { ureq::Error::from(error) }
         })?;
         if amount > 0 { self.reused = false; }
         self.buffers.input_appended(amount);
@@ -879,7 +970,10 @@ impl Transport for SocketTransport {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock));
         if open { self.socket.owner.lock().expect("socket owner").take(); }
         let _state = self.socket.budget.state.lock().expect("socket budget");
-        self.socket.busy.store(false, Ordering::Release);
+        if open && self.socket.is_busy() {
+            self.socket.idle_since_ms.store(crate::origin::now_ms(), Ordering::Relaxed);
+            self.socket.busy.store(false, Ordering::Release);
+        }
         self.socket.budget.changed.notify_all();
         open && !self.socket.closed.load(Ordering::Acquire)
     }
@@ -911,6 +1005,10 @@ impl<In: Transport> Transport for RequestTransport<In> {
             let policy = crate::origin::policy_for(scope());
             respect_backoff(&policy, &self.host, self.node)?;
             if obsolete(&policy) { return Err(crate::origin::cancelled_before_send()); }
+            if ADMIT_REQ.with(std::cell::Cell::get) && REUSE_ONLY.with(std::cell::Cell::get)
+                && (policy.foreground_waiting(scope(), 0) || !crate::transfer_slots::room_with_idle(true)) {
+                return Err(ureq::Error::ConnectionFailed);
+            }
             if !take_request_admission() {
                 Priority::current().admit(|level, changed| policy.acquire_with_pacing(scope(), self.node,
                     self.file, false, level == 0, pausable(), generation(),
@@ -937,6 +1035,32 @@ mod tests {
     use super::*;
 
     fn socket_priority() -> u8 { Priority::for_socket().level() }
+
+    #[test]
+    fn only_a_single_aligned_media_range_is_proof_of_a_playback_host() {
+        let mut headers = ureq::http::HeaderMap::new();
+        assert!(!valid_media_range(&headers, 0));
+        headers.insert("content-range", "bytes 7-10/100".parse().unwrap());
+        assert!(valid_media_range(&headers, 7), "a chunked response need not declare its length");
+        headers.insert("content-length", "4".parse().unwrap());
+        headers.insert("content-type", "Video/MP4; profile=main".parse().unwrap());
+        assert!(valid_media_range(&headers, 7));
+        assert!(!valid_media_range(&headers, 0));
+        for (name, value) in [
+            ("content-type", "application/json"), ("content-type", "text/html"),
+            ("content-type", "multipart/byteranges"), ("content-range", "bytes 7-100/100"),
+            ("content-range", "bytes 7-6/100"), ("content-range", "bytes 7-10/*"),
+            ("content-range", "bytes 7-18446744073709551615/100"), ("content-range", "pages 7-10/100"),
+            ("content-length", "5"), ("content-encoding", "gzip"), ("transfer-encoding", "chunked"),
+            ("location", "https://redirect.invalid/"),
+        ] {
+            let mut invalid = headers.clone();
+            invalid.insert(name, value.parse().unwrap());
+            assert!(!valid_media_range(&invalid, 7), "{name} {value}");
+        }
+        headers.append("content-range", "bytes 7-10/100".parse().unwrap());
+        assert!(!valid_media_range(&headers, 7));
+    }
 
     #[test]
     fn a_seek_fenced_while_waiting_for_http_never_dials_or_loses_the_sentinel() {
@@ -1237,7 +1361,7 @@ mod tests {
             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
             let mut reader = std::io::BufReader::new(stream);
             let mut requests = Vec::new();
-            for _ in 0..2 {
+            for offset in [0, 104857600] {
                 let mut request = String::new();
                 loop {
                     let mut line = String::new();
@@ -1246,7 +1370,7 @@ mod tests {
                     if line == "\r\n" { break; }
                 }
                 requests.push(request);
-                reader.get_mut().write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\r\nx").unwrap();
+                write!(reader.get_mut(), "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes {offset}-{offset}/200000000\r\n\r\nx").unwrap();
             }
             released.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
             requests
@@ -1265,17 +1389,23 @@ mod tests {
         let first = Arc::new(Cancellation::default());
         let second = Arc::new(Cancellation::default());
         for (generation, owner) in [(1, first.clone()), (2, second.clone())] {
+            let offset = if generation == 1 { 0 } else { 104857600 };
+            policy.block(crate::origin::key(&uri), "connection reset");
+            assert!(policy.provider_ready(crate::origin::key(&uri)), "the previous 206 reset the failure count");
             let mut response = scoped_scope(scope, || scoped_generation(generation,
-                || owned(owner.clone(), || agent.get(uri.to_string())
-                    .header("Range", if generation == 1 { "bytes=0-0" } else { "bytes=104857600-104857600" })
-                    .call()))).unwrap();
+                || owned(owner.clone(), || crate::metrics::request(agent.get(uri.to_string())
+                    .header("Range", &format!("bytes={offset}-{offset}")), offset, 1)))).unwrap();
             let socket = budget.state.lock().unwrap().sockets[0].1.upgrade().unwrap();
             assert_eq!(socket.generation.load(Ordering::Relaxed), generation);
+            assert!(policy.is_media_host(&uri));
+            assert_eq!(policy.busy_connections(), 1);
+            assert!(!policy.has_idle_socket(scope, &uri));
             if generation == 2 {
                 first.cancel();
                 assert!(!socket.closed.load(Ordering::Acquire), "old owner cannot cancel a reused socket");
             }
-            let bytes = owned(owner.clone(), || response.body_mut().read_to_vec()).unwrap();
+            let mut bytes = Vec::new();
+            owned(owner.clone(), || response.reader().read_to_end(&mut bytes)).unwrap();
             assert_eq!(bytes, b"x");
             owner.cancel();
             assert!(!socket.closed.load(Ordering::Acquire), "clean EOF detaches the completed owner");
@@ -1288,6 +1418,11 @@ mod tests {
             assert_eq!(policy.charged_connections(crate::origin::key(&uri)), 6,
                 "far seek reuses the socket even with the connection-rate window exhausted");
             assert_eq!(policy.held_connections(), 1, "idle socket still holds its permit");
+            assert_eq!(policy.busy_connections(), 0, "drained socket is free for checkout");
+            assert!(policy.has_idle_socket(scope, &uri));
+            assert!(!policy.has_idle_socket(scope + 1, &uri), "other caches have separate agents");
+            let different_scheme = format!("https://{address}/media").parse().unwrap();
+            assert!(!policy.has_idle_socket(scope, &different_scheme));
         }
         assert_eq!(policy.test_priorities(), vec![2]);
         drop(agent);
@@ -1405,6 +1540,13 @@ mod tests {
                 ureq::unversioned::transport::time::Instant::now),
             run_connector: std::sync::Arc::new(fail),
         };
+        preview(true, || {
+            preview_reuse_only(true);
+            assert!(preadmitted(|| prepare_connection(&policy, &details)).is_err(),
+                "a lost pool checkout cannot use a request-only grant to dial");
+            assert!(!REUSE_ONLY.with(std::cell::Cell::get));
+        });
+        assert_eq!(policy.charged_connections(crate::origin::key(&uri)), 0);
         let mut target = prepare_connection(&policy, &details).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         target.addresses = vec![SocketAddr::from(([127, 0, 0, 1], 0)), listener.local_addr().unwrap()];
@@ -1431,8 +1573,17 @@ mod tests {
         socket.note_error(&reset, true);
         assert!(policy.provider_ready(socket.node));
         socket.note_error(&reset, false);
+        assert!(policy.provider_ready(socket.node), "the first real reset can retry immediately");
+        socket.note_error(&io::ErrorKind::TimedOut.into(), false);
         assert!(!policy.provider_ready(socket.node));
+        assert_eq!(policy.status(socket.node), (Some("network timeout"), 1));
+        policy.clear_block(socket.node);
+        socket.note_error(&io::ErrorKind::Interrupted.into(), false);
+        socket.note_error(&io::ErrorKind::ConnectionRefused.into(), false);
+        assert!(policy.provider_ready(socket.node), "local cancellation did not count as a strike");
         socket.close();
+        socket.note_error(&reset, false);
+        assert!(policy.provider_ready(socket.node), "shutdown must not penalize the host");
         crate::origin::remove_test_policy(scope);
     }
 
@@ -1488,6 +1639,7 @@ mod tests {
             busy: AtomicBool::new(true), priority: Mutex::new(Priority::Fixed(0)),
             generation: AtomicU64::new(0),
             scope: AtomicU64::new(0), closed: AtomicBool::new(false), id, node: 7, budget: budget.clone(),
+            pool: 0, idle_since_ms: AtomicU64::new(0),
         });
         budget.state.lock().unwrap().sockets.last_mut().unwrap().1 = Arc::downgrade(&socket);
         assert_eq!(policy.held_connections(), 1);
@@ -1517,16 +1669,69 @@ mod tests {
     fn test_socket(budget: &Arc<Budget>, listener: &std::net::TcpListener, priority: u8,
         scope: u64, generation: u64) -> Arc<Socket> {
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let uri = format!("http://localhost:{}/media", listener.local_addr().unwrap().port()).parse().unwrap();
         let id = budget.acquire(2, 0).unwrap();
         let socket = Arc::new(Socket {
             permit: Mutex::new(None), owner: Mutex::new(None),
             shutdown: Mutex::new(Some(stream.try_clone().unwrap())),
             transport: Mutex::new(Some(stream)), busy: AtomicBool::new(true),
             priority: Mutex::new(Priority::Fixed(priority)), generation: AtomicU64::new(generation),
-            scope: AtomicU64::new(scope), closed: AtomicBool::new(false), id, node: 7, budget: budget.clone(),
+            scope: AtomicU64::new(scope), closed: AtomicBool::new(false), id, node: crate::origin::key(&uri),
+            budget: budget.clone(), pool: pool_key(&uri), idle_since_ms: AtomicU64::new(0),
         });
         budget.state.lock().unwrap().sockets.last_mut().unwrap().1 = Arc::downgrade(&socket);
         socket
+    }
+
+    #[test]
+    fn idle_permits_allow_two_helpers_and_a_warm_hover_without_spending_another_dial() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let scope = 9_200_000 + u64::from(listener.local_addr().unwrap().port());
+        let uri = format!("http://localhost:{}/other?mint=2", listener.local_addr().unwrap().port()).parse().unwrap();
+        let host = crate::origin::key(&uri);
+        let budget = Arc::new(Budget::default());
+        let policy = crate::origin::real_test_policy();
+        let sockets: Vec<_> = (0..SOCKET_CAP).map(|_| {
+            let socket = test_socket(&budget, &listener, 2, scope, 1);
+            let permit = policy.acquire_connection(scope, host, 2, 1, || false).unwrap();
+            permit.attach_socket(&socket);
+            *socket.permit.lock().unwrap() = Some(OriginLease { _host: permit, _shared: None });
+            socket
+        }).collect();
+        assert_eq!(policy.busy_connections(), 3);
+        assert!(!policy.media_lane_ready(scope, host));
+        assert!(!policy.try_frame(scope, &uri, 9, 1));
+        for socket in &sockets[1..] {
+            socket.idle_since_ms.store(crate::origin::now_ms(), Ordering::Relaxed);
+            socket.busy.store(false, Ordering::Release);
+        }
+        assert_eq!(policy.held_connections_for(host), 3);
+        assert_eq!(policy.busy_connections_for(host), 1);
+        assert!(policy.media_lane_ready(scope, host));
+        assert!(policy.has_idle_socket(scope, &uri));
+        assert!(!policy.has_idle_socket(scope + 1, &uri));
+        // Even an ordinary (unverified) host can reuse an existing TCP
+        // connection when no new dial can be admitted this minute.
+        for _ in 0..6 {
+            policy.acquire(scope, host, 9, true, false, false, 1, || false).unwrap();
+        }
+        preview(true, || {
+            assert!(!policy.admit_frame(scope + 1, &uri, 9, 1, || false));
+            assert!(policy.admit_frame(scope, &uri, 9, 1, || false));
+            assert!(REUSE_ONLY.with(std::cell::Cell::get));
+            preadmitted(|| assert!(take_request_admission()));
+            assert!(!REUSE_ONLY.with(std::cell::Cell::get));
+        });
+        assert_eq!(policy.charged_connections(host), 6);
+        sockets[1].busy.store(true, Ordering::Release);
+        assert!(policy.media_lane_ready(scope, host));
+        sockets[2].busy.store(true, Ordering::Release);
+        assert_eq!(policy.busy_connections_for(host), 3);
+        assert!(!policy.media_lane_ready(scope, host));
+        assert_eq!(budget.peak(), SOCKET_CAP);
+        for socket in sockets { socket.close(); }
+        assert_eq!(policy.held_connections(), 0);
+        assert_eq!(budget.live(), 0);
     }
 
     #[test]

@@ -27,13 +27,28 @@ struct ScenePreviewRequest: Hashable, Sendable {
     let time: Double
     let width: Int
     let height: Int
+    /// The standalone OSC uses four fields. In embedded mode the same message
+    /// also carries the OSC's pixel rectangle, including its rendering raster.
+    struct Placement: Hashable, Sendable {
+        let x, y, canvasWidth, canvasHeight: Int
+    }
+    let placement: Placement?
 
     init?(_ payload: String?) {
         let fields = payload?.split(separator: "|", omittingEmptySubsequences: false) ?? []
-        guard fields.count == 4, let id = Int(fields[0]), id > 0,
+        guard fields.count == 4 || fields.count == 8, let id = Int(fields[0]), id > 0,
               let time = Double(fields[1]), time.isFinite, (0...604800).contains(time),
               let width = Int(fields[2]), (16...320).contains(width),
               let height = Int(fields[3]), (9...180).contains(height) else { return nil }
+        if fields.count == 8 {
+            guard let x = Int(fields[4]), let y = Int(fields[5]),
+                  let w = Int(fields[6]), let h = Int(fields[7]),
+                  (width...65536).contains(w), (height...65536).contains(h),
+                  (0...(w - width)).contains(x), (0...(h - height)).contains(y) else { return nil }
+            placement = Placement(x: x, y: y, canvasWidth: w, canvasHeight: h)
+        } else {
+            placement = nil
+        }
         self.id = id
         self.time = time
         self.width = width
@@ -44,20 +59,25 @@ struct ScenePreviewRequest: Hashable, Sendable {
 /// A sweep samples at most once per 80 ms, with only one pending
 /// destination. Never leave a stopped pointer behind a full backlog.
 struct PreviewReadWindow: Sendable {
-    static let capacity = 3
+    static let spacing = 0.080
+    private let capacity: Int
     private(set) var active: [Int] = []
     private var lastStart = -Double.infinity
 
+    // Keep the original three-entry standalone window. The embedded
+    // scheduler supplies its own stricter two-worker bound.
+    init(capacity: Int = 3) { self.capacity = max(1, capacity) }
+
     func delay(at now: Double) -> Double {
-        // At capacity, keep the three reads alive while the pointer moves.
+        // At capacity, keep admitted reads alive while the pointer moves.
         // A new event replaces only the pending destination. Once movement
         // stops the last target can displace the oldest read after 100 ms.
-        if active.count == Self.capacity { return max(0.10, lastStart + 0.25 - now) }
-        return max(0, lastStart + 0.08 - now)
+        if active.count == capacity { return max(0.10, lastStart + 0.25 - now) }
+        return max(0, lastStart + Self.spacing - now)
     }
 
     mutating func start(_ id: Int, at now: Double) -> Int? {
-        let retired = active.count == Self.capacity ? active.removeFirst() : nil
+        let retired = active.count == capacity ? active.removeFirst() : nil
         active.append(id)
         lastStart = now
         return retired
@@ -72,12 +92,32 @@ struct PreviewReadWindow: Sendable {
 enum PreviewMiss: Error, Equatable, Sendable {
     case unavailable
     case busy
+    // A slot or cue delay belongs to this target. Only provider cooldowns
+    // should postpone a read after the user has moved to a different cue.
+    case pending(Reason?, TimeInterval)
     case cooldown(TimeInterval)
     case renewed
 
+    enum Reason: String, Sendable {
+        case reserveLow = "reserve-low"
+        case indexPending = "index-pending"
+        case slotBusy = "slot-busy"
+        case cooldown
+        case seekActive = "seek-active"
+        case filling
+    }
+
     static func http(_ response: HTTPURLResponse) -> Self {
         switch response.statusCode {
-        case 202, 408, 429, 502, 503, 504:
+        case 202:
+            let reason = response.value(forHTTPHeaderField: "X-Fastio-Preview-Reason").flatMap(Reason.init(rawValue:))
+            let ms = response.value(forHTTPHeaderField: "X-Fastio-Retry-Ms")
+                .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let delay = ms.map { min(3600, Double($0) / 1000) } ?? RetryAfterParser.advertised(by: response)
+            guard reason != nil || delay != nil else { return .busy }
+            let retry = max(0.08, delay ?? 0.25)
+            return reason == .cooldown ? .cooldown(retry) : .pending(reason, retry)
+        case 408, 429, 502, 503, 504:
             if let delay = DownloadStream.backoff(response) ?? RetryAfterParser.advertised(by: response) {
                 return .cooldown(delay)
             }
@@ -91,7 +131,7 @@ enum PreviewMiss: Error, Equatable, Sendable {
         case .unavailable: return nil
         case .busy: return 0.25
         case .renewed: return 0
-        case .cooldown(let seconds): return seconds.isFinite && seconds > 0 ? seconds : nil
+        case .pending(_, let seconds), .cooldown(let seconds): return seconds.isFinite && seconds > 0 ? seconds : nil
         }
     }
 }
@@ -114,10 +154,17 @@ struct SceneHover: Sendable {
     private var waited = 0.0
     private var retryAt = -Double.infinity
     private var cooldownUntil = -Double.infinity
-    private var window = PreviewReadWindow()
+    private var window = PreviewReadWindow(capacity: SceneReadScheduler.capacity)
 
-    mutating func replace(with next: ScenePreviewRequest, at now: Double) -> Bool {
+    mutating func replace(with next: ScenePreviewRequest, at now: Double, sameCue: Bool = false) -> Bool {
         guard next.id > highestID else { return false }
+        if sameCue, let prior = request {
+            // Moving within a known cue cannot reset its retry budget.
+            window.finish(prior.id)
+            highestID = next.id
+            request = next
+            return true
+        }
         if phase != .idle && phase != .settled { superseded += 1 }
         cancel()
         highestID = next.id
@@ -125,6 +172,16 @@ struct SceneHover: Sendable {
         phase = .local
         began = now
         return true
+    }
+
+    mutating func resumeLocalIfNeeded() {
+        if phase == .reserve && attempts == 0 { phase = .local }
+    }
+
+    mutating func join(attempt: Int) {
+        guard request != nil else { return }
+        phase = .remote
+        attempts = attempt
     }
 
     mutating func cancel() {
@@ -140,12 +197,16 @@ struct SceneHover: Sendable {
 
     mutating func resetSource() {
         cancel()
-        window = PreviewReadWindow()
+        window = PreviewReadWindow(capacity: SceneReadScheduler.capacity)
         cooldownUntil = -.infinity
     }
 
-    /// Called only after memory, local sidecars, archive and resident helper
-    /// bytes have all missed. Reassess the reserve after every delayed wake.
+    func remoteDelay(at now: Double) -> Double {
+        max(window.delay(at: now), retryAt - now, cooldownUntil - now)
+    }
+
+    /// Reassess the reserve after every delayed wake. When admission is
+    /// immediate, one worker owns the entire local-first read through decode.
     mutating func admit(_ target: ScenePreviewRequest, ready: Bool, at now: Double) -> Admission {
         guard target == request, phase == .local || phase == .reserve || phase == .delayed,
               attempts < 2 else { return .ignore }
@@ -157,7 +218,7 @@ struct SceneHover: Sendable {
             phase = .reserve
             return .reserve
         }
-        let delay = max(window.delay(at: now), retryAt - now, cooldownUntil - now)
+        let delay = remoteDelay(at: now)
         if delay > 0 {
             phase = .delayed
             return .delay(delay)
@@ -170,12 +231,16 @@ struct SceneHover: Sendable {
         return .start
     }
 
-    mutating func miss(_ target: ScenePreviewRequest, reason: PreviewMiss, at now: Double) -> Bool {
-        guard target == request, phase == .remote else { return false }
-        window.finish(target.id)
+    mutating func respectCooldown(_ reason: PreviewMiss, at now: Double) {
         if case .cooldown(let delay) = reason, delay.isFinite {
             cooldownUntil = max(cooldownUntil, now + delay)
         }
+    }
+
+    mutating func miss(_ target: ScenePreviewRequest, reason: PreviewMiss, at now: Double) -> Bool {
+        guard target == request, phase == .remote else { return false }
+        window.finish(target.id)
+        respectCooldown(reason, at: now)
         guard attempts == 1, let delay = reason.retryDelay else {
             phase = .settled
             return false
@@ -200,7 +265,7 @@ struct SceneHover: Sendable {
 
     /// Keep the original six fields first. All remaining values are monotonic
     /// durations or counts, never media metadata, paths or account information.
-    func timing(frame: ScenePreview.Frame?, at now: Double, moves: UInt64, activity: UInt64) -> String {
+    func timing(frame: (any SceneFrameInfo)?, at now: Double, moves: UInt64, activity: UInt64) -> String {
         let source: String
         switch frame?.source {
         case "memory", "saved", "timeline", "cache", "disk", "network", "lite", "sheet":
@@ -214,8 +279,154 @@ struct SceneHover: Sendable {
     }
 }
 
-/// The files are bounded, store premultiplied BGRA and live only for the
-/// selected source. mpv holds at most one scene bitmap at a time.
+protocol SceneFrameInfo {
+    var source: String { get }
+    var requestMS: Int { get }
+    var decodeMS: Int { get }
+    var bytesIn: Int { get }
+}
+
+/// Main-actor lookups never wait behind a codec, archive, or network task.
+/// Images have their own bounded backing stores, including cropped sprites.
+struct SceneImageCache {
+    private struct Entry {
+        let start: Double
+        let rendition: UUID?
+        let picture: ScenePreview.Picture
+    }
+
+    private var entries: [Entry] = []
+    private(set) var bytes = 0
+    var count: Int { entries.count }
+    let byteLimit: Int
+    let countLimit: Int
+
+    init(byteLimit: Int = 24 * 1024 * 1024, countLimit: Int = 160) {
+        self.byteLimit = max(0, byteLimit)
+        self.countLimit = max(0, countLimit)
+    }
+
+    mutating func insert(_ picture: ScenePreview.Picture, at time: Double, rendition: UUID?) {
+        guard picture.bytes > 0, picture.bytes <= byteLimit, countLimit > 0,
+              picture.cue?.contains(time) != false else { return }
+        let start = picture.cue?.lowerBound ?? time
+        if let prior = entries.lastIndex(where: { $0.start == start && $0.rendition == rendition }) {
+            bytes -= entries.remove(at: prior).picture.bytes
+        }
+        while bytes > byteLimit - picture.bytes || entries.count >= countLimit {
+            bytes -= entries.removeFirst().picture.bytes
+        }
+        entries.append(Entry(start: start, rendition: rendition, picture: picture))
+        bytes += picture.bytes
+    }
+
+    mutating func lookup(at time: Double, rendition: UUID?, plan: SceneTimeline? = nil) -> ScenePreview.Picture? {
+        guard let index = entries.lastIndex(where: {
+            guard $0.rendition == rendition else { return false }
+            guard let span = $0.picture.cue else { return $0.start == time }
+            guard span.contains(time) else { return false }
+            if let plan, plan.small == $0.picture.small { return plan.cue(at: time) == span }
+            return true
+        }) else { return nil }
+        if index != entries.count - 1 {
+            let recent = entries.remove(at: index)
+            entries.append(recent)
+        }
+        guard let picture = entries.last?.picture else { return nil }
+        return ScenePreview.Picture(picture.image, source: "memory", cue: picture.cue, small: picture.small,
+                                    allocation: picture.bytes)
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+        bytes = 0
+    }
+}
+
+enum SceneInterruption: CaseIterable, Sendable {
+    case leave, seek, hidden, reserve, source, memoryPressure
+}
+
+/// One replaceable destination, two independently owned reads. There is no
+/// queue of intermediate points. At capacity a completion wakes the latest
+/// destination, so even a long continuous sweep cannot starve the decoder.
+struct SceneReadScheduler {
+    struct Key: Hashable, Sendable {
+        let generation: UInt64
+        let rendition: UUID?
+        let start: Double
+    }
+
+    private struct Flight {
+        let request: ScenePreviewRequest
+        let attempt: Int // 0 is the local probe, 1 and 2 are remote attempts.
+        let task: Task<Void, Never>
+    }
+
+    static let capacity = 2
+    private(set) var generation: UInt64 = 0
+    private(set) var desired: Key?
+    private var active: [Key: Flight] = [:]
+    private var lastProbe = -Double.infinity
+    var plan: SceneTimeline?
+    var images = SceneImageCache()
+    var count: Int { active.count }
+    var full: Bool { count >= Self.capacity }
+    var joinedAttempt: Int? { desired.flatMap { active[$0]?.attempt } }
+
+    func key(for request: ScenePreviewRequest, rendition: UUID?, knownCue: Range<Double>? = nil) -> Key {
+        let span = knownCue ?? plan.flatMap { $0.small == (rendition != nil) ? $0.cue(at: request.time) : nil }
+        // A plan may arrive after an unindexed read was admitted.
+        if let span, let existing = active.first(where: {
+            $0.key.rendition == rendition && span.contains($0.value.request.time)
+        }) { return existing.key }
+        return Key(generation: generation, rendition: rendition, start: span?.lowerBound ?? request.time)
+    }
+
+    mutating func select(_ key: Key) { desired = key }
+
+    func probeDelay(at now: Double) -> Double { max(0, lastProbe + PreviewReadWindow.spacing - now) }
+
+    @MainActor
+    @discardableResult
+    mutating func start(_ key: Key, request: ScenePreviewRequest, attempt: Int, at now: Double,
+                        read: @escaping @MainActor @Sendable () async -> Void) -> Bool {
+        guard key == desired, key.generation == generation, !full, active[key] == nil else { return false }
+        if attempt <= 1 { lastProbe = now }
+        let task = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            await read()
+        }
+        active[key] = Flight(request: request, attempt: attempt, task: task)
+        return true
+    }
+
+    mutating func finish(_ key: Key, request: ScenePreviewRequest, picture: ScenePreview.Picture? = nil) -> Bool {
+        guard active[key]?.request == request else { return false }
+        active.removeValue(forKey: key)
+        // Retiring a passed read still warms its exact interval. A cancelled
+        // or replaced worker no longer owns the entry and cannot repopulate it.
+        if let picture { images.insert(picture, at: request.time, rendition: key.rendition) }
+        return true
+    }
+
+    mutating func cancelAll(_ reason: SceneInterruption = .leave) {
+        for flight in active.values { flight.task.cancel() }
+        active.removeAll()
+        lastProbe = -.infinity
+        // A reserve wake may resume the held target. All other boundaries
+        // require fresh pointer input before a frame can be shown.
+        if reason != .reserve { desired = nil }
+        if reason == .source { generation &+= 1 }
+        if reason == .source || reason == .memoryPressure {
+            plan = nil
+            images.removeAll()
+        }
+    }
+}
+
+/// Native playback consumes pictures directly. The file adapter is retained
+/// for standalone OSC clients and offline frame-accuracy fixtures.
 actor ScenePreview {
     static func mayFetch(paused: Bool, buffering: Bool, seeking: Bool, ahead: Double?, rate: Double,
                          growing: Bool = false, helperAhead: Double? = nil, advancing: Bool = false) -> Bool {
@@ -238,8 +449,8 @@ actor ScenePreview {
     // packet bound (including codec headers), not the decoded bitmap cache.
     static let packetLimit = 6 * 1024 * 1024 + 192 * 1024 + 64
     static let byteLimit = 3 * 1024 * 1024
-    // The proxy cache uses one premultiplied bitmap per verified cue.
-    // It lives under the private per-movie directory, never in app history.
+    // File-backed standalone fixtures retain one bitmap per verified cue.
+    // Native playback uses SceneImageCache instead.
     static let indexedLimit = 256
     private let decoder = SceneFrameDecoder()
     private var decoderExpiry: Task<Void, Never>?
@@ -252,7 +463,30 @@ actor ScenePreview {
         case proxy(URL)
     }
 
-    struct Frame: Sendable {
+    struct Picture: Sendable, SceneFrameInfo {
+        let image: CGImage
+        let bytes: Int
+        let source: String
+        let cue: Range<Double>?
+        let small: Bool
+        let requestMS: Int
+        let decodeMS: Int
+        let bytesIn: Int
+
+        init(_ image: CGImage, source: String, cue: Range<Double>? = nil, small: Bool = false,
+             requestMS: Int = 0, decodeMS: Int = 0, bytesIn: Int = 0, allocation: Int = 0) {
+            self.image = image
+            bytes = max(allocation, image.bytesPerRow * image.height)
+            self.source = source
+            self.cue = cue
+            self.small = small
+            self.requestMS = requestMS
+            self.decodeMS = decodeMS
+            self.bytesIn = bytesIn
+        }
+    }
+
+    struct Frame: Sendable, SceneFrameInfo {
         let url: URL
         let bytes: Int
         let source: String
@@ -274,6 +508,7 @@ actor ScenePreview {
     private var boundInput: Input?
     private var boundSheet: ScenePreviewSheet?
     private var destination: ScenePreviewRequest?
+    private var admitted = Set<ScenePreviewRequest>()
     private var invalidatedThrough = 0
     private struct ArchiveOwner: Equatable {
         let profile: UUID
@@ -312,7 +547,9 @@ actor ScenePreview {
 
     /// A nil owner is reserved for the separate background decoder.
     private func current(_ owner: ScenePreviewRequest?) -> Bool {
-        !closed && !Task.isCancelled && (owner == nil || owner == destination)
+        guard !closed, !Task.isCancelled else { return false }
+        guard let owner else { return true }
+        return owner.id > invalidatedThrough && (owner == destination || admitted.contains(owner))
     }
 
     func configure(proxy: URL, profile: UUID, item: String, duration: Double,
@@ -385,16 +622,35 @@ actor ScenePreview {
         return timeline
     }
 
+    /// Read only the helper's resident cue index, independently of archive
+    /// setup and the optional background preparation pass.
+    func hoverPlan(_ proxy: URL, token: UUID?) async -> SceneTimeline? {
+        guard accepts(.proxy(proxy), sheet: nil) else { return nil }
+        if let plan, plan.small == (token != nil) { return plan }
+        guard let fresh = await planFor(proxy, token: token), !Task.isCancelled, !closed else { return nil }
+        install(fresh)
+        return fresh
+    }
+
+    private func install(_ fresh: SceneTimeline) {
+        order.removeAll()
+        cursor = 0
+        readyCount = 0
+        failed.removeAll()
+        failureCount = 0
+        plan = fresh
+    }
+
     private func materialize(proxy: URL, cue: Range<Double>, token: UUID?,
                              archive: SceneArchive) async -> (jpeg: Int, transfer: Int)? {
         let t = cue.lowerBound + min(0.01, (cue.upperBound - cue.lowerBound) / 2)
-        guard !closed, !Task.isCancelled, let dir = directory(),
-              let sample = try? await sample(.proxy(proxy), at: t, directory: dir, network: true,
-                                        token: token, renew: nil, preparing: true),
-              !Task.isCancelled, !closed, sample.2 == cue else { return nil }
-        let size = await archive.save(sample.0, at: t, cue: cue, planned: true, small: token != nil)
+        guard !closed, !Task.isCancelled,
+              let sample = try? await sample(.proxy(proxy), at: t, network: true,
+                                             token: token, renew: nil, preparing: true),
+              !Task.isCancelled, !closed, sample.cue == cue else { return nil }
+        let size = await archive.save(sample.image, at: t, cue: cue, planned: true, small: token != nil)
         guard !Task.isCancelled, !closed else { return nil }
-        return size > 0 ? (size, sample.1 == "cache" ? 0 : sample.5) : nil
+        return size > 0 ? (size, sample.source == "cache" ? 0 : sample.bytesIn) : nil
     }
 
     // Called by the existing player heartbeat. The caller cancels this
@@ -410,14 +666,7 @@ actor ScenePreview {
             guard !closed, !Task.isCancelled else { return nil }
             if fresh == nil && plan == nil { fresh = await planFor(proxy, token: nil) }
             guard !closed, !Task.isCancelled else { return nil }
-            if let fresh {
-                order.removeAll()
-                cursor = 0
-                readyCount = 0
-                failed.removeAll()
-                failureCount = 0
-                plan = fresh
-            }
+            if let fresh { install(fresh) }
         }
         guard let plan else { return nil }
         // By default only read the helper's cue table and consult existing
@@ -471,7 +720,7 @@ actor ScenePreview {
     private var retained = 0
     private var indexedCount = 0
     private var sidecars: [(URL, Data)] = []
-    private var sheetMiss: PreviewMiss?
+    private var sheetMiss: [Int: PreviewMiss] = [:]
     private static let loopback: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpMaximumConnectionsPerHost = 4
@@ -518,36 +767,78 @@ actor ScenePreview {
         return plan.cue(at: time) == span
     }
 
-    /// This path never opens an origin connection. In particular a remote
-    /// sheet may use already held bytes, but cannot delay an archive hit.
+    /// Actor reentrancy overlaps HTTP waits but serializes codec access.
+    /// Each admitted operation retains its own ownership across awaits.
+    func picture(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?,
+                 network: Bool, token: UUID? = nil, renew: Renew? = nil) async throws -> Picture? {
+        guard request.id > invalidatedThrough, accepts(input, sheet: sheet),
+              admitted.count < SceneReadScheduler.capacity, admitted.insert(request).inserted else { return nil }
+        defer { admitted.remove(request) }
+        let result: Picture?
+        // An admitted pipeline may outlive its pointer position, including
+        // while it awaits the archive. The interactive helper checks resident
+        // bytes first, so it needs no separate cache-only round trip.
+        let local = await localPicture(request, input: input, sheet: sheet, probeProxy: !network)
+        if network, local == nil, current(request) {
+            result = try await remotePicture(request, input: input, sheet: sheet, token: token, renew: renew)
+        } else {
+            result = local
+        }
+        guard current(request), let result else { return nil }
+        saveToArchive(result, at: request.time)
+        return result
+    }
+
+    /// The file adapter is never used by EmbeddedPlaybackSession.
     func localFrame(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?) async -> Frame? {
         guard begin(request, input: input, sheet: sheet) else { return nil }
         if let hit = memoryFrame(request) { return hit }
+        guard let result = await localPicture(request, input: input, sheet: sheet) else { return nil }
+        return store(request, picture: result)
+    }
+
+    /// A cropped sprite can retain an entire sheet and an archive JPEG can
+    /// defer decoding until display. Materialize just the thumbnail off-main.
+    private static func still(_ image: CGImage, source: String, cue: Range<Double>? = nil,
+                              small: Bool = false) -> Picture? {
+        let factor = min(1, 320.0 / Double(image.width), 180.0 / Double(image.height))
+        let w = max(1, Int((Double(image.width) * factor).rounded()))
+        let h = max(1, Int((Double(image.height) * factor).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue
+                                        | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let frame = context.makeImage() else { return nil }
+        return Picture(frame, source: source, cue: cue, small: small)
+    }
+
+    /// A remote sheet may use already held bytes, but cannot delay an archive hit.
+    private func localPicture(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?,
+                              probeProxy: Bool = true) async -> Picture? {
         if let preferred = sheet ?? localSheet(input) {
             let still = await preferred.image(at: request.time) { @Sendable [self] raw, limit in
                 await self.readSheet(raw, limit: limit, network: false, owner: request)
             }
             guard current(request) else { return nil }
-            if let still { return store(request, image: still, source: "sheet") }
+            if let still { return Self.still(still, source: "sheet") }
         }
         if case .proxy = input, let archive {
             if let plan, let span = plan.cue(at: request.time) {
                 let ready = await archive.read(at: request.time, planned: span, small: plan.small)
                 guard current(request) else { return nil }
-                if let ready { return store(request, image: ready.0, source: "timeline", cue: ready.1) }
+                if let ready { return Self.still(ready.0, source: "timeline", cue: ready.1, small: plan.small) }
             }
             let saved = await archive.read(at: request.time)
             guard current(request) else { return nil }
             if let saved, matchesPlan(saved.1, at: request.time, source: "saved") {
-                return store(request, image: saved.0, source: "saved", cue: saved.1)
+                return Self.still(saved.0, source: "saved", cue: saved.1)
             }
         }
-        guard input != .none, current(request), let directory = directory(),
-              let decoded = try? await sample(input, at: request.time, directory: directory,
-                                              network: false, token: nil, renew: nil, owner: request),
-              current(request) else { return nil }
-        return store(request, image: decoded.0, source: decoded.1, cue: decoded.2,
-                     requestMS: decoded.3, decodeMS: decoded.4, bytesIn: decoded.5)
+        guard input != .none, current(request) else { return nil }
+        if case .proxy = input, !probeProxy { return nil }
+        return try? await sample(input, at: request.time, network: false, token: nil, renew: nil, owner: request)
     }
 
     /// A single admitted attempt. The caller owns all retry and reserve
@@ -556,25 +847,35 @@ actor ScenePreview {
                      token: UUID? = nil, renew: Renew? = nil) async throws -> Frame? {
         guard begin(request, input: input, sheet: sheet) else { return nil }
         if let hit = memoryFrame(request) { return hit }
+        guard let result = try await remotePicture(request, input: input, sheet: sheet, token: token, renew: renew)
+        else { return nil }
+        return store(request, picture: result)
+    }
+
+    private func remotePicture(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?,
+                               token: UUID?, renew: Renew?) async throws -> Picture? {
         if let sheet {
-            sheetMiss = nil
+            defer { sheetMiss[request.id] = nil }
             let still = await sheet.image(at: request.time) { @Sendable [self] raw, limit in
                 await self.readSheet(raw, limit: limit, network: true, owner: request)
             }
             guard current(request) else { return nil }
-            if let still { return store(request, image: still, source: "sheet") }
-            if let sheetMiss { throw sheetMiss }
+            if let still { return Self.still(still, source: "sheet") }
+            if let miss = sheetMiss[request.id] { throw miss }
         }
-        guard case .proxy = input, let directory = directory(),
-              let decoded = try await sample(input, at: request.time, directory: directory,
-                                             network: true, token: token, renew: renew, owner: request),
-              current(request) else { return nil }
-        return store(request, image: decoded.0, source: decoded.1, cue: decoded.2,
-                     requestMS: decoded.3, decodeMS: decoded.4, bytesIn: decoded.5)
+        guard case .proxy = input, current(request) else { return nil }
+        return try await sample(input, at: request.time, network: true, token: token, renew: renew, owner: request)
     }
 
-    private func store(_ request: ScenePreviewRequest, image: CGImage, source: String, cue: Range<Double>? = nil,
-                       requestMS: Int = 0, decodeMS: Int = 0, bytesIn: Int = 0) -> Frame? {
+    private func saveToArchive(_ picture: Picture, at time: Double) {
+        if let archive, let cue = picture.cue, picture.source == "cache" || picture.source == "network" {
+            archiveWrite?.cancel()
+            archiveWrite = Task(priority: .utility) { _ = await archive.save(picture.image, at: time, cue: cue) }
+        }
+    }
+
+    private func store(_ request: ScenePreviewRequest, picture: Picture) -> Frame? {
+        let image = picture.image, cue = picture.cue
         guard current(request), cue?.contains(request.time) != false, let directory = directory(),
               let bitmap = Self.bitmap(image, width: request.width, height: request.height,
                                        single: cue != nil), !Task.isCancelled else { return nil }
@@ -585,12 +886,9 @@ actor ScenePreview {
             return nil
         }
         let key = Key(time: request.time, width: request.width, height: request.height)
-        let frame = Frame(url: url, bytes: bitmap.count, source: source, cue: cue,
-                          requestMS: requestMS, decodeMS: decodeMS, bytesIn: bytesIn)
-        if let archive, let cue, source == "cache" || source == "network" {
-            archiveWrite?.cancel()
-            archiveWrite = Task(priority: .utility) { _ = await archive.save(image, at: request.time, cue: cue) }
-        }
+        let frame = Frame(url: url, bytes: bitmap.count, source: picture.source, cue: cue,
+                          requestMS: picture.requestMS, decodeMS: picture.decodeMS, bytesIn: picture.bytesIn)
+        saveToArchive(picture, at: request.time)
         remove(key)
         if cue != nil { indexedCount += 1 } else { retained += frame.bytes }
         cache[key] = frame
@@ -624,9 +922,12 @@ actor ScenePreview {
         }
     }
 
-    private func cancelAuxiliaryWork() {
+    private func cancelAuxiliaryWork(keepWarm: Bool = false) {
         archiveWrite?.cancel()
         archiveWrite = nil
+        // A brief trip off the rail should not throw away codec state.
+        // Leave the ten-second expiry armed until close or memory pressure.
+        if keepWarm { return }
         decoderExpiry?.cancel()
         decoderExpiry = nil
         decoder.close()
@@ -636,10 +937,17 @@ actor ScenePreview {
         invalidatedThrough = max(invalidatedThrough, id)
         // A leave can reach this actor after the next entry. Never retire
         // that newer destination or its pending archive write.
-        if (destination?.id ?? 0) <= invalidatedThrough {
+        admitted = admitted.filter { $0.id > invalidatedThrough }
+        if (destination?.id ?? 0) <= invalidatedThrough && admitted.isEmpty {
             destination = nil
-            cancelAuxiliaryWork()
+            cancelAuxiliaryWork(keepWarm: true)
         }
+        await builder?.cancelAuxiliaryWork()
+    }
+
+    func releaseMemory() async {
+        cancelAuxiliaryWork()
+        sidecars.removeAll()
         await builder?.cancelAuxiliaryWork()
     }
 
@@ -655,7 +963,8 @@ actor ScenePreview {
         archive = nil
         boundInput = nil
         boundSheet = nil
-        sheetMiss = nil
+        admitted.removeAll()
+        sheetMiss.removeAll()
         archiveOwner = nil
         if let root { try? FileManager.default.removeItem(at: root) }
         root = nil
@@ -693,7 +1002,7 @@ actor ScenePreview {
             let blocked = await RateLimiter.shared.blockedFor(host: host)
             guard current(owner) else { return nil }
             if blocked > 0 {
-                sheetMiss = .cooldown(blocked)
+                sheetMiss[owner.id] = .cooldown(blocked)
                 return nil
             }
             do {
@@ -709,14 +1018,14 @@ actor ScenePreview {
             } catch {
                 guard current(owner) else { return nil }
                 if let delay = (error as? DownloadError)?.retryAfter {
-                    sheetMiss = .cooldown(delay)
+                    sheetMiss[owner.id] = .cooldown(delay)
                 } else if let failure = error as? SourceServiceError, case .http(let status) = failure,
                           status == 429 || (500...599).contains(status) {
                     let delay = await RateLimiter.shared.blockedFor(host: host)
                     guard current(owner) else { return nil }
-                    sheetMiss = delay > 0 ? .cooldown(delay) : .busy
+                    sheetMiss[owner.id] = delay > 0 ? .cooldown(delay) : .busy
                 } else if error is RateLimiter.WaitError {
-                    sheetMiss = .busy
+                    sheetMiss[owner.id] = .busy
                 }
                 return nil
             }
@@ -753,16 +1062,15 @@ actor ScenePreview {
         throw PreviewMiss.http(response)
     }
 
-    private func sample(_ input: Input, at time: Double, directory: URL,
-                        network: Bool, token: UUID?, renew: Renew?, preparing: Bool = false,
-                        owner: ScenePreviewRequest? = nil) async throws -> (CGImage, String, Range<Double>?, Int, Int, Int)? {
+    private func sample(_ input: Input, at time: Double, network: Bool, token: UUID?, renew: Renew?,
+                        preparing: Bool = false, owner: ScenePreviewRequest? = nil) async throws -> Picture? {
         switch input {
         case .none: return nil
         case .file(let local):
             guard ["avi", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ts", "m2ts", "webm"]
                 .contains(local.pathExtension.lowercased()),
                   let frame = SceneFrameDecoder.image(file: local, at: time) else { return nil }
-            return (frame, "disk", nil, 0, 0, 0)
+            return Picture(frame, source: "disk")
         case .proxy(let proxy):
             guard var parts = URLComponents(url: proxy, resolvingAgainstBaseURL: false),
                   parts.scheme == "http", parts.host == "127.0.0.1" else { return nil }
@@ -796,14 +1104,16 @@ actor ScenePreview {
                     await self?.retireDecoder()
                 }
             }
-            guard let frame = decoder.load(packet: data, in: directory) else {
+            guard let frame = decoder.decode(data, container: response.value(forHTTPHeaderField: "X-Fastio-Container")) else {
                 guard !preparing, source == "lite", !Task.isCancelled else { return nil }
                 failedRendition = liveToken
                 throw PreviewMiss.busy
             }
             guard !Task.isCancelled else { return nil }
-            return (frame, source, cue, Int((received - began) * 1000),
-                    Int((ProcessInfo.processInfo.systemUptime - received) * 1000), data.count)
+            return Picture(frame, source: source, cue: cue, small: source == "lite",
+                           requestMS: Int((received - began) * 1000),
+                           decodeMS: Int((ProcessInfo.processInfo.systemUptime - received) * 1000),
+                           bytesIn: data.count, allocation: SceneFrameDecoder.outputCapacity)
         }
     }
 

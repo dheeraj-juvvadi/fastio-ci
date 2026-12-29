@@ -37,7 +37,7 @@ final class EmbeddedBufferRecoveryTests: XCTestCase {
         return session
     }
 
-    func testMovieRetriesInPlaceExactlyOnceWhenTransportReallyGoesIdle() {
+    func testMovieRetriesInPlaceThreeTimesWhenTransportReallyGoesIdle() {
         let session = movie()
         session.handle("playback-restart", nil)
         session.handle("time-pos", 1320.875)
@@ -45,7 +45,7 @@ final class EmbeddedBufferRecoveryTests: XCTestCase {
         for second in stride(from: 0, through: 120, by: 3) {
             session.sampleRecovery(now: Double(second), health: health())
         }
-        XCTAssertEqual(commands, [["seek", "1320.875", "absolute+exact"]])
+        XCTAssertEqual(commands, Array(repeating: ["seek", "1320.875", "absolute+exact"], count: 3))
         XCTAssertEqual(states.last, .buffering)
         session.handle("paused-for-cache", false)
         XCTAssertEqual(states.last, .playing)
@@ -54,6 +54,74 @@ final class EmbeddedBufferRecoveryTests: XCTestCase {
         XCTAssertEqual(sourceRequests, 1)
         XCTAssertEqual(WatchHistory.shared.entry(itemID: "buffer-fixture", season: nil, episode: nil)?.positionSeconds, 1320.875)
         session.stop()
+    }
+
+    func testQuietTransportOffersChoicesAtTenAndRetriesAfterTwelveTwentyAndThirtySeconds() {
+        var monitor = EmbeddedBufferRecovery()
+        var retries: [Int] = []
+        var choices: [Int] = []
+        var lastSample = -TimeInterval.infinity
+        for t in 0...180 {
+            guard Double(t) - lastSample >= monitor.sampleInterval else { continue }
+            lastSample = Double(t)
+            if monitor.sample(now: Double(t), position: 100, seeking: false, health: health()) {
+                retries.append(t)
+                XCTAssertEqual(monitor.status, .retrying)
+            }
+            if t == 9 { XCTAssertEqual(monitor.status, .waiting) }
+            if monitor.status == .choices { choices.append(t) }
+        }
+        XCTAssertEqual(retries, [12, 32, 62])
+        XCTAssertEqual(choices.first, 10)
+        XCTAssertTrue([22, 42, 72].allSatisfy(choices.contains))
+    }
+
+    func testCleanPlaybackHeartbeatExcludesPausedTimeBetweenStalls() {
+        for duration in [59, 60] {
+            var monitor = EmbeddedBufferRecovery()
+            for t in 0...62 {
+                monitor.observePlayback(clean: false, at: Double(t))
+                _ = monitor.sample(now: Double(t), position: 100, seeking: false, health: health())
+            }
+            monitor.reset()
+            monitor.observePlayback(clean: true, at: 63)
+            monitor.observePlayback(clean: false, at: 110)
+            monitor.observePlayback(clean: true, at: 160)
+            let stalled = Double(160 + duration)
+            monitor.observePlayback(clean: false, at: stalled)
+            for t in 0...12 {
+                let retry = monitor.sample(now: stalled + Double(t), position: 206, seeking: false, health: health())
+                XCTAssertEqual(retry, duration == 60 && t == 12)
+            }
+        }
+    }
+
+    func testResetsAndSeekJumpsDoNotRefillTheLadder() {
+        var monitor = EmbeddedBufferRecovery()
+        for t in 0...62 {
+            _ = monitor.sample(now: Double(t), position: 100, seeking: false, health: health())
+        }
+        monitor.reset()
+        monitor.observePlayback(clean: false, at: 63)
+        monitor.reset()
+        for t in 180...300 {
+            XCTAssertFalse(monitor.sample(now: Double(t), position: 800, seeking: false, health: health()))
+        }
+    }
+
+    func testManualRetryOwnsTheNextWindowAndHealthyTrafficInterruptsIt() {
+        var monitor = EmbeddedBufferRecovery()
+        for t in 0...10 {
+            XCTAssertFalse(monitor.sample(now: Double(t), position: 100, seeking: false, health: health()))
+        }
+        XCTAssertTrue(monitor.requestRetry(now: 10))
+        XCTAssertFalse(monitor.requestRetry(now: 10))
+        for t in 11..<50 {
+            let reading = t == 29
+            XCTAssertFalse(monitor.sample(now: Double(t), position: 100, seeking: false,
+                health: health(fields: ["origin_conns": reading ? 1 : 0])))
+        }
+        XCTAssertTrue(monitor.sample(now: 50, position: 100, seeking: false, health: health()))
     }
 
     func testPauseExplicitSeekAndProgressNeverTriggerRecovery() {

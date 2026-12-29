@@ -8,7 +8,15 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+struct SeekDestination {
+    generation: u64,
+    sent: Instant,
+    amount: f64,
+    percent: bool,
+}
 
 struct Packet {
     generation: u64,
@@ -32,6 +40,15 @@ impl Packet {
     fn absolute_seek(&self) -> bool {
         self.command[0] == "seek" && self.command[2].as_str().is_some_and(|mode|
             mode.split('+').any(|flag| matches!(flag, "absolute" | "absolute-percent")))
+    }
+
+    fn destination(&self) -> Option<SeekDestination> {
+        if !self.absolute_seek() { return None; }
+        let amount = self.command[1].as_f64()
+            .or_else(|| self.command[1].as_str()?.parse().ok())?;
+        let percent = self.command[2].as_str()?.split('+').any(|flag| flag == "absolute-percent");
+        (amount.is_finite() && amount >= 0.0 && (!percent || amount <= 100.0))
+            .then(|| SeekDestination { generation: self.generation, sent: Instant::now(), amount, percent })
     }
 
     fn superseded(&self, current: u64, pending: &crate::daemon::Jobs<Packet>) -> bool {
@@ -88,6 +105,9 @@ struct PlaybackEvents {
     seeking: bool,
     playing: bool,
     seek_serial: u64,
+    // mpv's seek event has no target on most builds. Record only commands
+    // actually written after coalescing, with the same playlist generation.
+    destination: Arc<Mutex<Option<SeekDestination>>>,
 }
 
 impl PlaybackEvents {
@@ -96,10 +116,20 @@ impl PlaybackEvents {
     /// which began after the seek. Startup's automatic resume is excluded.
     fn dispatch(&mut self, value: Value, current: u64) -> Option<Message> {
         let previous = self.seek_serial;
+        let explicit = value["target_s"].as_f64();
         let routed = self.route(value, current);
         if self.seek_serial == previous { return routed; }
-        Some(Message::PlayerLoad(current, json!({"event": "seek",
-            "seek_serial": self.seek_serial, "fence": crate::origin::new_seek_fence()})))
+        let mut event = json!({"event": "seek", "seek_serial": self.seek_serial,
+            "fence": crate::origin::new_seek_fence()});
+        let pending = self.destination.lock().expect("mpv destination").take();
+        if let Some(seconds) = explicit {
+            event["target_s"] = json!(seconds);
+        } else if let Some(target) = pending.filter(|d| d.generation == current
+            && d.sent.elapsed() < Duration::from_secs(5)) {
+            let key = if target.percent { "target_percent" } else { "target_s" };
+            event[key] = json!(target.amount);
+        }
+        Some(Message::PlayerLoad(current, event))
     }
 
     fn route(&mut self, value: Value, current: u64) -> Option<Message> {
@@ -191,10 +221,12 @@ impl Player {
             let Ok(copy) = stream.try_clone() else { return };
             *connected.lock().expect("mpv connection") = Some(copy);
             let current = generation.clone();
+            let destination = Arc::new(Mutex::new(None));
+            let reader_destination = destination.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(reader);
                 let mut scratch = Vec::new();
-                let mut playback = PlaybackEvents::default();
+                let mut playback = PlaybackEvents { destination: reader_destination, ..Default::default() };
                 while let Ok(Some(value)) = read_mpv(&mut reader, &mut scratch) {
                     if let Some(message) = playback.dispatch(value, current.load(Ordering::Acquire)) {
                         // A saturated control loop already has fresher work.
@@ -213,6 +245,9 @@ impl Player {
             while let Some(packet) = commands.next() {
                 if packet.encode(&mut out).is_err() { return; }
                 if packet.superseded(generation.load(Ordering::Acquire), &commands) { continue; }
+                if packet.command[0] == "seek" || packet.command[0] == "stop" || packet.window.is_some() {
+                    *destination.lock().expect("mpv destination") = packet.destination();
+                }
                 if stream.write_all(&out).is_err() { return; }
             }
         });
@@ -282,6 +317,25 @@ mod tests {
         assert!(!third.superseded(0, &jobs));
         writer.send(json!(["stop"]), None).unwrap();
         assert!(third.superseded(writer.generation.load(Ordering::Acquire), &jobs));
+    }
+
+    #[test]
+    fn only_a_sent_absolute_destination_is_attached_to_the_matching_seek() {
+        let mut events = PlaybackEvents { generation: 3, playing: true, ..Default::default() };
+        let packet = |generation, value, mode| Packet {
+            generation, window: None, command: json!(["seek", value, mode]),
+        };
+        let seek = json!({"event": "seek"});
+        for (generation, mode, key) in [
+            (3, "absolute+exact", Some("target_s")), (3, "absolute-percent", Some("target_percent")),
+            (3, "relative", None), (2, "absolute", None),
+        ] {
+            *events.destination.lock().unwrap() = packet(generation, 45.25, mode).destination();
+            let Some(Message::PlayerLoad(3, value)) = events.dispatch(seek.clone(), 3) else { panic!() };
+            if let Some(key) = key { assert_eq!(value[key], 45.25); }
+            else { assert!(value["target_s"].is_null() && value["target_percent"].is_null()); }
+            assert!(events.destination.lock().unwrap().is_none());
+        }
     }
 
     #[test]

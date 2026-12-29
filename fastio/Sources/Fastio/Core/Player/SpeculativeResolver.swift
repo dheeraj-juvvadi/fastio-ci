@@ -6,7 +6,8 @@ import Foundation
 actor SpeculativeResolver {
     static let shared = SpeculativeResolver(warmResolvedLinks: true)
 
-    private static let perTitleInterval: TimeInterval = 2 * 60 * 60 + 15 * 60
+    private static let fileWindow: TimeInterval = 2 * 60 * 60 + 15 * 60
+    private static let rowsPerTitle = 3
     private static let globalWindow: TimeInterval = 60
     private static let globalLimit = 6
 
@@ -32,16 +33,28 @@ actor SpeculativeResolver {
         let playbackKey: String?
     }
 
+    /// Two pack aliases may refer to the same provider file. An unresolved
+    /// row already has an account, hash, episode and index in its cache key.
+    private enum File: Hashable {
+        case selection(String)
+        case known(KnownFile)
+    }
+
     private var inFlight: [String: Flight] = [:]
     private var knownFiles: [KnownFile: String] = [:]
-    private var lastMint: [String: Date] = [:]
+    private var prepared: [File: (title: String, date: Date)] = [:]
+    private var retryAt: [File: Date] = [:]
     private var recentMints: [Date] = []
+    private var reservedDownloads = 0
     private let linkCache: DebridLinkCache
     private let warmResolvedLinks: Bool
+    private let clock: @Sendable () -> Date
 
-    init(linkCache: DebridLinkCache = .shared, warmResolvedLinks: Bool = false) {
+    init(linkCache: DebridLinkCache = .shared, warmResolvedLinks: Bool = false,
+         clock: @escaping @Sendable () -> Date = { Date() }) {
         self.linkCache = linkCache
         self.warmResolvedLinks = warmResolvedLinks
+        self.clock = clock
     }
 
     func prepare(
@@ -150,27 +163,50 @@ actor SpeculativeResolver {
     private func clear(_ key: String, id: UUID) {
         guard let flight = inFlight[key], flight.id == id else { return }
         inFlight[key] = nil
-        if flight.reserved && !flight.mutated { lastMint[flight.title] = nil }
     }
 
-    private func reserveTitle(_ titleKey: String) -> Bool {
-        let now = Date()
-        lastMint = Self.pruned(lastMint, now: now, olderThan: Self.perTitleInterval)
-        guard lastMint[titleKey] == nil else { return false }
-        lastMint[titleKey] = now
-        return true
+    /// Count both successful rows and reservations. Cancelling a read-only
+    /// flight automatically releases its row when it leaves inFlight.
+    private func canPrepare(_ file: File, title: String, refresh: Bool = false) -> Bool {
+        let now = clock()
+        guard hasSlot(at: now) else { return false }
+        prepared = prepared.filter { now.timeIntervalSince($0.value.date) < Self.fileWindow }
+        retryAt = Self.pruned(retryAt, now: now, olderThan: Self.fileWindow)
+        guard now >= (retryAt[file] ?? .distantPast) else { return false }
+        if prepared[file] != nil { return refresh }
+        let saved = prepared.values.lazy.filter { $0.title == title }.count
+        let reserved = inFlight.values.lazy.filter { $0.reserved && $0.title == title }.count
+        return saved + reserved < Self.rowsPerTitle
     }
 
-    static func pruned(_ entries: [String: Date], now: Date, olderThan interval: TimeInterval) -> [String: Date] {
+    private func succeeded(_ file: File, key: String, title: String) {
+        inFlight[key]?.reserved = false
+        prepared[file] = (title, clock())
+        retryAt[file] = nil
+    }
+
+    private func failed(_ file: File, error: Error) {
+        guard !Task.isCancelled, !(error is CancellationError) else { return }
+        retryAt[file] = clock().addingTimeInterval(retryAt[file] == nil ? 30 : 120)
+    }
+
+    static func pruned<Key: Hashable>(_ entries: [Key: Date], now: Date, olderThan interval: TimeInterval) -> [Key: Date] {
         entries.filter { now.timeIntervalSince($0.value) < interval }
     }
 
+    private func hasSlot(at now: Date, needed: Int = 1) -> Bool {
+        let cutoff = now.addingTimeInterval(-Self.globalWindow)
+        recentMints.removeAll { $0 <= cutoff }
+        return recentMints.count + reservedDownloads + needed <= Self.globalLimit
+    }
+
     /// Both createtorrent and requestdl consume one of the six slots.
-    private func consumeSlot() -> Bool {
-        let cutoff = Date().addingTimeInterval(-Self.globalWindow)
-        recentMints.removeAll { $0 < cutoff }
-        guard recentMints.count < Self.globalLimit else { return false }
-        recentMints.append(Date())
+    /// Avoid creating a torrent when its link could not be requested.
+    private func consumeSlot(reserveDownload: Bool = false) -> Bool {
+        let now = clock()
+        guard hasSlot(at: now, needed: reserveDownload ? 2 : 1) else { return false }
+        if reserveDownload { reservedDownloads += 1 }
+        recentMints.append(now)
         return true
     }
 
@@ -200,10 +236,11 @@ actor SpeculativeResolver {
         if cached?.playbackKey != nil && cached?.playbackKey != playbackKey { cached = nil }
         guard !Task.isCancelled, inFlight[key]?.id == id else { return nil }
         let entry: DebridLinkEntry
-        if let cached, Date().timeIntervalSince(cached.mintedAt) < DebridLinkCache.linkLifetime {
+        if let cached, clock().timeIntervalSince(cached.mintedAt) < DebridLinkCache.linkLifetime {
             entry = cached
         } else {
-            guard reserveTitle(flight.title) else { return nil }
+            let row = File.selection(key)
+            guard canPrepare(row, title: flight.title) else { return nil }
             inFlight[key]?.reserved = true
             do {
                 var torrentID = cached?.torrentID
@@ -212,7 +249,10 @@ actor SpeculativeResolver {
                 if torrentID == nil {
                     let cachedHashes = try await provider.checkCached(hashes: [hash])
                     guard !Task.isCancelled, inFlight[key]?.id == id,
-                          cachedHashes[hash] == true, consumeSlot() else { return nil }
+                          cachedHashes[hash] == true, consumeSlot(reserveDownload: true) else { return nil }
+                    // Release on any failure, or just before the synchronous
+                    // requestdl admission below. Other flights cannot take it.
+                    defer { reservedDownloads -= 1 }
                     inFlight[key]?.mutated = true
                     let encoded = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? title
                     var torrent = try await provider.addMagnet(
@@ -220,7 +260,9 @@ actor SpeculativeResolver {
                     if torrent.files.isEmpty, let fetched = try await provider.torrent(torrentID: torrent.id) {
                         torrent = fetched
                     }
-                    guard !torrent.id.isEmpty, let file = await selection.pick(in: torrent.files) else { return nil }
+                    guard !torrent.id.isEmpty, let file = await selection.pick(in: torrent.files) else {
+                        throw DebridError.emptyResponse
+                    }
                     torrentID = torrent.id
                     fileID = file.id
                     fileSize = file.sizeBytes
@@ -229,15 +271,11 @@ actor SpeculativeResolver {
                 inFlight[key]?.mutated = true
                 let url = try await provider.requestDownloadURL(torrentID: torrentID, fileID: fileID)
                 entry = DebridLinkEntry(torrentID: torrentID, fileID: fileID, url: url.absoluteString,
-                                        mintedAt: Date(), playbackKey: playbackKey, sizeBytes: fileSize)
+                                        mintedAt: clock(), playbackKey: playbackKey, sizeBytes: fileSize)
+                succeeded(row, key: key, title: flight.title)
                 await linkCache.store(entry, for: key)
             } catch {
-                // Cancellation releases an unspent reservation. A provider
-                // error keeps the title gate even when checkCached failed
-                // before mutation, so pointer churn cannot retry it.
-                if !Task.isCancelled, !(error is CancellationError), inFlight[key]?.id == id {
-                    inFlight[key]?.reserved = false
-                }
+                if inFlight[key]?.id == id { failed(row, error: error) }
                 return nil
             }
         }
@@ -278,11 +316,8 @@ actor SpeculativeResolver {
             return entry
         }
         let titleKey = (account ?? "") + "/" + budgetKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard refresh || reserveTitle(titleKey) else { return nil }
-        guard consumeSlot() else {
-            if !refresh { lastMint[titleKey] = nil }
-            return nil
-        }
+        let row = File.known(file)
+        guard canPrepare(row, title: titleKey, refresh: refresh), consumeSlot() else { return nil }
         let id = UUID()
         let task = Task { [linkCache] () -> DebridLinkEntry? in
             defer {
@@ -298,13 +333,18 @@ actor SpeculativeResolver {
                     url = try await provider.requestDownloadURL(torrentID: torrentID, fileID: fileID)
                 }
                 let entry = DebridLinkEntry(torrentID: torrentID, fileID: fileID, url: url.absoluteString,
-                                            mintedAt: Date(), playbackKey: playbackKey, sizeBytes: sizeBytes)
+                                            mintedAt: clock(), playbackKey: playbackKey, sizeBytes: sizeBytes)
+                succeeded(row, key: key, title: titleKey)
                 await linkCache.storeRenewed(entry, for: key)
                 return entry
-            } catch { return nil }
+            } catch {
+                failed(row, error: error)
+                return nil
+            }
         }
         knownFiles[file] = key
-        inFlight[key] = Flight(id: id, title: titleKey, task: task, mutated: true, hover: false, refreshing: refresh)
+        inFlight[key] = Flight(id: id, title: titleKey, task: task, reserved: prepared[row] == nil,
+                               mutated: true, hover: false, refreshing: refresh)
         return await task.value
     }
 }
