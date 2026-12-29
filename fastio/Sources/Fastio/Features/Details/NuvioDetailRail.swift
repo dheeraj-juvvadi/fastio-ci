@@ -67,7 +67,7 @@ extension EnvironmentValues {
 /// Keep the changing viewport local to the scrollbar. The rest of the shelf
 /// reads only edge crossings, with no per-frame list reconstruction.
 @MainActor @Observable
-private final class NuvioRailPosition {
+fileprivate final class NuvioRailPosition {
     var leading = false
     var trailing = false
     @ObservationIgnored var viewport: CGFloat = 0

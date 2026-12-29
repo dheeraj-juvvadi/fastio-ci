@@ -34,7 +34,7 @@ struct NuvioHeroFullscreenAction: View {
     let scale: CGFloat
     @State private var owner = Owner()
 
-    @MainActor @Observable private final class Owner {
+    @MainActor @Observable fileprivate final class Owner {
         @ObservationIgnored weak var window: NSWindow?
         var fullScreen = false
     }

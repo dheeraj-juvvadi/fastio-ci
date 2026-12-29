@@ -132,13 +132,15 @@ struct NuvioShelfDrag {
     /// shorten duration when the remaining document is closer than the coast.
     static func coast(velocity: CGFloat, scale: CGFloat, room: CGFloat) -> (distance: CGFloat, duration: Double)? {
         guard velocity.isFinite, velocity != 0, room > 0, scale > 0 else { return nil }
-        let speed = abs(velocity)
-        let friction = 0.015 * 9.80665 * 39.37 * 160 * 0.84 * scale
-        let exponent = 1 / (log(0.78) / log(0.9) - 1)
-        let seconds = pow(0.35 * speed / friction, exponent)
-        let length = min(room, seconds * 0.35 * speed)
+        let scaledSpeed: Double = 0.35 * Double(abs(velocity))
+        let friction: Double = 0.015 * 9.80665 * 39.37 * 160 * 0.84 * Double(scale)
+        let exponent: Double = 1 / (log(0.78) / log(0.9) - 1)
+        let seconds: Double = pow(scaledSpeed / friction, exponent)
+        let length: Double = min(Double(room), seconds * scaledSpeed)
         guard length.isFinite, length >= 0.5 else { return nil }
-        return (velocity < 0 ? -length : length, Double(length / (0.35 * speed)))
+        let distance: CGFloat = CGFloat(velocity < 0 ? -length : length)
+        let duration: Double = length / scaledSpeed
+        return (distance: distance, duration: duration)
     }
 }
 
