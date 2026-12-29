@@ -76,15 +76,17 @@ impl AssistProbe {
         if elapsed < 500 {
             return AssistLink::Unknown;
         }
-        self.mark = current;
-        self.independent = None;
         let main = primary - first;
         let extra = helper - second;
-        // A stopped reader needs recovery, and a trickle is too noisy to
-        // establish contention. Require useful progress on both sockets.
+        // Keep the baseline until both sockets have supplied a useful
+        // sample. At 80 kB/s a half-second tick only has 40 kB. Resetting
+        // here would permanently hide both contention and independence.
+        // The two-second expiry above still rejects gaps and stalls.
         if main < 64 * 1024 || extra < 64 * 1024 {
             return AssistLink::Unknown;
         }
+        self.mark = current;
+        self.independent = None;
         let rate = |bytes: u64| u128::from(bytes) * 1_000 / u128::from(elapsed);
         let main = rate(main);
         let extra = rate(extra);
@@ -130,6 +132,27 @@ pub(super) struct Drain {
 pub(super) struct Shortfall {
     pub(super) rate: f64,
     pub(super) tail_bytes: u64,
+}
+
+/// The first picture has no playback clock yet. Compare only payload
+/// from the same unparked 206. An unknown duration permits a conservative
+/// trickle test, never a bitrate inferred from a speculative file size.
+pub(super) fn opening_shortfall(
+    measured: f64,
+    recent: Option<u64>,
+    bitrate: Option<u64>,
+    setup_ms: u64,
+) -> Option<Shortfall> {
+    let threshold = bitrate.map_or(2_500_000.0, |bps| bps as f64 / 8.0 * 0.90);
+    if measured >= threshold || recent.is_some_and(|rate| rate as f64 >= threshold) {
+        return None;
+    }
+    // At 80 kB/s a normal 10 MiB stride strands the first useful helper
+    // byte for over two minutes. Keep just setup plus a concurrent sample
+    // on the old socket, with room for an in-flight read.
+    let overlap_ms = setup_ms.clamp(500, 2_500) + 2_000;
+    let tail_bytes = ((measured * overlap_ms as f64 / 1_000.0) as u64).max(128 * 1024);
+    Some(Shortfall { rate: measured, tail_bytes })
 }
 
 impl Shortfall {
@@ -639,6 +662,43 @@ fn playback_lead(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_trickle_leaves_a_short_tail_and_healthy_supply_stays_silent() {
+        let movie = Some(73_700_000);
+        let slow = opening_shortfall(80_000.0, Some(80_000), movie, 1_000).unwrap();
+        assert_eq!(slow.tail_bytes, 240_000);
+        assert!(opening_shortfall(80_000.0, None, None, 1_000).is_some());
+        assert!(opening_shortfall(2_500_000.0, None, None, 1_000).is_none());
+        assert!(opening_shortfall(11_055_000.0, None, movie, 1_000).is_none());
+        assert!(opening_shortfall(80_000.0, Some(11_055_000), movie, 1_000).is_none());
+        assert!(opening_shortfall(500_000.0, None, Some(3_000_000), 1_000).is_none());
+    }
+
+    #[test]
+    fn a_slow_pair_must_still_prove_independence_or_contention() {
+        for (main, helper, expected) in [
+            (80_000, 3_000_000, AssistLink::Independent),
+            (40_000, 40_000, AssistLink::Shared),
+            (0, 3_000_000, AssistLink::Unknown),
+        ] {
+            let mut probe = AssistProbe::new(80_000, 73_700_000 / 8);
+            let split = 500_000;
+            let sample = |probe: &mut AssistProbe, ms| {
+                probe.payload(ms, main * ms / 1_000, split, split + 1 + helper * ms / 1_000)
+            };
+            assert_eq!(sample(&mut probe, 0), AssistLink::Unknown);
+            assert_eq!(sample(&mut probe, 500), AssistLink::Unknown);
+            assert_eq!(probe.pair_rate(500), None);
+            let mut result = AssistLink::Unknown;
+            for ms in [1_000, 1_500, 2_000] {
+                result = sample(&mut probe, ms);
+                if result != AssistLink::Unknown { break; }
+            }
+            assert_eq!(result, expected);
+            assert_eq!(probe.pair_rate(2_000).is_some(), expected == AssistLink::Independent);
+        }
+    }
 
     #[test]
     fn the_link_clock_starts_at_payload_and_only_flat_aggregate_is_shared() {

@@ -44,6 +44,7 @@ struct LinkRenewalPolicy: Sendable, Equatable {
     /// Same threshold as nvp's `link::REFRESH_AGE` and DebridLinkCache reuse.
     static let renewAge: TimeInterval = 2 * 3600 + 15 * 60
     static let minGap: TimeInterval = 45
+    static let fastDegradedGap: TimeInterval = 10
     static let maxBackoff: TimeInterval = 300
     /// Two measured switches in a burst, then one back per clean ten minutes.
     static let maxHostSwitches = 2
@@ -53,6 +54,7 @@ struct LinkRenewalPolicy: Sendable, Equatable {
     private(set) var failures = 0
     private(set) var blockedUntil = Date.distantPast
     private(set) var hostSwitches = 0
+    private(set) var fastDegradedUsed = false
     private var lastFailure: Date?
     private var attempted: LinkRenewalReason?
     private var urgentFailures = 0
@@ -80,22 +82,50 @@ struct LinkRenewalPolicy: Sendable, Equatable {
         return !reason.avoidsCurrentHost || hostSwitches < Self.maxHostSwitches
     }
 
+    /// Only a new severe measurement can take this path. Never bypass a
+    /// provider deadline, failed-attempt backoff, or the overall switch cap.
+    func allowsFastDegraded(now: Date) -> Bool {
+        guard !fastDegradedUsed, hostSwitches < Self.maxHostSwitches,
+              now >= blockedUntil else { return false }
+        let delay = failures == 0 ? Self.fastDegradedGap : gap
+        return lastAttempt.map { now.timeIntervalSince($0) >= delay } ?? true
+    }
+
+    mutating func block(now: Date, for seconds: TimeInterval) {
+        guard seconds.isFinite, seconds > 0 else { return }
+        blockedUntil = max(blockedUntil, now.addingTimeInterval(seconds))
+        cleanSince = nil
+    }
+
+    /// File-specific retry history can be discarded on an upgrade, but
+    /// changing the file must not buy another fast attempt or lift a 429.
+    mutating func changedFile() {
+        let until = blockedUntil, used = fastDegradedUsed
+        self = Self()
+        blockedUntil = until
+        fastDegradedUsed = used
+    }
+
     /// Uptime excludes time the Mac spends asleep. Pause, seek, buffering,
     /// and another unhealthy observation interrupt the clean interval.
     mutating func observePlayback(clean: Bool, at uptime: TimeInterval) {
-        guard clean, hostSwitches > 0 else { cleanSince = nil; return }
+        guard clean, hostSwitches > 0 || fastDegradedUsed else { cleanSince = nil; return }
         guard let cleanSince, uptime >= cleanSince else { self.cleanSince = uptime; return }
         if uptime - cleanSince >= Self.switchRecoveryInterval {
-            hostSwitches -= 1
+            hostSwitches = max(0, hostSwitches - 1)
+            fastDegradedUsed = false
             self.cleanSince = hostSwitches == 0 ? nil : uptime
         }
     }
 
-    mutating func began(_ reason: LinkRenewalReason, now: Date) {
+    mutating func began(_ reason: LinkRenewalReason, now: Date, fastDegraded: Bool = false) {
         lastAttempt = now
         attempted = reason
         if reason != .expiring { cleanSince = nil }
         if reason.avoidsCurrentHost { hostSwitches += 1 }
+        // Charge an attempt even if the answer is the old host or the
+        // provider refuses it. An error must never buy a second fast mint.
+        if reason == .degraded && fastDegraded { fastDegradedUsed = true }
     }
 
     mutating func succeeded() {
@@ -118,9 +148,43 @@ struct LinkRenewalPolicy: Sendable, Equatable {
         attempted = nil
         lastFailure = now
         failures = min(failures + 1, 8)
-        if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
-            blockedUntil = max(blockedUntil, now.addingTimeInterval(min(retryAfter, 3600)))
+        if let retryAfter { block(now: now, for: retryAfter) }
+    }
+}
+
+/// The passive meter reports the interval *ending* at each sample. Two
+/// consecutive 5 s intervals below 45% therefore represent ten slow seconds.
+/// A short response is distinct from a seek cancellation or a 4xx/5xx.
+struct SevereEdgeDetector {
+    private static let dropWindow: TimeInterval = 30
+    private var previous: (at: TimeInterval, early: Int64?)?
+    private var activeSince: TimeInterval = 0
+    private var slowSince: TimeInterval?
+    private var drops: [TimeInterval] = []
+
+    var impaired: Bool { slowSince != nil || !drops.isEmpty }
+
+    mutating func observe(mbps: Double?, bitrateMbps: Double?, endedEarly: Int64?, now: TimeInterval) -> Bool {
+        defer { previous = (now, endedEarly) }
+        guard let last = previous, now > last.at, now - last.at <= Self.dropWindow,
+              (endedEarly ?? 0) >= (last.early ?? 0) else {
+            activeSince = now
+            slowSince = nil
+            drops.removeAll()
+            return false
         }
+        if let mbps, let bitrateMbps, bitrateMbps > 0, mbps < 0.45 * bitrateMbps {
+            slowSince = slowSince ?? last.at
+        } else {
+            slowSince = nil
+        }
+        drops.removeAll { now - $0 > Self.dropWindow }
+        if let endedEarly, let baseline = last.early, endedEarly > baseline {
+            if endedEarly - baseline >= 2 { drops = [now, now] }
+            else { drops = [drops.last, now].compactMap { $0 } }
+        }
+        guard now - activeSince >= LinkRenewalPolicy.fastDegradedGap else { return false }
+        return drops.count >= 2 || slowSince.map { now - $0 >= LinkRenewalPolicy.fastDegradedGap } == true
     }
 }
 
@@ -192,6 +256,22 @@ struct LinkRenewalEnvironment {
     var now: @Sendable () -> Date = { Date() }
     var uptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+    /// New daemons report interrupted bodies and 429 counters in the same
+    /// stats reply. Existing health-only environments remain usable.
+    var linkSample: (@Sendable () async -> NvpLinkSample?)? = nil
+    var cooldown: @Sendable (URL) async -> TimeInterval = { _ in 0 }
+
+    /// Downloads can observe a CDN 429 independently of nvp. Consult their
+    /// shared host deadline as well as Swift's API and media rate limiter.
+    private static func sharedCooldown(for media: URL) async -> TimeInterval {
+        let api = await RateLimiter.shared.blockedFor(host: TorBoxClient.defaultBaseURL.host ?? "api.torbox.app")
+        guard let host = CDNRegion.normalized(media.host) else { return api }
+        let cdn = await RateLimiter.shared.blockedFor(host: host)
+        let transfers = MediaCooldown.hostKey(media).map {
+            MediaCooldown.remaining(in: MediaConnectionSlot.sharedDirectory, key: $0)
+        } ?? 0
+        return max(api, cdn, transfers)
+    }
 
     /// Production wiring: TorBox for the mint (forced, so a cached answer on a
     /// dying host is never reused), nvp for the swap, DebridLinkCache to remember.
@@ -204,6 +284,7 @@ struct LinkRenewalEnvironment {
                 let key = await MainActor.run { Settings.shared.debrid.torboxAPIKey }
                 guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DebridError.torboxKeyRemoved }
                 if let account, DownloadItem.identity(for: key) != account { throw DebridError.torboxKeyRemoved }
+                try Task.checkCancellation()
                 return try await TorBoxClient(apiKey: key).requestDownloadURL(
                     torrentID: torrentID, fileID: fileID, failedHost: avoidHost, forceRefresh: true)
             },
@@ -221,7 +302,9 @@ struct LinkRenewalEnvironment {
                     playbackKey: target.playbackKey, sizeBytes: target.sizeBytes), for: resolveKey)
             },
             stats: { await NvpDaemonClient.shared.playbackStats().health },
-            events: { await NvpDaemonClient.shared.eventStream() })
+            events: { await NvpDaemonClient.shared.eventStream() },
+            linkSample: { await NvpDaemonClient.shared.linkSample() },
+            cooldown: { await sharedCooldown(for: $0) })
     }
 
     /// When the link in use was minted, or nil when nothing dates this exact
@@ -286,6 +369,9 @@ final class PlaybackLinkRenewer {
     private let measurements: CDNHostMeasurements
     private var meter = CDNThroughputMeter()
     private var detector = CDNDegradationDetector()
+    private var severe = SevereEdgeDetector()
+    private var last429: Int64?
+    private var lastCooldownUS: Int64?
     private var bitrateMbps: Double?
     private var task: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
@@ -324,12 +410,17 @@ final class PlaybackLinkRenewer {
                 }
             }
         }
-        let environment = environment
+        startClock()
+    }
+
+    /// Baseline the counters at first frame, not five seconds later.
+    private func startClock() {
+        clockTask?.cancel()
+        let sleep = environment.sleep
         clockTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await environment.sleep(Self.sampleInterval) } catch { return }
-                guard let self, !self.stopped else { return }
-                await self.tick()
+            while !Task.isCancelled, self?.stopped == false {
+                await self?.tick()
+                do { try await sleep(Self.sampleInterval) } catch { return }
             }
         }
     }
@@ -366,14 +457,16 @@ final class PlaybackLinkRenewer {
         policy.cancelAttempt()
         guard let newTarget, CDNRegion.isTorBoxMediaHost(newURL.host) else { stop(); return }
         if newTarget.torrentID != target.torrentID || newTarget.fileID != target.fileID {
-            policy = LinkRenewalPolicy()
+            policy.changedFile()
         }
         target = newTarget
         url = newURL
         mintedAt = newMintedAt
         pending = nil
-        meter.reset()
-        detector.clearWindows()
+        resetMeasurements()
+        bitrateMbps = nil
+        last429 = nil
+        lastCooldownUS = nil
     }
 
     // MARK: Inputs
@@ -383,13 +476,23 @@ final class PlaybackLinkRenewer {
         let wasPlaying = activity.playing
         activity = next
         observePlayback()
-        if !next.playing { meter.reset() }
-        if next.playing, !wasPlaying { evaluate() }
-        else if pending?.urgent == true { evaluate() }
+        if !next.playing {
+            resetMeasurements()
+            if pending == .degraded { pending = nil }
+        }
+        if next.playing, !wasPlaying {
+            if clockTask != nil { startClock() }
+            evaluate()
+        } else if pending?.urgent == true { evaluate() }
     }
 
     func handle(_ event: NvpDaemonEvent) {
         guard !stopped, !disabled, sameKey(event.key) else { return }
+        if let reason = event.reason?.lowercased(),
+           reason.contains("429") || reason.contains("throttl") || reason.contains("cooldown") {
+            blockForPressure(RateLimiter.torboxRateLimit)
+            return
+        }
         switch event.kind {
         case .linkExpiring:
             request(event.reason == "status" ? .expired : .expiring)
@@ -400,24 +503,73 @@ final class PlaybackLinkRenewer {
         }
     }
 
-    /// One daemon stats sample. Records passive throughput for the host in
-    /// use and runs the slow-server detector.
+    private func resetMeasurements() {
+        meter.reset()
+        detector.clearWindows()
+        severe = SevereEdgeDetector()
+    }
+
+    private func blockForPressure(_ seconds: TimeInterval) {
+        policy.block(now: environment.now(), for: seconds)
+        if pending == .degraded { pending = nil }
+        resetMeasurements()
+    }
+
+    /// Counters are cumulative. A 429 from a previous file is not an active
+    /// throttle. A new one without an advertised wait gets the TorBox default.
+    private func providerWait(_ health: NvpOriginHealth, counters: NvpLinkSample?) -> TimeInterval {
+        let wait = max(health.throttleSeconds ?? 0, health.budgetWaitSeconds ?? 0)
+        guard let counters else { return wait }
+        defer { last429 = counters.status429; lastCooldownUS = counters.cooldownWaitUS }
+        if let previous = last429, let count = counters.status429, count > previous,
+           (health.throttleSeconds ?? 0) <= 0 {
+            return max(wait, RateLimiter.torboxRateLimit)
+        }
+        if let previous = lastCooldownUS, let elapsed = counters.cooldownWaitUS, elapsed > previous {
+            return max(wait, Self.sampleInterval)
+        }
+        return wait
+    }
+
+    func observe(_ sample: NvpLinkSample, now: TimeInterval) {
+        observe(sample.health, counters: sample, now: now)
+    }
+
     func observe(_ health: NvpOriginHealth, now: TimeInterval) {
+        observe(health, counters: nil, now: now)
+    }
+
+    private func observe(_ health: NvpOriginHealth, counters: NvpLinkSample?, now: TimeInterval) {
         guard !stopped, !disabled, sameKey(health.key) else { return }
         let active = activity.playing && !renewing
+        let wait = providerWait(health, counters: counters)
+        if wait > 0 { blockForPressure(wait) }
+        let excused = !active || environment.now() < policy.blockedUntil || health.down
         let mbps = meter.observe(bytes: health.fetchedBytes, connections: health.connections,
                                  aheadSeconds: health.aheadSeconds, targetAheadSeconds: health.targetAheadSeconds,
-                                 at: now, active: active)
+                                 at: now, active: !excused)
         if let bitrate = health.bitrateBps, bitrate > 0 { bitrateMbps = bitrate / 1_000_000 }
         if let mbps { measurements.record(host: currentHost, mbps: mbps) }
         if active, let key = health.key, key.lowercased() == target.cacheKey.lowercased() {
             playbackSpeed?.observe(health, mbps: mbps, host: currentHost)
         }
-        let excused = !active || (health.budgetWaitSeconds ?? 0) > 0 || (health.throttleSeconds ?? 0) > 0 || health.down
-        if excused { policy.observePlayback(clean: false, at: now) }
-        if detector.observe(mbps: mbps, bitrateMbps: bitrateMbps, aheadSeconds: health.aheadSeconds,
-                            now: now, excused: excused) {
-            request(.degraded)
+        guard !excused else {
+            resetMeasurements()
+            policy.observePlayback(clean: false, at: now)
+            return
+        }
+        // Unknown pressure is never enough evidence to accelerate a mint.
+        // Legacy helpers can still use the ordinary three-window detector.
+        let confirmedClean = health.key != nil && health.budgetWaitSeconds == 0 && health.throttleSeconds == 0
+        if !confirmedClean { severe = SevereEdgeDetector() }
+        let failing = confirmedClean && severe.observe(mbps: mbps, bitrateMbps: bitrateMbps,
+                                                        endedEarly: counters?.endedEarly, now: now)
+        if severe.impaired { policy.observePlayback(clean: false, at: now) }
+        let ordinary = detector.observe(mbps: mbps, bitrateMbps: bitrateMbps, aheadSeconds: health.aheadSeconds,
+                                        now: now, excused: false)
+        let fast = failing && policy.allowsFastDegraded(now: environment.now())
+        if fast || ordinary {
+            request(.degraded, fastDegraded: fast)
         }
     }
 
@@ -426,7 +578,12 @@ final class PlaybackLinkRenewer {
         guard !stopped, !disabled else { return }
         if activity.playing, !renewing {
             let generation = generation
-            if let health = await environment.stats(), !stopped, generation == self.generation {
+            if let read = environment.linkSample {
+                let sample = await read()
+                guard !Task.isCancelled, !stopped, generation == self.generation else { return }
+                if let sample { observe(sample, now: environment.uptime()) }
+                else { resetMeasurements(); policy.observePlayback(clean: false, at: environment.uptime()) }
+            } else if let health = await environment.stats(), !Task.isCancelled, !stopped, generation == self.generation {
                 observe(health, now: environment.uptime())
             }
         }
@@ -448,22 +605,26 @@ final class PlaybackLinkRenewer {
         }
     }
 
-    private func request(_ reason: LinkRenewalReason) {
+    private func request(_ reason: LinkRenewalReason, fastDegraded: Bool = false) {
         if reason != .expiring {
             observePlayback()
             policy.observePlayback(clean: false, at: environment.uptime())
         }
-        if let pending, rank(pending) >= rank(reason) { evaluate(); return }
-        pending = reason
-        evaluate()
+        if pending.map({ rank($0) < rank(reason) }) ?? true { pending = reason }
+        evaluate(fastDegraded: fastDegraded)
     }
 
     private func observePlayback() {
         let clean = activity.playing && !activity.buffering && !renewing && pending == nil
+            && !severe.impaired && environment.now() >= policy.blockedUntil
         policy.observePlayback(clean: clean, at: environment.uptime())
     }
 
     func evaluate() {
+        evaluate(fastDegraded: false)
+    }
+
+    private func evaluate(fastDegraded: Bool) {
         guard !stopped, !disabled, task == nil else { return }
         observePlayback()
         if pending == nil, LinkRenewalPolicy.ageDue(mintedAt: mintedAt, now: environment.now()) { pending = .expiring }
@@ -476,7 +637,8 @@ final class PlaybackLinkRenewer {
             return
         }
         let now = environment.now()
-        guard policy.allows(reason, now: now) else {
+        let fast = fastDegraded && reason == .degraded && policy.allowsFastDegraded(now: now)
+        guard fast || policy.allows(reason, now: now) else {
             // Out of measured switches: drop the wish instead of retrying forever.
             if reason.avoidsCurrentHost, policy.hostSwitches >= LinkRenewalPolicy.maxHostSwitches {
                 pending = nil
@@ -487,7 +649,7 @@ final class PlaybackLinkRenewer {
         }
         guard sessionMatches() else { return }
         retryTask?.cancel(); retryTask = nil
-        policy.began(reason, now: now)
+        policy.began(reason, now: now, fastDegraded: fast)
         generation &+= 1
         let generation = generation
         let avoid = reason.avoidsCurrentHost ? currentHost : nil
@@ -516,7 +678,29 @@ final class PlaybackLinkRenewer {
         !stopped && !Task.isCancelled && generation == self.generation && sessionMatches()
     }
 
-    private func mintOnce(avoid: String?) async throws -> URL {
+    private func mintOnce(_ reason: LinkRenewalReason, avoid: String?, generation: Int) async throws -> URL {
+        // A throttle can arrive after the measurement, or while a prior
+        // answer was in flight. Recheck locally before every provider call.
+        let blocked = await environment.cooldown(url)
+        guard current(generation) else { throw CancellationError() }
+        if blocked > 0 { throw DebridError.rateLimited(retryAfter: blocked) }
+        if let read = environment.linkSample {
+            guard let sample = await read(), let key = sample.health.key, sameKey(key) else {
+                throw DebridError.emptyResponse
+            }
+            guard current(generation) else { throw CancellationError() }
+            let wait = providerWait(sample.health, counters: sample)
+            if wait > 0 { throw DebridError.rateLimited(retryAfter: wait) }
+            if reason == .degraded,
+               sample.health.down || (policy.fastDegradedUsed &&
+                (sample.health.budgetWaitSeconds == nil || sample.health.throttleSeconds == nil)) {
+                throw DebridError.emptyResponse
+            }
+        }
+        guard current(generation), environment.now() >= policy.blockedUntil,
+              reason.urgent ? activity.ready && !activity.paused : activity.playing else {
+            throw CancellationError()
+        }
         mints += 1
         let fresh = try await environment.mint(target.torrentID, target.fileID, avoid)
         guard fresh.scheme == "https" || fresh.scheme == "http", CDNRegion.isTorBoxMediaHost(fresh.host) else {
@@ -543,15 +727,25 @@ final class PlaybackLinkRenewer {
             // moment TorBox can have minted it. Dating it from the install would
             // make the next renewal late by the mint and swap time.
             var requestedAt = environment.now()
-            var fresh = try await mintOnce(avoid: avoid)
+            var fresh = try await mintOnce(reason, avoid: avoid, generation: generation)
             guard current(generation) else { return }
             let host = CDNRegion.normalized(fresh.host)
             let measuredOK = CDNHostChoice.accept(fresh: host, current: currentHost,
                                                   bitrateMbps: bitrateMbps, measurements: measurements)
+            if reason == .degraded, host == avoid {
+                // The provider decides placement. Never chase the same edge
+                // with another requestdl when playback is merely degraded.
+                finish(.sameServer(reason), ok: false)
+                return
+            }
+            if reason == .degraded, !measuredOK {
+                finish(.refused(reason), ok: false)
+                return
+            }
             if (avoid != nil && host == avoid) || !measuredOK {
                 // One more mint, steering away from the server just judged.
                 requestedAt = environment.now()
-                fresh = try await mintOnce(avoid: host)
+                fresh = try await mintOnce(reason, avoid: host, generation: generation)
                 guard current(generation) else { return }
             }
             if let avoid, CDNRegion.normalized(fresh.host) == avoid {
@@ -567,8 +761,7 @@ final class PlaybackLinkRenewer {
             url = fresh
             mintedAt = requestedAt
             renewals += 1
-            meter.reset()
-            detector.clearWindows()
+            resetMeasurements()
             finish(.renewed(reason), ok: true)
             onRenewed?(fresh)
             let target = target, minted = mintedAt
@@ -577,7 +770,9 @@ final class PlaybackLinkRenewer {
             return
         } catch DebridError.rateLimited(let wait) {
             guard generation == self.generation else { return }
-            policy.failed(now: environment.now(), retryAfter: wait)
+            let delay = wait.isFinite && wait > 0 ? wait : RateLimiter.torboxRateLimit
+            blockForPressure(delay)
+            policy.failed(now: environment.now())
             lastOutcome = .failed(reason)
         } catch DebridError.torboxKeyRemoved {
             guard generation == self.generation else { return }

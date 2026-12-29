@@ -414,6 +414,218 @@ final class PlaybackLinkRenewalTests: XCTestCase {
 
     // MARK: Measured server switches
 
+    private func sample(_ seconds: Int, mbps: Int = 8, early: Int = 0, limited: Int = 0,
+                        throttle: Double = 0, budget: Double = 0, cooldownUS: Int = 0) -> NvpLinkSample {
+        NvpLinkSample(["key": "HASH/1/100", "origin_conns": 2, "origin_waits_observed": true,
+                       "origin_throttle_remaining_s": throttle, "origin_budget_wait_remaining_s": budget,
+                       "origin_cooldown_wait_us": cooldownUS, "status_429": limited, "ended_early": early,
+                       "bytes_fetched": seconds * mbps * 125_000, "bitrate_bps": 73_700_000,
+                       "ahead_s": max(0, 40 - seconds), "target_ahead_s": 120])
+    }
+
+    func testSevereEdgeCanSwitchTenSecondsAfterAnOrdinaryRenewal() async throws {
+        let clock = Clock(), daemon = FakeDaemon()
+        let torbox = FakeTorBox(answers: [.success(fresh), .success(other)], fallback: third)
+        let renewer = PlaybackLinkRenewer(target: target(clock), url: start,
+            mintedAt: clock.now.addingTimeInterval(-9_000), environment: environment(torbox, daemon, clock),
+            measurements: CDNHostMeasurements())
+        defer { renewer.stop() }
+        renewer.update(playing)
+        try await idle(renewer)
+        XCTAssertEqual(renewer.lastOutcome, .renewed(.expiring))
+        let began = clock.now
+        for second in [0, 5, 9, 10] {
+            clock.now = began.addingTimeInterval(Double(second))
+            clock.uptime = 1_000 + Double(second)
+            renewer.observe(sample(second), now: clock.uptime)
+            if second < 10 { XCTAssertFalse(renewer.renewing) }
+        }
+        try await idle(renewer)
+        let calls = await torbox.calls
+        XCTAssertEqual(calls.map(\.avoid), [nil, start.host])
+        XCTAssertEqual(renewer.lastOutcome, .renewed(.degraded))
+        XCTAssertEqual(renewer.policy.lastAttempt, began.addingTimeInterval(10))
+        XCTAssertTrue(renewer.policy.fastDegradedUsed)
+        XCTAssertFalse(renewer.policy.allows(.expiring, now: clock.now.addingTimeInterval(44)))
+    }
+
+    func testTwoNewShortBodiesTriggerEvenWhenThroughputIsHigh() async throws {
+        let clock = Clock(), daemon = FakeDaemon(), torbox = FakeTorBox(answers: [], fallback: other)
+        let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
+            environment: environment(torbox, daemon, clock), measurements: CDNHostMeasurements())
+        defer { renewer.stop() }
+        renewer.update(playing)
+        // Existing cumulative counts predate this playback and are a baseline.
+        for step in 0...2 {
+            if step > 0 { clock.now.addTimeInterval(5); clock.uptime += 5 }
+            renewer.observe(sample(step * 5, mbps: 95, early: 8 + step, limited: 3), now: clock.uptime)
+            if step < 2 { XCTAssertFalse(renewer.renewing) }
+        }
+        try await idle(renewer)
+        let calls = await torbox.calls
+        XCTAssertEqual(calls.map(\.avoid), [start.host])
+        let ops = await daemon.ops
+        XCTAssertEqual(ops, [.swap(other.absoluteString)])
+        XCTAssertEqual(renewer.lastOutcome, .renewed(.degraded))
+    }
+
+    func testPressureErasesBothFastSignalsAndBlocksEvenAnExpiryNotice() async throws {
+        for pressure in [sample(10, early: 2, limited: 1), sample(10, early: 2, throttle: 45),
+                         sample(10, early: 2, budget: 10), sample(10, early: 2, cooldownUS: 100)] {
+            let clock = Clock(), daemon = FakeDaemon(), torbox = FakeTorBox(answers: [], fallback: other)
+            let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
+                environment: environment(torbox, daemon, clock), measurements: CDNHostMeasurements())
+            defer { renewer.stop() }
+            renewer.update(playing)
+            renewer.observe(sample(0), now: clock.uptime)
+            clock.now.addTimeInterval(5); clock.uptime += 5
+            renewer.observe(sample(5, early: 1), now: clock.uptime)
+            clock.now.addTimeInterval(5); clock.uptime += 5
+            renewer.observe(pressure, now: clock.uptime)
+            XCTAssertNil(renewer.pending)
+            XCTAssertFalse(renewer.policy.fastDegradedUsed)
+            renewer.handle(.init(kind: .linkExpiring, name: "link_expiring", key: nil, at: nil, reason: "status"))
+            try await idle(renewer)
+            XCTAssertGreaterThan(renewer.policy.blockedUntil, clock.now)
+            XCTAssertEqual(renewer.mints, 0)
+            let calls = await torbox.calls
+            XCTAssertTrue(calls.isEmpty)
+        }
+    }
+
+    func testThrottleArrivingBetweenDetectionAndMintCancelsTheSwitch() async throws {
+        let clock = Clock(), daemon = FakeDaemon(), torbox = FakeTorBox(answers: [], fallback: other)
+        var env = environment(torbox, daemon, clock)
+        let pressure = sample(10, limited: 1, throttle: 310)
+        env.linkSample = { pressure }
+        let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
+            environment: env, measurements: CDNHostMeasurements())
+        defer { renewer.stop() }
+        renewer.update(playing)
+        for step in 0...2 {
+            if step > 0 { clock.now.addTimeInterval(5); clock.uptime += 5 }
+            renewer.observe(sample(step * 5), now: clock.uptime)
+        }
+        try await idle(renewer)
+        XCTAssertEqual(renewer.mints, 0)
+        XCTAssertEqual(renewer.policy.blockedUntil, clock.now.addingTimeInterval(310))
+        XCTAssertNil(renewer.pending)
+        let calls = await torbox.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testSharedProviderCooldownAndUpgradeCannotBypassTheGuard() async throws {
+        let clock = Clock(), daemon = FakeDaemon(), torbox = FakeTorBox(answers: [], fallback: other)
+        var env = environment(torbox, daemon, clock)
+        let initialHost = start.host
+        env.cooldown = { url in
+            XCTAssertEqual(url.host, initialHost)
+            return 7200
+        }
+        let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
+            environment: env, measurements: CDNHostMeasurements())
+        defer { renewer.stop() }
+        renewer.update(playing)
+        for step in 0...2 {
+            if step > 0 { clock.now.addTimeInterval(5); clock.uptime += 5 }
+            renewer.observe(sample(step * 5), now: clock.uptime)
+        }
+        try await idle(renewer)
+        let upgraded = LinkRenewalTarget(cacheKey: "new", torrentID: "43", fileID: 8, account: "acct",
+                                         profile: clock.profile, resolveKey: nil, playbackKey: "tt1")
+        renewer.adopt(target: upgraded, url: other, mintedAt: clock.now)
+        XCTAssertTrue(renewer.policy.fastDegradedUsed)
+        XCTAssertEqual(renewer.policy.blockedUntil, clock.now.addingTimeInterval(7200))
+        renewer.handle(.init(kind: .originDown, name: "origin_down", key: "new", at: nil, reason: "origin_down"))
+        try await idle(renewer)
+        XCTAssertEqual(renewer.mints, 0)
+        let calls = await torbox.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testUnknownPressureAndInterruptedMeasurementsDoNotQualifyForFastRenewal() {
+        let clock = Clock(), daemon = FakeDaemon(), torbox = FakeTorBox(answers: [], fallback: other)
+        let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
+            environment: environment(torbox, daemon, clock), measurements: CDNHostMeasurements())
+        defer { renewer.stop() }
+        renewer.update(playing)
+        for time in [0, 5, 10] {
+            renewer.observe(NvpOriginHealth(["key": "hash/1/100", "origin_conns": 1, "bitrate_bps": 73_700_000,
+                                             "bytes_fetched": time * 100_000, "ahead_s": 30 - time]),
+                            now: Double(time))
+        }
+        XCTAssertFalse(renewer.renewing)
+        renewer.observe(sample(15), now: 15)
+        renewer.observe(sample(20, early: 1), now: 20)
+        renewer.update(.init(ready: true, seeking: true))
+        renewer.update(playing)
+        renewer.observe(sample(25, early: 2), now: 25)
+        renewer.observe(sample(30, early: 3), now: 30)
+        XCTAssertFalse(renewer.renewing)
+        renewer.handle(.init(kind: .linkExpiring, name: "link_expiring", key: nil, at: nil, reason: "HTTP 429"))
+        XCTAssertNil(renewer.pending)
+        XCTAssertEqual(renewer.policy.blockedUntil, clock.now.addingTimeInterval(300))
+    }
+
+    func testSevereSwitchRequiresTenCleanMinutesBeforeAnotherFastAttempt() async throws {
+        let clock = Clock(), daemon = FakeDaemon()
+        let torbox = FakeTorBox(answers: [.success(other), .success(third)], fallback: fresh)
+        let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
+            environment: environment(torbox, daemon, clock), measurements: CDNHostMeasurements())
+        defer { renewer.stop() }
+        renewer.update(playing)
+        func advance(_ seconds: Double) {
+            clock.uptime += seconds
+            clock.now.addTimeInterval(seconds)
+        }
+        func severeRun() {
+            for step in 0...2 {
+                if step > 0 { advance(5) }
+                renewer.observe(sample(step * 5), now: clock.uptime)
+                renewer.evaluate()
+            }
+        }
+        severeRun()
+        try await idle(renewer)
+        XCTAssertEqual(renewer.mints, 1)
+        severeRun()
+        try await idle(renewer)
+        XCTAssertEqual(renewer.mints, 1)
+        // Neither the additional slow period nor a pause earns clean time.
+        advance(600); renewer.evaluate()
+        XCTAssertTrue(renewer.policy.fastDegradedUsed)
+        renewer.update(.init(ready: true, paused: true))
+        advance(610); renewer.update(playing)
+        advance(599); renewer.evaluate()
+        XCTAssertTrue(renewer.policy.fastDegradedUsed)
+        advance(1); renewer.evaluate()
+        XCTAssertFalse(renewer.policy.fastDegradedUsed)
+        severeRun()
+        try await idle(renewer)
+        let calls = await torbox.calls
+        XCTAssertEqual(calls.map(\.avoid), [start.host, other.host])
+        XCTAssertEqual(renewer.currentHost, third.host)
+    }
+
+    func testFastSameServerAnswerStopsAtOneMintAndConsumesAllowance() async throws {
+        let clock = Clock(), daemon = FakeDaemon(), torbox = FakeTorBox(answers: [.success(fresh)], fallback: other)
+        let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
+            environment: environment(torbox, daemon, clock), measurements: CDNHostMeasurements())
+        defer { renewer.stop() }
+        renewer.update(playing)
+        for step in 0...2 {
+            if step > 0 { clock.now.addTimeInterval(5); clock.uptime += 5 }
+            renewer.observe(sample(step * 5), now: clock.uptime)
+        }
+        try await idle(renewer)
+        XCTAssertEqual(renewer.mints, 1)
+        XCTAssertTrue(renewer.policy.fastDegradedUsed)
+        XCTAssertNil(renewer.pending)
+        XCTAssertEqual(renewer.lastOutcome, .sameServer(.degraded))
+        let ops = await daemon.ops
+        XCTAssertTrue(ops.isEmpty)
+    }
+
     private func slowSamples(_ renewer: PlaybackLinkRenewer, clock: Clock, from: inout Int64, ahead: inout Double, count: Int) {
         for _ in 0..<count {
             clock.uptime += 2.5
@@ -443,7 +655,7 @@ final class PlaybackLinkRenewalTests: XCTestCase {
         renewer.stop()
     }
 
-    func testSameServerTwiceStopsRenewalAndRepeatedDegradationCannotRefillSwitches() async throws {
+    func testSameServerStopsRenewalAndRepeatedDegradationCannotRefillSwitches() async throws {
         let clock = Clock(), daemon = FakeDaemon(), book = CDNHostMeasurements()
         let torbox = FakeTorBox(answers: [], fallback: fresh) // TorBox keeps answering nexus-1
         let renewer = PlaybackLinkRenewer(target: target(clock), url: start, mintedAt: clock.now,
@@ -459,8 +671,8 @@ final class PlaybackLinkRenewalTests: XCTestCase {
         let ops = await daemon.ops
         XCTAssertTrue(ops.isEmpty, "the same server is never swapped in as a 'switch'")
         let calls = await torbox.calls
-        XCTAssertEqual(calls.count, 2 * LinkRenewalPolicy.maxHostSwitches,
-                       "Two mints per attempt and no extra attempts without clean playback")
+        XCTAssertEqual(calls.count, LinkRenewalPolicy.maxHostSwitches,
+                       "One mint per degraded attempt and no extra attempts without clean playback")
         XCTAssertEqual(renewer.lastOutcome, .sameServer(.degraded))
         renewer.stop()
     }

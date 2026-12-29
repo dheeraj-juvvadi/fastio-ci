@@ -23,6 +23,7 @@ struct AdvancedSettingsScreen: View {
     @State private var cacheStatus: String?
     @State private var exportMessage: String?
     @State private var includePlayerLog = false
+    @AppStorage(PreheatPreferences.debugKey) private var preheatDebug = PreheatPreferences.debugByDefault
 
     init(onBack: @escaping () -> Void) {
         self.init(onBack: onBack, maintenanceOnly: false)
@@ -40,6 +41,15 @@ struct AdvancedSettingsScreen: View {
             if !maintenanceOnly { SoftwareUpdateSettings() }
             AgentControlSettings()
             diagnostics
+            SettingsSection(title: "Developer") {
+                SettingsGroup {
+                    SettingsSwitchRow(
+                        title: "Show Preheat predictions",
+                        subtitle: "Outline the predicted target and show accuracy and lead time for this window. Pointer data stays on this Mac.",
+                        isOn: $preheatDebug
+                    )
+                }
+            }
             cache
         }
         .task(id: active ? cacheRevision : nil, priority: .utility) {

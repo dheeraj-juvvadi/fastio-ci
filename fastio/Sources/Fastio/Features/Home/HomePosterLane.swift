@@ -18,6 +18,7 @@ struct HomePosterLane: NSViewRepresentable {
     @Environment(\.mountsBrowseContent) private var mounted
     @Environment(\.homeScrollActivity) private var activity
     @Environment(\.nuvioOptions) private var presenter
+    @Environment(\.preheatCoordinator) private var preheat
 
     let controller: Controller
     var membership: NuvioPosterIndex? = nil
@@ -127,7 +128,7 @@ struct HomePosterLane: NSViewRepresentable {
         override func updateLayer() {}
     }
 
-    final class Scroller: NSScrollView {
+    final class Scroller: NSScrollView, PreheatTargetSource {
         private let document = Document(frame: .zero)
         private let artwork = HomeShelfArtwork.Strip(frame: .zero)
         private var model: HomePosterLane?
@@ -191,6 +192,7 @@ struct HomePosterLane: NSViewRepresentable {
         required init?(coder: NSCoder) { nil }
 
         func disconnect() {
+            model?.preheat?.remove(self)
             NotificationCenter.default.removeObserver(self)
             model?.activity?.update(.idle, source: self)
             revealMotion.cancel()
@@ -211,6 +213,11 @@ struct HomePosterLane: NSViewRepresentable {
             let replace = reset || model?.artwork.items != next.artwork.items || model?.padding != next.padding ||
                 model?.artwork.scale != next.artwork.scale || model?.artwork.revision != next.artwork.revision ||
                 model?.artwork.metrics != next.artwork.metrics || model?.recommendations != next.recommendations
+            if model?.preheat !== next.preheat {
+                model?.preheat?.remove(self)
+                next.preheat?.preheatTarget(self)
+            }
+            if replace || !next.active || next.artwork.covered { next.preheat?.invalidate(self) }
             if replace { clearInteractions() }
             else if !next.active || next.artwork.covered { next.controller.clearPointer() }
             if replace || !next.active || next.artwork.covered || next.artwork.reduceMotion {
@@ -287,10 +294,32 @@ struct HomePosterLane: NSViewRepresentable {
         }
         func prepareArtwork(_ value: Bool) { artwork.setPageProximity(value) }
 
+        func appendPreheatTargets(to targets: inout [PreheatTarget]) {
+            guard let model, model.active, model.mounted, model.open != nil, !model.artwork.covered,
+                  !isPanning, model.activity?.moving != true, model.presenter?.request == nil,
+                  !isHiddenOrHasHiddenAncestor, let range = lastVisibleRange else { return }
+            let clip = document.visibleRect
+            guard !clip.isEmpty else { return }
+            for index in range {
+                guard let cell = cells[index] else { continue }
+                let rect = cell.frame.intersection(clip)
+                guard !rect.isEmpty else { continue }
+                targets.append(PreheatTarget(id: keys[index], rect: document.convert(rect, to: nil)))
+            }
+        }
+
+        func preheatDestination(for id: String) -> PreheatDestination? {
+            guard let model, let index = lastVisibleRange?.first(where: { keys[$0] == id }) else { return nil }
+            return .poster(model.artwork.items[index], diskOnly: model.artwork.diskOnly)
+        }
+
         private func setPanning(_ value: Bool) {
             guard isPanning != value else { return }
             isPanning = value
-            if value { model?.controller.clearPointer() }
+            if value {
+                model?.preheat?.invalidate(self)
+                model?.controller.clearPointer()
+            }
             else if model?.activity == nil { refreshPointer() }
         }
         @objc private func willPan() {

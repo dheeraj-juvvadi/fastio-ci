@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import Darwin
 import CryptoKit
 import Dispatch
@@ -40,6 +41,43 @@ enum NvpProxyResult: Equatable, Sendable {
     case cancelled
 }
 
+/// One keyed stats reply. These counters are daemon-process totals, so a
+/// renewer must baseline them before attributing a change to its active file.
+struct NvpLinkSample: Sendable {
+    let health: NvpOriginHealth
+    let endedEarly: Int64?
+    let status429: Int64?
+    let cooldownWaitUS: Int64?
+
+    init(_ fields: [String: Any]) {
+        func counter(_ name: String) -> Int64? {
+            guard let value = fields[name] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                  let count = value as? Int64, count >= 0 else { return nil }
+            return count
+        }
+        health = NvpOriginHealth(fields)
+        endedEarly = counter("ended_early")
+        status429 = counter("status_429")
+        cooldownWaitUS = counter("origin_cooldown_wait_us")
+    }
+}
+
+private struct NvpCapabilities: Sendable {
+    var seekCommit = false
+    var preheatRange = false
+
+    init(_ fields: [String: Any] = [:]) {
+        // JSON true also bridges to NSNumber(1). Versions are integers.
+        func versionOne(_ key: String) -> Bool {
+            guard let number = fields[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  !["f", "d"].contains(String(cString: number.objCType)) else { return false }
+            return number == 1
+        }
+        seekCommit = versionOne("seek_commit")
+        preheatRange = versionOne("preheat_range")
+    }
+}
+
 private struct NvpReply: Sendable {
     let ok: Bool
     let err: String?
@@ -57,7 +95,9 @@ private struct NvpReply: Sendable {
     var measuredBytes: Int64? = nil
     var ramOnlyAhead = false
     var owner: String? = nil
-    var seekCommitVersion: Int? = nil
+    var capabilities: NvpCapabilities? = nil
+    var admitted = false
+    var linkSample: NvpLinkSample? = nil
 }
 
 private final class NvpPending {
@@ -67,7 +107,7 @@ private final class NvpPending {
     let opening: UInt64?
     var timer: Task<Void, Never>?
 
-    enum Stats { case none, preparation, health, snapshot, both }
+    enum Stats { case none, preparation, health, snapshot, both, renewal }
 
     init(id: UUID, stats: Stats, opening: UInt64?, continuation: CheckedContinuation<NvpReply, Error>) {
         self.id = id
@@ -184,7 +224,7 @@ actor NvpDaemonClient {
     private let queue = DispatchQueue(label: "com.fastio.nvp-daemon.io", qos: .userInitiated)
     private let readQueue = DispatchQueue(label: "com.fastio.nvp-daemon.read", qos: .userInitiated)
     private var connection: NvpConnection?
-    private var supportsSeekCommit: Bool?
+    private var featureProbe: Task<NvpCapabilities, Never>?
     private var fd: Int32 { connection?.fd ?? -1 }
     private var connecting: (id: UUID, task: Task<Bool, Never>)?
     private var probing: (id: UUID, task: Task<Bool, Never>)?
@@ -213,6 +253,7 @@ actor NvpDaemonClient {
         var generation: UInt64?
         var submitted = false
         var lastSeekSerial: UInt64 = 0
+        var packetReserve: (seconds: Double, at: TimeInterval)?
         var result: NvpProxyResult?
         var failureHealth: NvpOriginHealth?
         var waiters: [UUID: (CheckedContinuation<NvpProxyResult, Never>, Task<Void, Never>)] = [:]
@@ -385,6 +426,22 @@ actor NvpDaemonClient {
         }
         probing = (id, task)
         return await task.value
+    }
+
+    /// Optional commands share a single lazy probe per control connection.
+    /// A legacy reply is authoritative until this socket is replaced.
+    private func features(on socket: NvpConnection) async -> NvpCapabilities {
+        if let featureProbe { return await featureProbe.value }
+        let probe = Task { () -> NvpCapabilities in
+            guard connection === socket, !stopping,
+                  let reply = try? await request(["op": "capabilities"], connectedOnly: true),
+                  reply.ok, connection === socket, let capabilities = reply.capabilities else {
+                return NvpCapabilities()
+            }
+            return capabilities
+        }
+        featureProbe = probe
+        return await probe.value
     }
 
     /// Every speculative path must send the same hash/file/size key as
@@ -619,6 +676,49 @@ actor NvpDaemonClient {
         await ok(["op": "grid", "key": key, "times": times])
     }
 
+    /// Best effort only. Never spawn or reconnect a helper for speculative
+    /// reads, and never retry a declined range as an ordinary playback seek.
+    @discardableResult
+    func preheatRange(key: String, atSeconds: Double, durationSeconds: Double = 2.5) async -> Bool {
+        guard !Task.isCancelled, !stopping, let socket = connection,
+              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              atSeconds.isFinite, atSeconds >= 0, durationSeconds.isFinite, durationSeconds > 0,
+              openingKey == nil || activeKey == key else { return false }
+        let epoch = openEpoch
+        guard await features(on: socket).preheatRange, connection === socket, epoch == openEpoch,
+              !stopping, !Task.isCancelled else { return false }
+        let requestBody: [String: Any] = ["op": "preheat_range", "key": key, "at_s": atSeconds,
+                                          "duration_s": durationSeconds]
+        guard let reply = try? await request(requestBody, connectedOnly: true),
+              connection === socket, epoch == openEpoch, !Task.isCancelled else { return false }
+        return reply.ok && reply.admitted
+    }
+
+    /// The embedded owner survives a quick-start upgrade, but its cache key
+    /// changes. A standalone play must still match the exact original key.
+    func preheatReserve(key: String, owner: UUID?) async -> (key: String, seconds: Double)? {
+        guard !Task.isCancelled, !stopping, let socket = connection, let activeKey,
+              openingKey == activeKey, !activeKey.isEmpty else { return nil }
+        if let owner {
+            guard preparation?.owner == owner, preparation?.submitted == true else { return nil }
+        } else {
+            guard preparation == nil, activeKey == key else { return nil }
+        }
+        let epoch = openEpoch
+        guard await features(on: socket).preheatRange, epoch == openEpoch, connection === socket,
+              !Task.isCancelled else { return nil }
+        // Most remuxes already report nvp's separate contiguous reserve in
+        // the packet-budget heartbeat. Age it conservatively between reports.
+        if let reserve = preparation?.packetReserve {
+            let age = ProcessInfo.processInfo.systemUptime - reserve.at
+            if (0...2).contains(age) { return (activeKey, max(0, reserve.seconds - age)) }
+        }
+        guard let reply = await passiveStats(key: activeKey), connection === socket, epoch == openEpoch,
+              let health = reply.originHealth, !health.down, (health.throttleSeconds ?? 0) == 0,
+              (health.budgetWaitSeconds ?? 0) == 0, let ahead = health.aheadSeconds else { return nil }
+        return (activeKey, ahead)
+    }
+
     @discardableResult
     func stats() async -> Bool {
         await ok(["op": "stats"])
@@ -669,12 +769,8 @@ actor NvpDaemonClient {
               case .ready(let url)? = current.result, url.port == port, let generation = current.generation,
               serial > current.lastSeekSerial else { return false }
         current.lastSeekSerial = serial
-        if supportsSeekCommit == nil {
-            guard let reply = try? await request(["op": "capabilities"], connectedOnly: true),
-                  connection === socket else { return false }
-            supportsSeekCommit = reply.ok && reply.seekCommitVersion == 1
-        }
-        guard supportsSeekCommit == true, !Task.isCancelled, !stopping,
+        current.packetReserve = nil
+        guard await features(on: socket).seekCommit, connection === socket, !Task.isCancelled, !stopping,
               preparation === current, current.lastSeekSerial == serial else { return false }
         var payload: [String: Any] = ["op": "seek_commit", "key": key, "owner": owner.uuidString,
                                       "generation": generation, "proxy_port": port, "seek_serial": serial]
@@ -853,6 +949,9 @@ actor NvpDaemonClient {
         guard !stopping, let owner = process, owner.isRunning, activeKey == key, openingKey == key,
               session == nil || preparation?.owner == session else { return nil }
         let epoch = openEpoch
+        let started = ProcessInfo.processInfo.systemUptime
+        let seekSerial = preparation?.lastSeekSerial
+        if packetPort == nil { preparation?.packetReserve = nil }
         var op: [String: Any] = ["op": "mpv_state", "line": line, "key": key,
                                  "packet_reserve": packetPort != nil]
         if let session { op["owner"] = session.uuidString }
@@ -862,6 +961,7 @@ actor NvpDaemonClient {
               !stopping, process === owner, owner.isRunning, activeKey == key, openingKey == key,
               let ahead = reply.aheadSeconds, ahead.isFinite, ahead >= 0,
               let rewind = reply.rewindOnDisk else { return nil }
+        if preparation?.lastSeekSerial == seekSerial { preparation?.packetReserve = (ahead, started) }
         return .init(ahead: ahead, rewindOnDisk: rewind, measuredBytes: reply.measuredBytes,
                      duration: reply.durationSeconds, ramOnlyAhead: reply.ramOnlyAhead)
     }
@@ -920,6 +1020,16 @@ actor NvpDaemonClient {
     func playbackStats() async -> (cacheJSON: String?, health: NvpOriginHealth?) {
         guard let reply = try? await request(["op": "stats"], stats: .both), reply.ok else { return (nil, nil) }
         return (reply.cacheJSON, reply.originHealth)
+    }
+
+    /// Read the counters alongside health, without building an OSC snapshot
+    /// or opening a second stats connection.
+    func linkSample() async -> NvpLinkSample? {
+        guard !Task.isCancelled, !stopping, let socket = connection else { return nil }
+        let epoch = openEpoch
+        guard let reply = try? await request(["op": "stats"], connectedOnly: true, stats: .renewal),
+              reply.ok, connection === socket, epoch == openEpoch, !Task.isCancelled else { return nil }
+        return reply.linkSample
     }
 
     @discardableResult
@@ -1170,7 +1280,7 @@ actor NvpDaemonClient {
         }
         let socket = NvpConnection(descriptor)
         connection = socket
-        supportsSeekCommit = nil
+        featureProbe = nil
         connectedOnce = true
         connectFailures = 0
         // One consumer preserves wire order even if
@@ -1267,13 +1377,19 @@ actor NvpDaemonClient {
             measuredBytes: object["measured_bytes"] as? Int64,
             ramOnlyAhead: object["ram_only_ahead"] as? Bool ?? false,
             owner: object["owner"] as? String,
-            seekCommitVersion: (object["capabilities"] as? [String: Any])?["seek_commit"] as? Int
+            capabilities: (object["capabilities"] as? [String: Any]).map(NvpCapabilities.init),
+            admitted: (object["admitted"] as? NSNumber).map {
+                CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue
+            } ?? false,
+            linkSample: stats == .renewal ? NvpLinkSample(fields) : nil
         ), object: object)
     }
 
     private func connectionLost(_ socket: NvpConnection) {
         guard connection === socket else { return }
         connection = nil
+        featureProbe?.cancel()
+        featureProbe = nil
         Darwin.shutdown(socket.fd, Int32(SHUT_RDWR))
         capability = nil
         warms.removeAll()

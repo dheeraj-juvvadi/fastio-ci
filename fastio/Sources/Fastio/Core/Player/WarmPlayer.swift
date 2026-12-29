@@ -20,12 +20,17 @@ final class WarmPlayer {
         self.connect = connect
     }
 
+    deinit { preparation?.cancel() }
+
     /// Called at launch (after posters) and whenever a details screen opens.
+    /// Keep this socket-only. nvp starts with NVP_DEFER_MPV, and the session
+    /// overlaps its one renderer with source preparation when Play is pressed.
     func prepare() {
         guard preparation == nil else { return }
         preparation = Task(priority: .userInitiated) { [weak self, connect] in
-            guard !Task.isCancelled else { return }
+            guard self != nil, !Task.isCancelled else { return }
             await connect()
+            // A shutdown followed by prepare may already own a new task.
             if !Task.isCancelled { self?.preparation = nil }
         }
     }

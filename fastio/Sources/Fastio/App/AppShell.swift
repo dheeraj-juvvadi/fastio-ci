@@ -305,6 +305,7 @@ struct AppShell: View {
                                                 .background(tab == destination ? Theme.fill2 : .clear, in: Capsule())
                                         }
                                         .buttonStyle(FPressStyle())
+                                        .preheatTarget(id: "tab/" + destination.rawValue, destination: .navigation(destination))
                                         .accessibilityAddTraits(tab == destination ? .isSelected : [])
                                         .help(destination.title)
                                     }
@@ -327,6 +328,7 @@ struct AppShell: View {
                 NuvioNavigation(tab: tab, metrics: navigation, profile: settings.activeProfile,
                     glow: appearance.settings.activeNavBarGlow, select: displayTab,
                     manage: { managingProfiles = true }, account: { showingAccount = true })
+                    .overlay(alignment: .leading) { PreheatSidebar(metrics: navigation) }
                     .zIndex(20)
             } else if chrome.visible && !chrome.topBar {
                 rail.background { WindowLayoutMarker(name: "rail") }.zIndex(20)
@@ -357,6 +359,8 @@ struct AppShell: View {
         .background(shortcutButtons)
         .modifier(NuvioOptionsHost(enabled: nuvio && acceptsNavigation && tab != .party, profile: settings.activeProfileID,
                                    tab: tab, scale: navigation.scale))
+        .modifier(PreheatShell(tab: tab, enabled: acceptsNavigation && motion.active,
+                               desktopScale: nuvio ? navigation.scale : nil))
         // Draw under the transparent titlebar: the hero backdrop reaches y = 0
         // on every tab and the traffic lights float over the content.
         .ignoresSafeArea(edges: .top)
@@ -696,6 +700,7 @@ struct Rail<Avatar: View>: View {
         .onHover { inside in
             if inside { pointed = tab } else if pointed == tab { pointed = nil }
         }
+        .preheatTarget(id: "tab/" + tab.rawValue, destination: .navigation(tab))
         .modifier(RailCenter(tab: tab, centers: $centers))
     }
 

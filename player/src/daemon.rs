@@ -384,6 +384,16 @@ fn seek_target(value: &Value, duration: f64) -> Option<f64> {
         .filter(|time| time.is_finite() && *time >= 0.0)
 }
 
+fn preheat_target(value: &Value) -> Option<(f64, f64)> {
+    let at = value.get("at_s")?.as_f64()?;
+    let duration = match value.get("duration_s") {
+        Some(seconds) => seconds.as_f64()?,
+        None => 2.5,
+    };
+    (at.is_finite() && at >= 0.0 && duration.is_finite() && duration > 0.0)
+        .then_some((at, duration))
+}
+
 impl Session {
     fn broadcast(&mut self, value: &Value) {
         self.peers.retain(|peer| peer.upgrade().is_some_and(|peer| send(&peer, value)));
@@ -418,6 +428,16 @@ impl Session {
         if generation != entry.prepared_at || value.get("proxy_port")
             .is_some_and(|p| p.as_u64() != Some(u64::from(port))) { return Ok(false); }
         Ok(entry.commit_seek(serial, crate::origin::new_seek_fence(), value))
+    }
+
+    fn preheat_range(&self, value: &Value) -> Result<(), &'static str> {
+        let key = key(value).map_err(|_| "invalid-key")?;
+        let (at, duration) = preheat_target(value).ok_or("invalid-target")?;
+        if self.active.as_ref() != Some(&key) { return Err("inactive-key"); }
+        let cache = self.entries.get(&key)
+            .filter(|entry| matches!(entry.state, PreparationState::Ready(_)) && !entry.cancel.cancelled())
+            .and_then(|entry| entry.cache.as_ref()).ok_or("not-ready")?;
+        cache.preheat_range(at, duration)
     }
 
     fn preparation_reply(&mut self, value: &Value, peer: &Peer, request_id: Option<u64>,
@@ -477,7 +497,19 @@ impl Session {
         } else { None };
         match op {
             "capabilities" => {
-                send(&peer, &json!({"ok": true, "capabilities": {"prepare_wait": 1, "seek_commit": 1}}));
+                send(&peer, &json!({"ok": true, "capabilities": {
+                    "prepare_wait": 1, "seek_commit": 1, "preheat_range": 1
+                }}));
+                return Ok(false);
+            }
+            "preheat_range" => {
+                // This reply acknowledges admission only. The speculative
+                // worker performs all network and disk I/O off the IPC loop.
+                let reply = match self.preheat_range(&value) {
+                    Ok(()) => json!({"ok": true, "admitted": true}),
+                    Err(reason) => json!({"ok": true, "admitted": false, "reason": reason}),
+                };
+                send(&peer, &reply);
                 return Ok(false);
             }
             "prepare_wait" => {
@@ -568,8 +600,8 @@ impl Session {
                         let extra_fill = self.embedded
                             && state.extra_fill == Some(1.0) && state.frame == Some(1.0)
                             && state.buffering == Some(0.0);
-                        // Before the first picture of a resume the player is just
-                        // as short of bytes as in an underrun. mpv reports
+                        // Before the first picture of either Play or Resume
+                        // the player can be waiting on its first bytes. mpv reports
                         // `seeking` for that whole wait, so it means nothing yet.
                         let need = self.embedded && waits_for_bytes(
                             state.frame, state.buffering, state.paused, state.seeking);
@@ -1444,6 +1476,47 @@ mod tests {
     }
 
     #[test]
+    fn preheat_range_is_keyed_additive_and_only_acknowledges_admission() {
+        let url = "http://127.0.0.1:9/offline.mkv";
+        cache::Cache::with_preheat_fixture(url, |cache| {
+            let (mut session, mut jobs) = embedded_session();
+            let (peer, mut reader) = client();
+            let key = "-/7/134217728";
+            let request = json!({"op":"preheat_range","key":key,"at_s":40.25});
+            assert_eq!(preheat_target(&request), Some((40.25, 2.5)));
+            assert_eq!(preheat_target(&json!({"at_s":1.5,"duration_s":0.75})), Some((1.5, 0.75)));
+            for bad in [json!({}), json!({"at_s":-0.1}), json!({"at_s":"1"}),
+                json!({"at_s":1,"duration_s":0}), json!({"at_s":1,"duration_s":null})] {
+                assert_eq!(preheat_target(&bad), None);
+            }
+            session.request(request.clone(), peer.clone()).unwrap();
+            assert_eq!(receive(&mut reader), json!({"ok":true,"admitted":false,"reason":"inactive-key"}));
+            session.request(json!({"op":"open","key":key,"url":url}), peer.clone()).unwrap();
+            assert_eq!(receive(&mut reader), json!({"ok":true}));
+            let job = jobs.next().unwrap();
+            session.request(request.clone(), peer.clone()).unwrap();
+            assert_eq!(receive(&mut reader), json!({"ok":true,"admitted":false,"reason":"not-ready"}));
+            session.ready(key.to_string(), job.generation, Ok(cache));
+            for (reserve, seeking, expected) in [
+                (14.99, 0, json!({"ok":true,"admitted":false,"reason":"low-reserve"})),
+                (16.0, 1, json!({"ok":true,"admitted":false,"reason":"seek-active"})),
+                (15.0, 0, json!({"ok":true,"admitted":true})),
+                (20.0, 0, json!({"ok":true,"admitted":false,"reason":"in-flight"})),
+            ] {
+                let line = format!("frame=1 paused=0 buffering=0 seeking={seeking} buffer_ahead_s={reserve}");
+                session.request(json!({"op":"mpv_state","key":key,"line":line}), peer.clone()).unwrap();
+                assert_eq!(receive(&mut reader), json!({"ok":true}));
+                session.request(request.clone(), peer.clone()).unwrap();
+                assert_eq!(receive(&mut reader), expected);
+            }
+            session.request(json!({"op":"preheat_range","key":key,"at_s":70,"duration_s":-1}), peer).unwrap();
+            assert_eq!(receive(&mut reader), json!({"ok":true,"admitted":false,"reason":"invalid-target"}));
+            assert_eq!(session.active.as_deref(), Some(key));
+            assert!(session.pending_prefetch.is_empty());
+        });
+    }
+
+    #[test]
     fn preparing_ack_and_one_shot_ready_are_ordered_and_peer_scoped() {
         let (mut session, mut jobs) = embedded_session();
         let (peer, mut reader) = client();
@@ -1453,6 +1526,7 @@ mod tests {
         let capabilities = receive(&mut reader);
         assert_eq!(capabilities["capabilities"]["prepare_wait"], 1);
         assert_eq!(capabilities["capabilities"]["seek_commit"], 1);
+        assert_eq!(capabilities["capabilities"]["preheat_range"], 1);
         session.request(json!({"op":"open","key":key,"owner":"one","url":"http://localhost/source",
             "prepare_wait":true,"request_id":123}), peer.clone()).unwrap();
         let job = jobs.next().unwrap();

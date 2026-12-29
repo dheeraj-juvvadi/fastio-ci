@@ -95,6 +95,11 @@ const PARALLEL_RANGE_MAX: u64 = 16 << 20;
 /// the player actually needs to start decoding, and it is also the range the
 /// real CDN serves without truncating. The next request resumes at the end.
 const SEEK_BODY: u64 = 2 * BLOCK;
+const CLIENT_READ_BYTES: usize = 256 * 1024;
+const PREHEAT_BYTES: u64 = 6 * BLOCK;
+const PREHEAT_TARGETS: usize = 3;
+const PREHEAT_START_S: f64 = 15.0;
+const PREHEAT_STOP_S: f64 = 10.0;
 const PREDICTION_SPACING_MS: u64 = 10_000;
 
 fn seek_slice_end(start: u64, total: u64) -> u64 {
@@ -117,6 +122,42 @@ struct PrefetchJob {
     offset: u64,
     length: u64,
     predicted: bool,
+}
+
+/// The one speculative worker owns the front target until its HTTP
+/// response is closed. Queued and active targets share the same limit.
+struct Preheat {
+    start: u64,
+    end: u64,
+    epoch: u64,
+    generation: u64,
+    file: FileGeneration,
+    uri: ureq::http::Uri,
+    cancel: Arc<crate::transport::Cancellation>,
+}
+
+/// MKV clusters, MP4 sync samples and independent fragments all use
+/// absolute offsets in SeekIndex. Keep the preceding keyframe intact.
+/// Estimate only the end inside its own cue interval, so a sparse map
+/// cannot turn a short skip into an entire remote chapter.
+fn preheat_span(index: &SeekIndex, at_s: f64, duration_s: f64) -> Option<(u64, u64)> {
+    if !at_s.is_finite() || at_s < 0.0 || !duration_s.is_finite() || duration_s <= 0.0
+        || index.is_empty() || index.len() != index.bytes.len()
+        || index.duration_s.is_some_and(|end| at_s >= end) { return None; }
+    let (time, start) = index.snap(at_s);
+    if !time.is_finite() || time > at_s || start >= index.total { return None; }
+    let until = at_s + duration_s;
+    if !until.is_finite() || until <= at_s { return None; }
+    let last = index.cluster_at(until);
+    let from = index.bytes[last];
+    let through = index.byte_after(until);
+    let next = index.times.get(last + 1).copied().or(index.duration_s);
+    let end = if let Some(to) = next.filter(|&to| to > until && to > index.times[last]) {
+        let fraction = (until - index.times[last]) / (to - index.times[last]);
+        from.saturating_add((through.saturating_sub(from) as f64 * fraction).ceil() as u64)
+    } else { through };
+    let end = end.min(index.total).min(start.saturating_add(PREHEAT_BYTES));
+    (end > start).then_some((start, end))
 }
 
 #[derive(Default)]
@@ -421,6 +462,7 @@ const WARM_INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// reserve can override this after a second of actual payload.
 const SEEK_SETTLE_MS: u64 = 3_000;
 const URGENT_SAMPLE_MS: u64 = 1_000;
+const OPENING_SAMPLE_MS: u64 = 2_000;
 
 /// What the origin says about the stream before we proxy it: total length and
 /// MIME type. The CDN answers a one-byte range with
@@ -943,6 +985,15 @@ fn opening_read(s: &Shared, region: Option<&crate::streaming::Region>, off: u64,
         if let Some(region) = region {
             let amount = region.read(off, output);
             if amount > 0 { return Some(amount); }
+            // A growing playback head may have handed its remainder to
+            // a helper before the index parser reached the split.
+            if !region.metadata && off >= region.partition_end.load(Ordering::Acquire) {
+                if let Some(n) = s.read_passive_span(off, output) { return Some(n); }
+                if let Some(n) = s.streams.regions.lock().expect("origin streams").iter()
+                    .filter(|r| !r.metadata).map(|r| r.read(off, output)).find(|&n| n > 0) {
+                    return Some(n);
+                }
+            }
         }
         if let Some(amount) = s.cold.read_span(off, output) { return Some(amount); }
         let block = off / BLOCK;
@@ -954,7 +1005,8 @@ fn opening_read(s: &Shared, region: Option<&crate::streaming::Region>, off: u64,
                 return Some(amount);
             }
         }
-        if region.is_none_or(|region| region.error().is_some() || region.cancel.cancelled())
+        if region.is_none_or(|region| region.error().is_some() || region.cancel.cancelled()
+            && (region.metadata || off < region.partition_end.load(Ordering::Acquire)))
             || std::time::Instant::now() >= deadline { return None; }
         if !s.wait(std::time::Duration::from_millis(50)) { return None; }
     }
@@ -1390,12 +1442,7 @@ impl OriginRoute<'_> {
             state.direct = true;
         }
         if response.status().as_u16() == 206 {
-            state.verified = AssistFile::from_response(response).filter(|file| {
-                let headers = response.headers();
-                original_representation(headers) && headers.get("etag") == file.etag.as_ref()
-                    && headers.get("content-range").and_then(|v| v.to_str().ok()).is_some_and(|range|
-                        valid_original_range(range, file.total, response.body().content_length()))
-            });
+            state.verified = AssistFile::verified_response(response);
         }
         state.hop = None;
         if self.ticket.take().is_some() { state.leader = None; }
@@ -1638,10 +1685,30 @@ impl Hot {
 struct ColdIndex {
     blocks: HashMap<u64, (u64, u64, u64)>,
     runs: std::collections::BTreeMap<u64, u64>,
+    // Exact half-open chapter ranges, including both unaligned edges.
+    // A block can already have an unrelated prefix from playback.
+    preheated: std::collections::BTreeMap<u64, (u64, u64)>,
 }
 
 impl ColdIndex {
     fn get(&self, block: &u64) -> Option<&(u64, u64, u64)> { self.blocks.get(block) }
+
+    fn preheated_at(&self, at: u64) -> Option<(u64, u64)> {
+        let (&start, &(end, disk)) = self.preheated.range(..=at).next_back()?;
+        (at < end).then(|| (disk + (at - start), end))
+    }
+
+    /// Return the exact file position and contiguous end of this piece.
+    fn piece(&self, at: u64) -> Option<(u64, u64)> {
+        if let Some(&(disk, length, within)) = self.get(&(at / BLOCK)) {
+            let offset = at % BLOCK;
+            if (within..within + length).contains(&offset) {
+                let skip = offset - within;
+                return Some((disk + skip, at + (length - skip)));
+            }
+        }
+        self.preheated_at(at)
+    }
 
     fn run_end(&self, block: u64) -> u64 {
         self.runs.range(..=block).next_back().map_or(block, |(_, &end)| end.max(block))
@@ -1802,23 +1869,7 @@ impl Cold {
             entry.2 <= within && entry.2 + entry.1 >= within + data.len() as u64) {
             return true;
         }
-        if self.spent.load(Ordering::Relaxed) {
-            return false;
-        }
-        let off = self.written.load(Ordering::Relaxed);
-        if data.len() as u64 > self.budget.load(Ordering::Relaxed).saturating_sub(off) {
-            self.spent.store(true, Ordering::Relaxed);
-            return false;
-        }
-        // A temporary scene or history limit must never close this tier.
-        if data.len() as u64 > limit.saturating_sub(off) { return false; }
-        let Some(f) = self.file.as_ref() else { return false };
-        if write_all_at(f, data, off).is_none() {
-            self.spent.store(true, Ordering::Relaxed);
-            return false;
-        }
-        self.written.store(off + data.len() as u64, Ordering::Relaxed);
-        crate::metrics::written(data.len() as u64);
+        let Some(off) = self.append_locked(data, limit) else { return false; };
         let previous = self.index.lock().expect("cold index")
             .insert(b, (off, data.len() as u64, within)).map(|entry| entry.1).unwrap_or(0);
         self.resident.fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -1826,8 +1877,46 @@ impl Cold {
         true
     }
 
+    /// The caller holds writer. Charge even an append superseded before
+    /// publication, so cancellation cannot reclaim the session wear budget.
+    fn append_locked(&self, data: &[u8], limit: u64) -> Option<u64> {
+        if self.spent.load(Ordering::Relaxed) { return None; }
+        let off = self.written.load(Ordering::Relaxed);
+        if data.len() as u64 > self.budget.load(Ordering::Relaxed).saturating_sub(off) {
+            self.spent.store(true, Ordering::Relaxed);
+            return None;
+        }
+        // A temporary scene or history limit must never close this tier.
+        if data.len() as u64 > limit.saturating_sub(off) { return None; }
+        let f = self.file.as_ref()?;
+        if write_all_at(f, data, off).is_none() {
+            self.spent.store(true, Ordering::Relaxed);
+            return None;
+        }
+        self.written.store(off + data.len() as u64, Ordering::Relaxed);
+        crate::metrics::written(data.len() as u64);
+        Some(off)
+    }
+
+    fn publish_preheat(&self, start: u64, end: u64, disk: u64) {
+        let mut index = self.index.lock().expect("cold index");
+        // The worker skips any resident prefix, so no earlier range
+        // contains start. Suppress nested entries to keep ends ordered.
+        index.preheated.retain(|&at, (to, _)| at < start || *to > end);
+        index.preheated.insert(start, (end, disk));
+        let mut replaced = 0;
+        // Only whole pages count for ordinary read-ahead and rewind.
+        for b in start.div_ceil(BLOCK)..end / BLOCK {
+            if let Some((_, size, _)) = index.insert(b, (disk + (b * BLOCK - start), BLOCK, 0)) {
+                replaced += size;
+            }
+        }
+        self.resident.fetch_add(end - start - replaced, Ordering::Relaxed);
+    }
+
     /// Read a block back. Returns None on any I/O error so the caller falls
     /// through to a network fetch rather than failing playback.
+    #[cfg(test)]
     pub fn get(&self, b: u64, len: u64) -> Option<Vec<u8>> {
         let (off, stored, within) = *self.index.lock().expect("cold index").get(&b)?;
         if stored != len || within != 0 { return None; }
@@ -1855,26 +1944,23 @@ impl Cold {
     }
 
     fn read_span(&self, start: u64, output: &mut [u8]) -> Option<usize> {
-        let (off, length, within) = *self.index.lock().expect("cold index").get(&(start / BLOCK))?;
-        let requested = start % BLOCK;
-        if requested < within || requested >= within + length { return None; }
-        let amount = output.len().min((within + length - requested) as usize);
-        read_exact_at(self.file.as_ref()?, &mut output[..amount], off + requested - within)?;
+        let (disk, end) = self.index.lock().expect("cold index").piece(start)?;
+        let amount = output.len().min((end - start) as usize);
+        if read_exact_at(self.file.as_ref()?, &mut output[..amount], disk)? != amount { return None; }
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(amount)
     }
 
     fn has_byte(&self, start: u64) -> bool {
-        self.index.lock().expect("cold index").get(&(start / BLOCK)).is_some_and(|entry|
-            start % BLOCK >= entry.2 && start % BLOCK < entry.2 + entry.1)
+        self.index.lock().expect("cold index").piece(start).is_some()
     }
 
     fn span_end(&self, start: u64) -> Option<u64> {
         let index = self.index.lock().expect("cold index");
-        let (_, length, within) = *index.get(&(start / BLOCK))?;
-        if length == BLOCK && within == 0 { return Some(index.run_end(start / BLOCK).saturating_mul(BLOCK)); }
-        (start % BLOCK >= within && start % BLOCK < within + length)
-            .then_some(start / BLOCK * BLOCK + within + length)
+        let block = start / BLOCK;
+        let run = index.run_end(block);
+        if run > block { return Some(run.saturating_mul(BLOCK)); }
+        index.piece(start).map(|(_, end)| end)
     }
 
     pub fn blocks(&self) -> usize {
@@ -2210,6 +2296,7 @@ pub struct Shared {
     spec_hover: AtomicU64,
     spec_grid: AtomicU64,
     prefetch: Mutex<Option<PrefetchJob>>,
+    preheats: Mutex<VecDeque<Arc<Preheat>>>,
     prediction: Mutex<Prediction>,
     grid_requests: Mutex<VecDeque<f64>>,
     prefetch_gen: AtomicU64,
@@ -2229,10 +2316,10 @@ struct OpeningChoice {
     selected: std::sync::mpsc::Sender<Arc<crate::streaming::Region>>,
 }
 
-fn can_grow_opening(priority: &crate::transport::Priority, preopened: bool, stable: bool,
+fn can_grow_opening(priority: &crate::transport::Priority, must_stay_bounded: bool, stable: bool,
     head_len: u64, total: u64) -> bool {
     matches!(priority, crate::transport::Priority::Fixed(level) if *level >= 2)
-        && !preopened && stable && head_len > 0 && head_len < total
+        && !must_stay_bounded && stable && head_len > 0 && head_len < total
 }
 
 impl OpeningChoice {
@@ -2379,6 +2466,7 @@ impl Shared {
 
     fn stop_session(&self) {
         self.inner.stop.store(true, Ordering::Release);
+        self.cancel_preheats();
         self.opening_choice.lock().expect("opening choice").take();
         let _ = self.proxy_accept_stop.shutdown(std::net::Shutdown::Both);
         self.stop_cancel.cancel();
@@ -2567,9 +2655,14 @@ impl Shared {
         if generation == self.head_gen.load(Ordering::Relaxed)
             && self.resume_head(off, generation) { return None; }
         let end = self.cached_run_end(off)?;
-        if end.saturating_sub(off) >= remaining && self.passive_spans.lock().expect("passive spans")
-            .iter().any(|(start, span)| span.speculative.is_some() && *start < off.saturating_add(remaining)
-                && start.saturating_add(span.len() as u64) > off && self.span_current(span)) { return None; }
+        if end.saturating_sub(off) >= remaining {
+            if self.cold.index.lock().expect("cold index").preheated_at(off).is_some()
+                || self.passive_spans.lock().expect("passive spans").iter().any(|(start, span)|
+                    span.speculative.is_some() && *start < off.saturating_add(remaining)
+                        && start.saturating_add(span.len() as u64) > off && self.span_current(span)) {
+                return None;
+            }
+        }
         let (_, target) = self.window_bounds(0.0, 120.0);
         if end >= target.min(self.real_end()) { return None; }
         let bps = self.bitrate.load(Ordering::Relaxed).max(1);
@@ -2814,53 +2907,23 @@ impl Shared {
         threads.push(std::thread::spawn(move || operation(shared)));
     }
 
-    /// The contiguous resident bytes from `start` through `end` inclusive, at
-    /// most `CACHE_ONLY_MAX`. RAM and disk tiers only: never the origin, never
-    /// a live region, never a playhead or generation change.
-    fn read_resident_run(&self, start: u64, end: u64) -> Vec<u8> {
-        let limit = end.saturating_add(1).min(self.real_end())
-            .min(start.saturating_add(CACHE_ONLY_MAX));
-        let mut out = Vec::new();
-        let mut off = start;
-        let mut chunk = [0u8; 65536];
-        while off < limit {
-            let want = chunk.len().min((limit - off) as usize);
-            match self.read_passive_span(off, &mut chunk[..want])
-                .or_else(|| self.read_metadata_span(off, &mut chunk[..want]))
-                .or_else(|| read_cached_block(&self.hot, &self.cold, off, &mut chunk[..want])) {
-                Some(n) if n > 0 => {
-                    out.extend_from_slice(&chunk[..n]);
-                    off += n as u64;
-                }
-                _ => break,
-            }
-        }
-        out
+    /// Read directly into the caller's storage. No live region, playhead
+    /// change or origin fallback, including on an unaligned cold hit.
+    fn read_resident(&self, off: u64, out: &mut [u8]) -> Option<usize> {
+        self.read_passive_span(off, out)
+            .or_else(|| self.read_metadata_span(off, out))
+            .or_else(|| read_cached_block(&self.hot, &self.cold, off, out))
+            .filter(|&n| n > 0)
     }
 
     fn read_cached_span(&self, off: u64, len: u64) -> Option<Vec<u8>> {
         let len = len.min(self.inner.total.saturating_sub(off));
-        if len > 8 * BLOCK { return None; }
-        let mut bytes = Vec::with_capacity(len as usize);
-        let mut position = off;
-        while position < off + len {
-            let mut cached = [0u8; 65536];
-            let want = cached.len().min((off + len - position) as usize);
-            if let Some(amount) = self.read_passive_span(position, &mut cached[..want])
-                .or_else(|| self.read_metadata_span(position, &mut cached[..want]))
-                .or_else(|| self.cold.read_span(position, &mut cached[..want])) {
-                bytes.extend_from_slice(&cached[..amount]);
-                position += amount as u64;
-                continue;
-            }
-            let block = position / BLOCK;
-            let data = self.hot.lock().expect("hot").get(block).or_else(||
-                self.cold.get(block, BLOCK.min(self.real_end().saturating_sub(block * BLOCK))).map(Arc::new))?;
-            let within = (position % BLOCK) as usize;
-            let amount = (off + len - position).min(data.len().saturating_sub(within) as u64) as usize;
-            if amount == 0 { return None; }
-            bytes.extend_from_slice(&data[within..within + amount]);
-            position += amount as u64;
+        if len > 8 * BLOCK || self.resident_end(off, off + len) != off + len { return None; }
+        // Metadata callers need ownership of the final result only.
+        let mut bytes = vec![0; len as usize];
+        let mut done = 0;
+        while done < bytes.len() {
+            done += self.read_resident(off + done as u64, &mut bytes[done..])?;
         }
         Some(bytes)
     }
@@ -3071,6 +3134,7 @@ impl Shared {
         let idle_ms = std::env::var("NVP_ORIGIN_IDLE_MS").ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(8_000).clamp(1_000, 60_000);
+        let bounded_head = preopened.is_some() && opening_prefix.is_some();
         let mut preopened = preopened;
         let mut position = region.start;
         let mut assembler = BlockAssembler::new(region.start, BLOCK);
@@ -3121,6 +3185,7 @@ impl Shared {
             };
             let url = route.url.clone();
             if assist_file.is_some_and(|file| !file.matches(&url, self.real_end()) || self.throttled()
+                || now_secs() < self.cool_until.load(Ordering::Acquire)
                 || !self.metadata_valid.load(Ordering::Acquire) || route.ticket.is_some()) {
                 region.cancel.cancel();
                 self.signal();
@@ -3389,7 +3454,7 @@ impl Shared {
             if !route.ready(&response) { region.cancel.cancel(); self.signal(); return; }
             let media = (!region.metadata && !region.supply_assist && !slice
                 && (generation != PARALLEL_GEN || limit == self.inner.total))
-                .then(|| AssistFile::from_response(&response)).flatten()
+                .then(|| AssistFile::verified_response(&response)).flatten()
                 .filter(|file| file.total == self.real_end());
             let mut filling = false;
             let mut payload_rate = buffer::PayloadRate::default();
@@ -3511,7 +3576,8 @@ impl Shared {
                     break;
                 }
                 let want = output.len().min((limit - position) as usize);
-                if !filling {
+                let first_payload = !filling;
+                if first_payload {
                     if let Some(file) = &media {
                         self.start_measuring(&region, file.clone());
                         filling = true;
@@ -3603,7 +3669,7 @@ impl Shared {
                     }
                 }
                 region.publish(position, &output[..amount]);
-                if media.is_some() && position == response_start {
+                if media.is_some() && first_payload {
                     self.note_first_payload(&region, crate::origin::now_ms());
                 }
                 self.refetch.lock().expect("refetch guard").complete(position, position + amount as u64);
@@ -3703,6 +3769,18 @@ impl Shared {
             if !region.metadata && !slice && position == region.partition_end.load(Ordering::Acquire)
                 && position == region.limit.load(Ordering::Acquire) && position < self.real_end()
                 && (drained || !bounded_stream) && route.current() {
+                // The opening split can be inside a block. Keep its exact
+                // prefix readable when the completed primary leaves the
+                // stream table. The helper owns and saves the suffix.
+                if !region.supply_assist && !position.is_multiple_of(BLOCK) {
+                    let edge = if prefix.is_empty() { &mut assembler.buf } else { &mut prefix };
+                    if !edge.is_empty() {
+                        let start = position - edge.len() as u64;
+                        let mut span = ResidentSpan::default();
+                        span.push(Arc::new(std::mem::take(edge)));
+                        self.retain_passive_span(start, span);
+                    }
+                }
                 // A bounded response has reached EOF and its socket is back
                 // in the pool. An open-ended response cut at a provisional
                 // split had to close first. Never wait here for the peer.
@@ -3720,11 +3798,13 @@ impl Shared {
                 eprintln!("nvp: origin-reopen reason=decoder-starved offset={position}");
                 continue;
             }
-            if capped == Some(position) {
-                if drained { continue; }
-                retry_reason = Some("invalid capped opening body");
-            }
-            if drained && slice {
+            let completed_head = capped == Some(position);
+            if completed_head && !drained { retry_reason = Some("invalid capped opening body"); }
+            if completed_head && drained && !bounded_head { continue; }
+            // A previously opened, bounded size probe can now be the
+            // playback primary. It still needs explicit demand to spend
+            // a second GET beyond its original end.
+            if drained && (slice || bounded_head && completed_head) {
                 region.awaiting_demand.store(true, Ordering::Release);
                 region.read_ahead_waiting.store(true, Ordering::Release);
                 self.signal();
@@ -3969,9 +4049,7 @@ impl Shared {
                 bail!("cache read superseded");
             }
             let version = self.inner.link.version();
-            if let Some(amount) = self.read_passive_span(off, output)
-                .or_else(|| self.read_metadata_span(off, output))
-                .or_else(|| read_cached_block(&self.hot, &self.cold, off, output)) {
+            if let Some(amount) = self.read_resident(off, output) {
                 return Ok(amount);
             }
             if self.origin_reason.lock().expect("origin reason").is_some() {
@@ -4010,9 +4088,7 @@ impl Shared {
                 // The reader may have fallen behind the ring and still find
                 // its bytes assembled in hot/cold. Serve those first; only a
                 // real miss starts a new origin stream below.
-                if let Some(amount) = self.read_passive_span(off, output)
-                    .or_else(|| self.read_metadata_span(off, output))
-                    .or_else(|| read_cached_block(&self.hot, &self.cold, off, output)) {
+                if let Some(amount) = self.read_resident(off, output) {
                     return Ok(amount);
                 }
                 if region.error().is_some() {
@@ -4072,9 +4148,7 @@ impl Shared {
                 bail!("cache read superseded");
             }
             let version = self.inner.link.version();
-            if let Some(amount) = self.read_passive_span(off, output)
-                .or_else(|| self.read_metadata_span(off, output))
-                .or_else(|| read_cached_block(&self.hot, &self.cold, off, output)) {
+            if let Some(amount) = self.read_resident(off, output) {
                 self.signal();
                 return Ok(amount);
             }
@@ -4155,9 +4229,7 @@ impl Shared {
                 Err(std::sync::TryLockError::Poisoned(_)) => panic!("passive gate"),
             }
         };
-        if let Some(amount) = self.read_passive_span(off, output)
-            .or_else(|| self.read_metadata_span(off, output))
-            .or_else(|| read_cached_block(&self.hot, &self.cold, off, output)) {
+        if let Some(amount) = self.read_resident(off, output) {
             return Ok(amount);
         }
         let mut rewalled = false;
@@ -4198,6 +4270,7 @@ impl Shared {
                     return Ok(got);
                 }
                 RangePiece::Status(status, throttled) => {
+                    if matches!(status, 429 | 503) { self.stop_optional_transfers(); }
                     self.inner.link.notice_status(status);
                     if throttled { continue; }
                     // An expired CDN token: unpin once and re-walk through the
@@ -4369,13 +4442,14 @@ impl Shared {
         let mut readers = self.assist_readers.lock().expect("assist readers");
         readers.retain(|r| r.stream.strong_count() > 0 && !r.owns(primary));
         readers.push(AssistReader {
-            stream: Arc::downgrade(primary), file, sample: AssistSample::default(),
+            stream: Arc::downgrade(primary), file, sample: AssistSample::default(), has_payload: false,
         });
     }
 
     fn note_first_payload(&self, primary: &Arc<crate::streaming::Region>, now: u64) {
         let mut readers = self.assist_readers.lock().expect("assist readers");
         let Some(reader) = readers.iter_mut().find(|r| r.owns(primary)) else { return; };
+        reader.has_payload = true;
         reader.sample = AssistSample {
             stream: Arc::downgrade(primary), epoch: self.epoch.load(Ordering::Acquire),
             since_ms: now, position: primary.position.load(Ordering::Acquire), ..Default::default()
@@ -4397,10 +4471,10 @@ impl Shared {
         }
     }
 
-    fn filling_primary(&self, cursor: u64) -> Option<Arc<crate::streaming::Region>> {
+    fn filling_primary(&self, cursor: u64, opening: bool) -> Option<Arc<crate::streaming::Region>> {
         let primary = {
             let regions = self.streams.regions.lock().expect("origin streams");
-            let mut active = regions.iter().filter(|r| active_lane(r));
+            let mut active = regions.iter().filter(|r| active_lane(r) && !(opening && r.metadata));
             let first = active.next()?;
             if first.metadata || first.supply_assist || active.next().is_some() { return None; }
             first.clone()
@@ -4420,6 +4494,7 @@ impl Shared {
     }
 
     fn assist_fill(&self) {
+        self.check_preheats();
         let Ok(_request) = self.request_gate.try_lock() else {
             // A reserve event can race the proxy's short ownership update.
             // Retry that observation promptly without blocking the proxy.
@@ -4437,6 +4512,10 @@ impl Shared {
         let epoch = self.epoch.load(Ordering::Relaxed);
         let settle_until = self.settle_until.load(Ordering::Relaxed);
         let report = *self.player_reserve.lock().expect("player reserve");
+        if self.opening_demand(report, now, epoch) {
+            self.assist_opening(now, epoch, report.is_some());
+            return;
+        }
         if let Some(report) = report {
             self.assist_player_demand(report, now, epoch, settle_until);
             return;
@@ -4459,7 +4538,7 @@ impl Shared {
             target.min(cursor.saturating_add(self.demand_ahead(
                 self.seed.load(Ordering::Relaxed))))
         } else { target };
-        let Some(region) = self.filling_primary(cursor) else {
+        let Some(region) = self.filling_primary(cursor, false) else {
             self.reset_assist_sample();
             return;
         };
@@ -4502,6 +4581,80 @@ impl Shared {
                 at_epoch == epoch && now.saturating_sub(at) <= 5_000)
     }
 
+    /// mpv reports seeking while waiting for its first picture, even on
+    /// Play from zero. A real seek, an unattended warm or a paused/stale
+    /// client must never turn that exception into speculative demand.
+    fn opening_demand(&self, report: Option<PlayerReserve>, now: u64, epoch: u64) -> bool {
+        if epoch != 0 || self.resume_byte.load(Ordering::Acquire) != 0
+            || !self.read_started.load(Ordering::Acquire)
+            || !self.owns_playhead(self.req_gen.load(Ordering::Acquire))
+            || self.last_seek.lock().expect("last seek").is_some()
+            || self.committed_seek.lock().expect("committed seek").is_some()
+            || now < self.settle_until.load(Ordering::Acquire) { return false; }
+        let frame = self.startup.frame_seen();
+        if frame && self.duration_us.load(Ordering::Acquire) > 0 && (report.is_some()
+            || self.media_position.lock().expect("media position").is_some()
+                && self.started.elapsed().as_secs() >= 60) {
+            return false;
+        }
+        match report {
+            Some(r) => self.decoder_starved(r, now, epoch)
+                || r.playing(now, epoch) && r.ahead.is_some_and(|s| s <= 0.5),
+            // No heartbeat yet. Require a live playback GET at the pump
+            // frontier, never a header parser or a primed connection.
+            None => self.owner_conn.load(Ordering::Acquire) != 0,
+        }
+    }
+
+    fn assist_opening(&self, now: u64, epoch: u64, reported: bool) {
+        if self.window_full.load(Ordering::Acquire) || self.throttled()
+            || now_secs() < self.cool_until.load(Ordering::Acquire)
+            || self.origin_reason.lock().expect("origin reason").is_some()
+            || self.buffered_ahead_secs() >= 2.0 { return; }
+        if self.assist_partition.lock().expect("assist partition").is_some() {
+            if let Some(shared) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+                if let Some(job) = self.third_lane(now, epoch, 0.0, true) { shared.start_assist(job); }
+            }
+            return;
+        }
+        let cursor = self.cursor.load(Ordering::Acquire);
+        let Some(primary) = self.filling_primary(cursor, true) else { return; };
+        let position = primary.position.load(Ordering::Acquire);
+        if position <= primary.start || primary.partition_end.load(Ordering::Acquire) != u64::MAX
+            || !reported && position >= primary.demand_end.load(Ordering::Acquire)
+                && position.saturating_sub(cursor) > 65_536 { return; }
+        let known = self.duration_us.load(Ordering::Acquire) > 0;
+        let bps = if known { self.seed.load(Ordering::Acquire) } else { self.bitrate.load(Ordering::Acquire) }.max(1);
+        let setup = self.assist_ttfb_ms.load(Ordering::Relaxed);
+        let (short, file) = {
+            let mut readers = self.assist_readers.lock().expect("assist readers");
+            let Some(reader) = readers.iter_mut().find(|r| r.owns(&primary) && r.has_payload) else { return; };
+            let sample = &mut reader.sample;
+            let tick = sample.last_tick.replace((now, position)).and_then(|(at, from)| {
+                let ms = now.checked_sub(at)?;
+                (250..=1_000).contains(&ms).then(|| position.saturating_sub(from).saturating_mul(1_000) / ms)
+            });
+            let Some(rate) = sample.shortage(epoch, now, 0, &primary, bps as f64 / 8.0,
+                AssistDemand::Opening) else { return; };
+            let Some(short) = buffer::opening_shortfall(rate, tick.max(primary.speed(now)),
+                known.then_some(bps), setup) else { return; };
+            (short, reader.file.clone())
+        };
+        // The current route must itself have proved an exact original 206.
+        // A size hint, a successful HEAD or a resolved redirect is insufficient.
+        if !self.validated_file().is_some_and(|v| v.file == file) { return; }
+        let stride = assist_stride(bps);
+        let stalled = short.rate == 0.0;
+        let split = if stalled { position } else { position.saturating_add(short.tail_bytes.min(stride)) };
+        let end = split.saturating_add(short.helper_bytes(stride, setup)).min(self.assist_ceiling(cursor, bps));
+        let kind = if stalled { AssistKind::Handoff } else { AssistKind::Opening };
+        let probe = buffer::AssistProbe::new(short.rate as u64, bps / 8);
+        let Some(end) = self.assign_assist(primary, file, split, end, epoch, kind, probe) else { return; };
+        self.supply_assists.fetch_add(1, Ordering::Relaxed);
+        *self.last_supply_assist.lock().expect("last supply assist") = Some((epoch, now));
+        eprintln!("nvp: origin-assist mode=opening split={split} end={end} fill_Bps={:.0}", short.rate);
+    }
+
     /// A measured shortage at the decoder is playback demand. This lane
     /// takes only the next few seconds of the same file and still goes
     /// through the ordinary host, socket, shared-slot and Retry-After gates.
@@ -4513,17 +4666,7 @@ impl Shared {
         let starved = self.decoder_starved(report, now, epoch);
         if !report.playing(now, epoch) && !starved {
             self.reset_assist_sample();
-            let cursor = self.cursor.load(Ordering::Acquire);
-            let released: Vec<_> = self.streams.regions.lock().expect("origin streams").iter()
-                .filter(|lane| lane.supply_assist && lane.start > cursor && active_lane(lane))
-                .cloned().collect();
-            for lane in released {
-                lane.cancel.cancel();
-                let at = lane.position.load(Ordering::Acquire);
-                let end = lane.limit.load(Ordering::Acquire);
-                eprintln!("nvp: origin-assist-cancel reason={} at={at} end={end}", report.idle_reason(now, epoch));
-            }
-            self.release_cancelled_assist(&self.streams.regions.lock().expect("origin streams"));
+            self.cancel_future_assists(report.idle_reason(now, epoch));
             return;
         }
         let full = self.window_full.load(Ordering::Relaxed);
@@ -4538,15 +4681,17 @@ impl Shared {
             return;
         }
         if self.assist_partition.lock().expect("assist partition").is_some() {
-            if let Some(shared) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
-                if let Some(job) = self.third_lane(now, epoch, report, starved) {
-                    shared.start_assist(job);
+            if frame {
+                if let Some(shared) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+                    if let Some(job) = self.third_lane(now, epoch, report.ahead.unwrap_or_default(), starved) {
+                        shared.start_assist(job);
+                    }
                 }
             }
             return;
         }
         let cursor = self.cursor.load(Ordering::Acquire);
-        let Some(primary) = self.filling_primary(cursor) else {
+        let Some(primary) = self.filling_primary(cursor, false) else {
             self.reset_assist_sample();
             return;
         };
@@ -4604,7 +4749,7 @@ impl Shared {
         if self.epoch.load(Ordering::Acquire) != epoch { return Err("epoch"); }
         if self.superseded(generation) { return Err("superseded"); }
         if self.throttled() { return Err("provider-cooldown"); }
-        if kind != AssistKind::Handoff && now_secs() < self.cool_until.load(Ordering::Relaxed) {
+        if now_secs() < self.cool_until.load(Ordering::Acquire) {
             return Err("recent-provider-pressure");
         }
         if !self.size_confirmed.load(Ordering::Acquire) { return Err("unknown-length"); }
@@ -4630,7 +4775,17 @@ impl Shared {
         }
         if policy.busy_connections() >= CONN_CAP { return Err("busy-sockets"); }
         if policy.busy_connections_for(key) >= CONN_CAP { return Err("busy-host"); }
-        if kind != AssistKind::Background {
+        if kind == AssistKind::Preheat {
+            if !self.assist_host(&uri) { return Err("unverified-media-host"); }
+            if !policy.media_lane_ready(self.scope, key) { return Err("media-busy"); }
+            // A checked-in seek socket already owns a shared lease. A
+            // fresh background dial must leave a position for playback.
+            if !policy.has_idle_socket(self.scope, &uri)
+                && (policy.busy_connections() >= CONN_CAP - 1
+                    || !policy.background_ready(self.scope, key, file_id, generation)) {
+                return Err("background-admission");
+            }
+        } else if kind != AssistKind::Background {
             if !self.assist_host(&uri) { return Err("unverified-media-host"); }
             if !policy.can_reopen_media(self.scope, key, file_id) { return Err("media-admission"); }
         } else {
@@ -4653,10 +4808,11 @@ impl Shared {
 
     /// The third media lane owns only the next unclaimed range. Do not cut
     /// either working response or infer capacity from process-wide traffic.
-    fn third_lane(&self, now: u64, epoch: u64, report: PlayerReserve, starved: bool) -> Option<AssistJob> {
+    fn third_lane(&self, now: u64, epoch: u64, player_ahead: f64, starved: bool) -> Option<AssistJob> {
         let bps = self.bitrate.load(Ordering::Acquire);
-        if bps < 64_000_000 || self.throttled() || now_secs() < self.cool_until.load(Ordering::Relaxed)
-            || !self.startup.frame_seen() || !starved && !report.playing(now, epoch) { return None; }
+        if bps < 64_000_000 || self.throttled() || now_secs() < self.cool_until.load(Ordering::Relaxed) {
+            return None;
+        }
         let (first, second, rate) = {
             let slot = self.assist_partition.lock().expect("assist partition");
             let pair = slot.as_ref().filter(|p| p.epoch == epoch && p.extra.is_none())?;
@@ -4666,7 +4822,7 @@ impl Shared {
         let required = buffer::scene_rate(self.index.lock().expect("index").as_deref(),
             cursor, bps as f64 / 8.0);
         if rate as f64 >= required || !starved
-            && self.buffered_ahead_secs() + report.ahead.unwrap_or_default() >= ASSIST_RESERVE_S {
+            && self.buffered_ahead_secs() + player_ahead >= ASSIST_RESERVE_S {
             return None;
         }
         let validated = self.validated_file()?;
@@ -4723,9 +4879,12 @@ impl Shared {
             // A park or retry can replace the sample during admission
             // without replacing the Region or changing the URL.
             if !readers.iter().any(|r| r.owns(&primary) && r.file == file
+                && (kind != AssistKind::Opening || r.has_payload)
                 && r.sample.stream.ptr_eq(&r.stream) && r.sample.epoch == epoch)
                 || !active_lane(&primary) || !regions.iter().any(|r| Arc::ptr_eq(r, &primary))
-                || regions.iter().any(|r| !Arc::ptr_eq(r, &primary) && active_lane(r))
+                || regions.iter().filter(|r| active_lane(r)).count() >= CONN_CAP
+                || regions.iter().any(|r| !Arc::ptr_eq(r, &primary) && active_lane(r)
+                    && !(kind == AssistKind::Opening && r.metadata))
                 || split > old_limit || (handoff && split != position)
                 || (!handoff && split.saturating_sub(position) < 65_536) { return None; }
             if regions.len() >= CONN_CAP { regions.retain(|r| active_lane(r)); }
@@ -4832,15 +4991,18 @@ impl Shared {
     fn next_partition(&self, finished: &Arc<crate::streaming::Region>, file: &AssistFile, revision: u64,
         now: u64) -> Result<AssistJob, &'static str> {
         let epoch = self.epoch.load(Ordering::Acquire);
-        let report = (*self.player_reserve.lock().expect("player reserve")).ok_or("no-report")?;
-        let starved = self.decoder_starved(report, now, epoch);
-        if !self.startup.frame_seen() && !(starved && self.resume_byte.load(Ordering::Acquire) > 0) {
-            return Err("before-frame");
+        let report = *self.player_reserve.lock().expect("player reserve");
+        if !self.opening_demand(report, now, epoch) {
+            let report = report.ok_or("no-report")?;
+            let starved = self.decoder_starved(report, now, epoch);
+            if !self.startup.frame_seen() && !(starved && self.resume_byte.load(Ordering::Acquire) > 0) {
+                return Err("before-frame");
+            }
+            if !starved && !report.playing(now, epoch) { return Err(report.idle_reason(now, epoch)); }
         }
-        if !starved && !report.playing(now, epoch) { return Err(report.idle_reason(now, epoch)); }
         if self.window_full.load(Ordering::Acquire) { return Err("window-full"); }
         if self.origin_reason.lock().expect("origin reason").is_some() { return Err("origin-failure"); }
-        if self.buffered_ahead_secs() + report.ahead.unwrap_or_default() >= ASSIST_RESERVE_S {
+        if self.buffered_ahead_secs() + report.and_then(|r| r.ahead).unwrap_or_default() >= ASSIST_RESERVE_S {
             return Err("reserve-full");
         }
         let generation = self.assist_generation(file, epoch, AssistKind::Playback)?;
@@ -5059,9 +5221,15 @@ impl Shared {
     fn assist_block_present(&self, block: u64, split: u64) -> bool {
         let base = block * BLOCK;
         let start = base.max(split);
-        if self.hot.lock().expect("hot").map.contains_key(&block)
-            || self.cold.index.lock().expect("cold index").get(&block)
-                .is_some_and(|&(_, length, at)| at + length > start - base) { return true; }
+        if self.hot.lock().expect("hot").map.contains_key(&block) { return true; }
+        {
+            let index = self.cold.index.lock().expect("cold index");
+            if index.get(&block).is_some_and(|&(_, length, at)| at + length > start - base)
+                || index.preheated_at(start).is_some()
+                || index.preheated.range(start..base.saturating_add(BLOCK)).next().is_some() {
+                return true;
+            }
+        }
         let overlaps = |(offset, span): &(u64, ResidentSpan)| *offset < base.saturating_add(BLOCK)
             && offset.saturating_add(span.len() as u64) > start;
         self.passive_spans.lock().expect("passive spans").iter()
@@ -5310,17 +5478,36 @@ impl Shared {
         now_secs() < self.throttle_until.load(Ordering::Relaxed)
     }
 
+    fn cancel_future_assists(&self, reason: &str) {
+        let cursor = self.cursor.load(Ordering::Acquire);
+        let released: Vec<_> = self.streams.regions.lock().expect("origin streams").iter()
+            .filter(|lane| lane.supply_assist && lane.start > cursor && active_lane(lane))
+            .cloned().collect();
+        for lane in released {
+            lane.cancel.cancel();
+            let at = lane.position.load(Ordering::Acquire);
+            let end = lane.limit.load(Ordering::Acquire);
+            eprintln!("nvp: origin-assist-cancel reason={reason} at={at} end={end}");
+        }
+        self.release_cancelled_assist(&self.streams.regions.lock().expect("origin streams"));
+    }
+
+    fn stop_optional_transfers(&self) {
+        self.cool_until.fetch_max(now_secs().saturating_add(60), Ordering::Release);
+        self.cancel_preheats();
+        self.cancel_future_assists("provider-pressure");
+    }
+
     /// request_since already charged the final response to the host policy
     /// and shared lease once. Mirror its deadline solely for the local pump.
     fn provider_pressure(&self, response: &crate::metrics::Response) -> bool {
         let status = response.status().as_u16();
         if !matches!(status, 429 | 503) { return false; }
-        let now = now_secs();
-        self.cool_until.fetch_max(now.saturating_add(60), Ordering::Relaxed);
+        self.stop_optional_transfers();
         if !throttle_status(status, response.headers().contains_key("retry-after")) { return false; }
         let key = crate::origin::key(response.get_uri());
         if let Some(seconds) = crate::origin::policy_for(self.scope).wait_remaining(self.scope, Some(key)).1 {
-            self.throttle_until.fetch_max(now.saturating_add(seconds), Ordering::Relaxed);
+            self.throttle_until.fetch_max(now_secs().saturating_add(seconds), Ordering::Relaxed);
         }
         true
     }
@@ -5867,6 +6054,7 @@ impl Shared {
             SeekAction::Near
         } else { intent };
         if action == SeekAction::Seek {
+            self.cancel_preheats();
             *self.last_seek.lock().expect("last seek") = Some((start, std::time::Instant::now()));
             // Even a completely resident click must wake the old budget
             // waiter. There may be no new GET to publish this generation.
@@ -6287,6 +6475,14 @@ impl AssistFile {
         Some(Self { identity, total, etag })
     }
 
+    fn verified_response(response: &ureq::http::Response<ureq::Body>) -> Option<Self> {
+        let file = Self::from_response(response)?;
+        let headers = response.headers();
+        (original_representation(headers) && headers.get("etag") == file.etag.as_ref()
+            && headers.get("content-range").and_then(|v| v.to_str().ok()).is_some_and(|range|
+                valid_original_range(range, file.total, response.body().content_length()))).then_some(file)
+    }
+
     fn matches(&self, url: &str, total: u64) -> bool {
         self.total == total && self.identity == assist_identity(url, self.etag.is_some())
     }
@@ -6417,6 +6613,7 @@ struct AssistReader {
     stream: std::sync::Weak<crate::streaming::Region>,
     file: AssistFile,
     sample: AssistSample,
+    has_payload: bool,
 }
 
 struct AssistJob {
@@ -6580,13 +6777,13 @@ struct AssistDecision {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AssistKind { Background, Playback, Handoff }
+enum AssistKind { Background, Opening, Playback, Handoff, Preheat }
 
 /// A playing client may report the same low reserve across several control
 /// ticks. Only an explicit decoder wait makes a one-second rate sample
 /// sufficient on its own. Drain independently detects falling heartbeats.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AssistDemand { Background, Playing, Starved }
+enum AssistDemand { Background, Opening, Playing, Starved }
 
 impl AssistSample {
     /// Sample the current body even during seek settle. Only measured
@@ -6664,7 +6861,7 @@ impl AssistSample {
         let elapsed = now.saturating_sub(self.since_ms);
         let delivered = position.saturating_sub(self.position);
         if now < settle_until && demand == AssistDemand::Background { return None; }
-        let enough = elapsed >= 2_000 && delivered >= 4 * BLOCK;
+        let enough = elapsed >= OPENING_SAMPLE_MS && (demand == AssistDemand::Opening || delivered >= 4 * BLOCK);
         let sustained = demand != AssistDemand::Background && elapsed >= 3_000;
         let urgent = demand == AssistDemand::Starved && elapsed >= URGENT_SAMPLE_MS
             && delivered > 0 && self.position > region.start;
@@ -7031,6 +7228,189 @@ impl BlockAssembler {
     }
 }
 
+impl Shared {
+    fn preheat_ready(&self, epoch: u64, minimum: f64) -> Result<(), &'static str> {
+        let now = crate::origin::now_ms();
+        let report = (*self.player_reserve.lock().expect("player reserve")).ok_or("no-report")?;
+        let urgent = self.urgent.lock().expect("urgent").off;
+        if self.epoch.load(Ordering::Acquire) != epoch || report.seeking
+            || now < self.settle_until.load(Ordering::Acquire)
+            || self.ahead_hold.load(Ordering::Acquire)
+            || (urgent != NO_URGENT && self.cursor.load(Ordering::Acquire) <= urgent)
+            || self.committed_seek.lock().expect("committed seek").as_ref()
+                .is_some_and(|seek| now.saturating_sub(seek.at_ms) < SEEK_SETTLE_MS) {
+            return Err("seek-active");
+        }
+        if !self.startup.frame_seen() || !self.read_started.load(Ordering::Acquire)
+            || !self.owns_playhead(self.req_gen.load(Ordering::Acquire)) || !report.playing(now, epoch)
+            || self.decoder_starved(report, now, epoch) { return Err("not-playing"); }
+        if self.throttled() || now_secs() < self.cool_until.load(Ordering::Acquire)
+            || self.origin_reason.lock().expect("origin reason").is_some()
+            || self.fail_run.load(Ordering::Acquire) > 0
+            || crate::origin::policy_for(self.scope).background_paused() {
+            return Err("provider-pressure");
+        }
+        // The demuxer and the contiguous bytes beyond its read cursor
+        // are disjoint. Never count future islands or the target itself.
+        let reserve = report.ahead.unwrap_or_default() + self.buffered_ahead_secs();
+        if !reserve.is_finite() || reserve < minimum { return Err("low-reserve"); }
+        Ok(())
+    }
+
+    fn preheat_missing(&self, start: u64, end: u64) -> Result<u64, &'static str> {
+        if self.hover.lock().expect("hover").iter().any(|(at, bytes)|
+            *at <= start && at.saturating_add(bytes.len() as u64) >= end) {
+            return Err("already-cached");
+        }
+        let mut at = start;
+        loop {
+            at = self.resident_end(at, end);
+            if at >= end { return Err("already-cached"); }
+            // The very latest bytes can still be in the live ring. A
+            // promise to fill the range is not a cache hit.
+            let mut probe = [0; 1];
+            let regions = self.streams.regions.lock().expect("origin streams");
+            let next = regions.iter().filter(|r| r.read(at, &mut probe) == 1)
+                .map(|r| r.position.load(Ordering::Acquire)).max().unwrap_or(at);
+            if next > at {
+                at = next.min(end);
+                continue;
+            }
+            if regions.iter().any(|r| r.filling(at, end)) { return Err("in-flight"); }
+            return Ok(at);
+        }
+    }
+
+    fn preheat_limit(&self, start: u64) -> u64 {
+        let cursor = self.cursor.load(Ordering::Acquire);
+        let limits = self.write_limits(cursor);
+        // Upcoming chapters may be outside the continuous read-ahead
+        // window. Charge the same forward allowance, never extend it.
+        if start >= cursor { limits.ahead } else { limits.history }
+    }
+
+    fn queue_preheat(&self, at_s: f64, duration_s: f64) -> Result<(), &'static str> {
+        let index = self.index.lock().expect("index").clone();
+        let grid = self.preview_index.get().or(index.as_deref())
+            .filter(|grid| grid.total == self.real_end()).ok_or("no-index")?;
+        let (start, end) = preheat_span(grid, at_s, duration_s).ok_or("invalid-target")?;
+        let missing = self.preheat_missing(start, end)?;
+        let _gate = self.request_gate.try_lock().map_err(|_| "playback-busy")?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.preheat_ready(epoch, PREHEAT_START_S)?;
+        let file = self.validated_file().ok_or("unverified-file")?;
+        let generation = self.assist_generation(&file.file, epoch, AssistKind::Preheat)?;
+        let uri = file.url.parse().map_err(|_| "invalid-url")?;
+        let mut queue = self.preheats.lock().expect("preheat queue");
+        if queue.iter().any(|job| start < job.end && job.start < end) { return Err("in-flight"); }
+        if queue.len() >= PREHEAT_TARGETS { return Err("queue-full"); }
+        let pending: u64 = queue.iter().map(|job| job.end - job.start).sum();
+        if self.cold.writable_until(self.preheat_limit(missing)) < pending + (end - missing) {
+            return Err("disk-budget");
+        }
+        queue.push_back(Arc::new(Preheat {
+            start, end, epoch, generation, file, uri, cancel: Arc::default(),
+        }));
+        drop(queue);
+        self.signal();
+        Ok(())
+    }
+
+    fn cancel_preheats(&self) {
+        // Drop the queue lock before shutting down a blocked read or dial.
+        let jobs = std::mem::take(&mut *self.preheats.lock().expect("preheat queue"));
+        for job in jobs { job.cancel.cancel(); }
+    }
+
+    fn check_preheats(&self) {
+        let active = self.preheats.lock().expect("preheat queue").front().cloned();
+        let Some(job) = active else { return; };
+        let policy = crate::origin::policy_for(self.scope);
+        if !self.speculative_current(&job.file, job.epoch, job.generation, &job.cancel)
+            || self.preheat_ready(job.epoch, PREHEAT_STOP_S).is_err()
+            || !policy.media_lane_ready(self.scope, crate::origin::key(&job.uri))
+            || crate::transfer_slots::cooling_down(job.uri.host().unwrap_or("")) {
+            self.cancel_preheats();
+        }
+    }
+
+    /// Run one target on the existing background worker. Keep the active
+    /// target in the queue until completion, including while blocked in I/O.
+    fn run_preheat(&self) -> bool {
+        let active = self.preheats.lock().expect("preheat queue").front().cloned();
+        let Some(job) = active else { return false; };
+        // Background transport uses generation zero. The job still checks
+        // its admitting generation without becoming a playhead waiter.
+        crate::transport::scoped_scope(self.scope, || crate::transport::background(||
+            crate::transport::owned(job.cancel.clone(), || self.fetch_preheat(&job))));
+        let mut queue = self.preheats.lock().expect("preheat queue");
+        if queue.front().is_some_and(|front| Arc::ptr_eq(front, &job)) { queue.pop_front(); }
+        true
+    }
+
+    fn fetch_preheat(&self, job: &Preheat) {
+        let current = || self.speculative_current(&job.file, job.epoch, job.generation, &job.cancel);
+        if !current() || self.preheat_ready(job.epoch, PREHEAT_START_S).is_err()
+            || self.assist_generation(&job.file.file, job.epoch, AssistKind::Preheat) != Ok(job.generation) {
+            return;
+        }
+        let Ok(start) = self.preheat_missing(job.start, job.end) else { return; };
+        let length = job.end - start;
+        if length == 0 || length > PREHEAT_BYTES
+            || self.cold.writable_until(self.preheat_limit(start)) < length { return; }
+        let policy = crate::origin::policy_for(self.scope);
+        let file = crate::origin::file_identity(&job.file.url);
+        let request = ranged_request_with_agent(&self.seek_agent, &job.file.url, start, length)
+            .config().max_redirects(0).build();
+        // Charge once on the same thread that checks out the seek pool.
+        // A pooled admission cannot silently turn into a fresh connection.
+        if !current() || !policy.try_scene_preview(self.scope, &job.uri, file, job.generation) { return; }
+        let Ok(mut response) = crate::transport::preadmitted(||
+            crate::metrics::request(request, start, length)) else { return; };
+        if self.provider_pressure(&response) || !current()
+            || !job.file.accepts(&response, start, job.end) { return; }
+        let mut bytes = vec![0; length as usize];
+        let mut body = response.reader();
+        let mut have = 0;
+        while have < bytes.len() {
+            if !current() { return; }
+            let stop = (have + 65_536).min(bytes.len());
+            let Ok(n) = body.read(&mut bytes[have..stop]) else { return; };
+            if n == 0 { return; }
+            have += n;
+            self.fetched.fetch_add(n as u64, Ordering::Relaxed);
+            self.spec_grid.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if !current() || !matches!(body.read(&mut [0; 1]), Ok(0)) { return; }
+        drop(body);
+        drop(response);
+        self.install_preheat(job, start, &bytes);
+    }
+
+    fn install_preheat(&self, job: &Preheat, start: u64, bytes: &[u8]) {
+        let current = || self.speculative_current(&job.file, job.epoch, job.generation, &job.cancel)
+            && self.preheat_ready(job.epoch, PREHEAT_STOP_S).is_ok()
+            && crate::origin::policy_for(self.scope).media_lane_ready(self.scope, crate::origin::key(&job.uri))
+            && !crate::transfer_slots::cooling_down(job.uri.host().unwrap_or(""));
+        let len = bytes.len() as u64;
+        if len == 0 || len > PREHEAT_BYTES || start < job.start
+            || start.checked_add(len) != Some(job.end) || !current() { return; }
+        // Append once with no playback locks held. Publish all the exact
+        // offsets atomically only if the seek and source still match.
+        let disk = {
+            let _writer = self.cold.writer.lock().expect("cold writer");
+            let limit = self.preheat_limit(start);
+            if job.cancel.cancelled() || self.cold.writable_until(limit) < len { return; }
+            let Some(disk) = self.cold.append_locked(bytes, limit) else { return; };
+            disk
+        };
+        let _gate = self.request_gate.lock().expect("request gate");
+        if !current() { return; }
+        self.cold.publish_preheat(start, job.end, disk);
+        self.signal();
+    }
+}
+
 fn prefetch_loop(s: Arc<Shared>) {
     speculative_loop(s);
 }
@@ -7041,6 +7421,7 @@ fn speculative_loop(s: Arc<Shared>) {
         if s.inner.stop.load(Ordering::Relaxed) { return; }
         let job = s.prefetch.lock().expect("prefetch").take();
         let Some(job) = job else {
+            if s.run_preheat() { continue; }
             if !s.park() { return; }
             continue;
         };
@@ -8161,6 +8542,7 @@ impl Cache {
             spec_hover: AtomicU64::new(0),
             spec_grid: AtomicU64::new(0),
             prefetch: Mutex::new(None),
+            preheats: Mutex::new(VecDeque::new()),
             prediction: Mutex::new(Prediction::default()),
             grid_requests: Mutex::new(VecDeque::new()),
             prefetch_gen: AtomicU64::new(0),
@@ -8241,7 +8623,14 @@ impl Cache {
         let priority = crate::transport::Priority::current();
         let opening = if head_len > 0 && shared.read_cached_span(0, head_len).is_none() {
             let region = shared.register_stream(0, head_len, true, true)?;
-            let choice = can_grow_opening(&priority, head_res.is_some(),
+            // Unknown sizes arrive with a bounded 206 already in hand.
+            // Only a fully verified prefix may join the same zero-start
+            // path as an open-ended response. It never redials byte zero.
+            let must_stay_bounded = head_res.as_ref().is_some_and(|res|
+                res.body().content_length() != Some(head_len)
+                    || !AssistFile::verified_response(res).is_some_and(|file|
+                        file.total == info.len && file.accepts(res, 0, head_len)));
+            let choice = can_grow_opening(&priority, must_stay_bounded,
                 !info.unstable && !reprobe && (info.measured || size_hint == Some(info.len)),
                 head_len, info.len).then(|| {
                 let (selected, receiver) = std::sync::mpsc::channel();
@@ -8250,7 +8639,7 @@ impl Cache {
                 });
                 // Session::load or the first GET normally resolves this
                 // immediately. An unattended probe still gets its bounded head.
-                let managed = crate::transport::current_cancellation().is_some() && size_hint.is_some();
+                let managed = crate::transport::current_cancellation().is_some();
                 (receiver, std::time::Duration::from_millis(if managed { 1000 } else { 10 }))
             });
             Some((region, choice))
@@ -8342,6 +8731,7 @@ impl Cache {
     pub(crate) fn commit_seek(&self, fence: u64, seconds: Option<f64>, offset: Option<u64>) {
         let s = &self.shared;
         let _request = s.request_gate.lock().expect("request gate");
+        s.cancel_preheats();
         let window = s.seek_window(seconds, offset);
         *s.committed_seek.lock().expect("committed seek") = Some(CommittedSeek {
             at_ms: crate::origin::now_ms(), generation: s.req_gen.load(Ordering::Acquire),
@@ -8365,6 +8755,7 @@ impl Cache {
             || old.seeking != seeking || next.ahead < old.ahead || old.ahead.is_none());
         *report = Some(next);
         drop(report);
+        self.shared.check_preheats();
         if wake { self.shared.wake_control(); }
     }
 
@@ -8375,6 +8766,7 @@ impl Cache {
         *self.shared.decoder_need.lock().expect("decoder need") = waiting.then(||
             (self.shared.epoch.load(Ordering::Acquire), now));
         if waiting {
+            self.shared.cancel_preheats();
             self.shared.wake_control();
             self.shared.log_starved_lanes(now);
         }
@@ -8544,6 +8936,7 @@ impl Cache {
 
     fn reset_route_failure(&self, previous: &str, url: &str) {
         let s = &self.shared;
+        s.cancel_preheats();
         let key = |target: &str| target.parse::<ureq::http::Uri>().ok().map(|uri| crate::origin::key(&uri));
         let (old, new) = (key(previous), key(url));
         let policy = crate::origin::policy_for(s.scope);
@@ -8624,6 +9017,10 @@ impl Cache {
 
     pub fn prefetch(&self, at: f64, bytes: u64) {
         self.shared.request_prefetch_range(self.shared.byte_for_time(at), bytes);
+    }
+
+    pub(crate) fn preheat_range(&self, at_s: f64, duration_s: f64) -> Result<(), &'static str> {
+        self.shared.queue_preheat(at_s, duration_s)
     }
 
     pub fn grid(&self, times: &[f64]) {
@@ -8738,9 +9135,9 @@ impl Shared {
         let mut rd = BufReader::new(conn.try_clone()?);
         let client = conn.try_clone()?;
         let mut w = conn;
-        // One buffer per connection, reused across every request on it: a
-        // 256 KiB zeroed allocation per range was pure churn on the seek path.
-        let mut buf = vec![0u8; 64 * 1024];
+        // One buffer for the lifetime of the client, including cache-only
+        // probes and cold seeks across keep-alive requests.
+        let mut buf = vec![0u8; CLIENT_READ_BYTES];
         loop {
             let mut line = String::new();
             if rd.read_line(&mut line)? == 0 {
@@ -8803,20 +9200,28 @@ impl Shared {
             // read-ahead, or opens an origin request. A miss is a 416, and a
             // partial hit is an honest short 206 the reader re-requests past.
             if cache_only && !head {
-                let bytes = self.read_resident_run(start, end);
-                if bytes.is_empty() {
+                let stop = self.resident_end(start, end.saturating_add(1).min(start.saturating_add(CACHE_ONLY_MAX)));
+                if stop == start {
                     write!(w, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
                     return Ok(());
                 }
-                let last = start + bytes.len() as u64 - 1;
+                let last = stop - 1;
                 let hdr = format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
                      Accept-Ranges: bytes\r\nContent-Range: bytes {start}-{last}/{total}\r\n{}",
-                    self.inner.ctype, bytes.len(),
+                    self.inner.ctype, stop - start,
                     if close { "Connection: close\r\n\r\n" } else { "Connection: keep-alive\r\n\r\n" });
-                if w.write_all(hdr.as_bytes()).is_err() || w.write_all(&bytes).is_err() || close {
-                    return Ok(());
+                if w.write_all(hdr.as_bytes()).is_err() { return Ok(()); }
+                let mut at = start;
+                while at < stop {
+                    let want = buf.len().min((stop - at) as usize);
+                    // A concurrent eviction can shorten the run. Close the
+                    // response on a miss without ever invoking the origin.
+                    let Some(n) = self.read_resident(at, &mut buf[..want]) else { return Ok(()); };
+                    if w.write_all(&buf[..n]).is_err() { return Ok(()); }
+                    at += n as u64;
                 }
+                if close { return Ok(()); }
                 continue;
             }
             // The seek decision belongs to the request headers, exactly once.
@@ -8954,7 +9359,7 @@ impl Shared {
                     near_stream,
                     &client,
                     &mut w,
-                    &mut buf[..64 * 1024],
+                    &mut buf,
                 ) };
                 let mut gen = attempt.gen;
                 let stream_ms = req_started.elapsed().as_millis();
@@ -9024,48 +9429,31 @@ impl Shared {
                     }
                     let want = left.min(buf.len() as u64) as usize;
                     let waited = std::time::Instant::now();
-                    let n = if superseded {
-                        // Coalesce adjacent scrub-back pieces into one
-                        // Policy-gated request; loop until the bounded range
-                        // is complete.
+                    // Coalesce only actual origin misses on a superseded
+                    // range. Local scrub-back reads use the client buffer.
+                    let output = if superseded && self.resident_end(off, off + 1) == off {
                         let fetch = passive_request_len(left);
                         passive_buf.resize(fetch, 0);
-                        let read = self.read_passive(off, &mut passive_buf, Some(&client), gen);
-                        let wait_ms = waited.elapsed().as_millis();
-                        if wait_ms >= 20 {
-                            eprintln!("nvp: client-wait gen={gen} off={off} ms={wait_ms}");
-                        }
-                        let n = match read {
-                            Ok(0) => break,
-                            Ok(n) => n,
-                            Err(e) => {
-                                eprintln!("nvp: cache read at {off}: {e}");
-                                return Err(e);
-                            }
-                        };
-                        if w.write_all(&passive_buf[..n]).is_err() {
-                            return Ok(());
-                        }
-                        n
+                        passive_buf.as_mut_slice()
+                    } else { &mut buf[..want] };
+                    let read = if superseded {
+                        self.read_passive(off, output, Some(&client), gen)
                     } else {
-                        let read = self.read_at(off, &mut buf[..want], gen, tail, open_ended, Some(&client));
-                        let wait_ms = waited.elapsed().as_millis();
-                        if wait_ms >= 20 {
-                            eprintln!("nvp: client-wait gen={gen} off={off} ms={wait_ms}");
-                        }
-                        let n = match read {
-                            Ok(0) => break,
-                            Ok(n) => n,
-                            Err(e) => {
-                                eprintln!("nvp: cache read at {off}: {e}");
-                                return Err(e);
-                            }
-                        };
-                        if w.write_all(&buf[..n]).is_err() {
-                            return Ok(());
-                        }
-                        n
+                        self.read_at(off, output, gen, tail, open_ended, Some(&client))
                     };
+                    let wait_ms = waited.elapsed().as_millis();
+                    if wait_ms >= 20 {
+                        eprintln!("nvp: client-wait gen={gen} off={off} ms={wait_ms}");
+                    }
+                    let n = match read {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            eprintln!("nvp: cache read at {off}: {e}");
+                            return Err(e);
+                        }
+                    };
+                    if w.write_all(&output[..n]).is_err() { return Ok(()); }
                     off += n as u64;
                     left -= n as u64;
                     if maintained.elapsed() >= std::time::Duration::from_millis(250) {
@@ -9128,6 +9516,13 @@ mod playback_regressions {
     }
 
     pub(super) fn offline_sized(url: &str, total: u64, budget: u64, check: impl FnOnce(&Cache)) {
+        offline_owned(url, total, budget, |cache| {
+            check(&cache);
+            assert!(cache.shared.stream_threads.lock().unwrap().is_empty(), "unexpected origin pump");
+        });
+    }
+
+    fn offline_owned(url: &str, total: u64, budget: u64, check: impl FnOnce(Cache)) {
         let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("nvp-offline-{}-{id}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -9149,13 +9544,32 @@ mod playback_regressions {
             route.direct = true;
             route.verified = Some(AssistFile { identity: assist_identity(url, false), total, etag: None });
         }
-        check(&cache);
-        assert!(s.stream_threads.lock().unwrap().is_empty(), "unexpected origin pump");
-        drop(cache);
+        check(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn reserve_head(s: &Shared) -> std::sync::mpsc::Receiver<Arc<Region>> {
+    impl Cache {
+        pub(crate) fn with_preheat_fixture(url: &str, check: impl FnOnce(Cache)) {
+            offline_owned(url, 128 * BLOCK, 64, |cache| {
+                let s = &cache.shared;
+                let scope = s.scope;
+                crate::origin::install_test_policy(scope, crate::origin::real_test_policy());
+                s.assist_loopback.store(true, Ordering::Release);
+                s.read_started.store(true, Ordering::Release);
+                s.req_gen.store(1, Ordering::Release);
+                s.startup.frame();
+                *s.index.lock().unwrap() = Some(Arc::new(SeekIndex {
+                    times: (0..64).map(|cue| (cue * 2) as f64).collect(),
+                    bytes: (0..64).map(|cue| cue * 2 * BLOCK + 17).collect(),
+                    total: s.real_end(), duration_s: Some(128.0),
+                }));
+                check(cache);
+                crate::origin::remove_test_policy(scope);
+            });
+        }
+    }
+
+    pub(super) fn reserve_head(s: &Shared) -> std::sync::mpsc::Receiver<Arc<Region>> {
         let bounded = s.register_stream(0, 2 * BLOCK, true, true).unwrap();
         let (selected, receiver) = std::sync::mpsc::channel();
         *s.opening_choice.lock().unwrap() = Some(OpeningChoice { bounded, selected });
@@ -9660,6 +10074,114 @@ mod playback_regressions {
     }
 
     #[test]
+    fn preheat_snaps_mkv_and_mp4_to_exact_keyframes_and_clips_duration_and_eof() {
+        let grid = SeekIndex {
+            times: vec![0., 10., 12., 20.],
+            bytes: vec![17, 10 * BLOCK + 17, 11 * BLOCK + 17, 27 * BLOCK + 17],
+            total: 28 * BLOCK + 17, duration_s: Some(21.0),
+        };
+        let start = 10 * BLOCK + 17;
+        assert_eq!(preheat_span(&grid, 10.5, 1.5), Some((start, start + BLOCK)));
+        assert_eq!(preheat_span(&grid, 10.5, 2.5), Some((start, start + 3 * BLOCK)));
+        assert_eq!(preheat_span(&grid, 10.5, 500.0), Some((start, start + PREHEAT_BYTES)));
+        assert_eq!(preheat_span(&grid, 20.9, 2.5), Some((27 * BLOCK + 17, grid.total)));
+        for (at, span) in [(-1.0, 1.0), (21.0, 1.0), (0.0, 0.0), (f64::NAN, 1.0), (2.0, f64::INFINITY)] {
+            assert_eq!(preheat_span(&grid, at, span), None);
+        }
+        let base = 5u64 << 30;
+        let moov = index::preview_movie_fixture(base, false);
+        let HeadPlan::Index(mp4) = index::parse_head(&moov, base + 10_000) else { panic!("no sync samples") };
+        assert_eq!(preheat_span(&mp4, 3.25, 0.75), Some((base + 1021, base + 4027)));
+        assert_eq!(preheat_span(&mp4, 5.2, 2.5), Some((base + 8016, base + 10_000)));
+    }
+
+    #[test]
+    fn preheat_rejects_missing_proof_low_reserve_seeks_and_every_provider_hold() {
+        for case in ["index", "file", "host", "reserve", "seek", "settle", "paused", "429", "503", "local", "disk"] {
+            Cache::with_preheat_fixture("offline://127.0.0.1/preheat.mkv", |cache| {
+                let s = &cache.shared;
+                let policy = crate::origin::policy_for(s.scope);
+                let host = crate::origin::key(&s.inner.url_now().parse().unwrap());
+                cache.player_reserve(Some(if case == "reserve" { 14.999 } else { 15.0 }),
+                    case == "paused", case == "seek", true, true);
+                match case {
+                    "index" => *s.index.lock().unwrap() = None,
+                    "file" => s.inner.routes.state.lock().unwrap().verified = None,
+                    "host" => s.assist_loopback.store(false, Ordering::Release),
+                    "settle" => s.settle_until.store(u64::MAX, Ordering::Release),
+                    "429" => { policy.throttle(host, Some(120)); }
+                    "503" => policy.note_pressure(host),
+                    "local" => s.cool_until.store(u64::MAX, Ordering::Release),
+                    "disk" => s.cold.set_budget(1),
+                    _ => {}
+                }
+                assert!(cache.preheat_range(40.0, 2.5).is_err(), "{case}");
+                assert!(s.preheats.lock().unwrap().is_empty());
+                assert!(!s.run_preheat());
+                assert_eq!(s.socket_budget.peak(), 0);
+                assert_eq!(s.cold.written.load(Ordering::Acquire), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn preheat_counts_active_work_and_aborts_the_whole_queue_on_loss_of_headroom() {
+        for case in ["seek", "commit", "reserve", "buffering", "pressure", "stop"] {
+            Cache::with_preheat_fixture("offline://127.0.0.1/preheat.mkv", |cache| {
+                let s = &cache.shared;
+                cache.player_reserve(Some(15.0), false, false, true, true);
+                for at in [30., 50., 70.] { cache.preheat_range(at, 2.5).unwrap(); }
+                assert_eq!(cache.preheat_range(30.2, 2.5), Err("in-flight"));
+                assert_eq!(cache.preheat_range(90., 2.5), Err("queue-full"));
+                let targets = s.preheats.lock().unwrap().clone();
+                assert_eq!(targets.len(), PREHEAT_TARGETS);
+                cache.player_reserve(Some(10.0), false, false, true, true);
+                assert!(targets.iter().all(|job| !job.cancel.cancelled()));
+                match case {
+                    "seek" => { assert_eq!(s.begin_request(80 * BLOCK, 1).1, SeekAction::Seek); }
+                    "commit" => cache.commit_seek(crate::origin::new_seek_fence(), Some(30.), None),
+                    "reserve" => cache.player_reserve(Some(9.999), false, false, true, true),
+                    "buffering" => cache.decoder_need(true),
+                    "pressure" => s.stop_optional_transfers(),
+                    "stop" => s.stop_session(),
+                    _ => unreachable!(),
+                }
+                assert!(targets.iter().all(|job| job.cancel.cancelled()), "{case}");
+                assert!(s.preheats.lock().unwrap().is_empty());
+                assert!(!s.run_preheat());
+                let stale = &targets[0];
+                s.install_preheat(stale, stale.start, &vec![7; (stale.end - stale.start) as usize]);
+                assert!(!s.cold.has_byte(stale.start));
+                assert_eq!(s.cold.written.load(Ordering::Acquire), 0);
+                assert_eq!(s.socket_budget.peak(), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn preheat_credits_only_contiguous_local_lead_and_skips_ram_or_disk_hits() {
+        Cache::with_preheat_fixture("offline://127.0.0.1/preheat.mkv", |cache| {
+            let s = &cache.shared;
+            let block = Arc::new(vec![23; BLOCK as usize]);
+            cache.player_reserve(Some(3.0), false, false, true, true);
+            for b in 40..43 { s.hot.lock().unwrap().insert(b, block.clone(), 0, 64); }
+            assert_eq!(cache.preheat_range(40.0, 2.5), Err("already-cached"));
+            assert_eq!(cache.preheat_range(60.0, 2.5), Err("low-reserve"));
+            for b in 0..12 { assert!(s.cold.put(b, &block)); }
+            assert_eq!(s.buffered_ahead_secs(), 12.0);
+            assert_eq!(cache.preheat_range(4.0, 2.5), Err("already-cached"));
+            cache.preheat_range(60.0, 2.5).unwrap();
+            let job = s.preheats.lock().unwrap().front().unwrap().clone();
+            // The foreground pump caught up between admission and dispatch.
+            for b in 60..63 { assert!(s.cold.put(b, &block)); }
+            assert!(s.run_preheat());
+            assert_eq!(cache.preheat_range(60.0, 2.5), Err("already-cached"));
+            assert_eq!(s.socket_budget.peak(), 0);
+            assert_eq!(s.resident_end(job.start, job.end), job.end);
+        });
+    }
+
+    #[test]
     fn cues_claim_the_pending_resume_once_even_after_mpvs_header_and_footer() {
         offline(|cache| {
             let s = &cache.shared;
@@ -10070,7 +10592,7 @@ mod playback_regressions {
 #[cfg(test)]
 mod reserve_policy_tests {
     use super::*;
-    use super::playback_regressions::offline_sized;
+    use super::playback_regressions::{offline_sized, reserve_head};
     use crate::streaming::Region;
 
     const MOVIE: u64 = 80_000_000;
@@ -10101,6 +10623,125 @@ mod reserve_policy_tests {
 
     fn playing_at(now: u64, ahead: f64) -> PlayerReserve {
         PlayerReserve { epoch: 0, observed_ms: now, ahead: Some(ahead), paused: false, seeking: false }
+    }
+
+    fn offline_opening(check: impl FnOnce(&Cache, Arc<Region>, std::sync::mpsc::Receiver<AssistJob>)) {
+        offline_sized("offline://127.0.0.1/open.mkv", 1_179_200_000, 96, |cache| {
+            let s = &cache.shared;
+            crate::origin::install_test_policy(s.scope, crate::origin::real_test_policy());
+            s.assist_loopback.store(true, Ordering::Relaxed);
+            let (send, receive) = std::sync::mpsc::channel();
+            *s.offline_assists.lock().unwrap() = Some(send);
+            let opening = reserve_head(s);
+            cache.prime_resume(0.0);
+            let primary = opening.try_recv().unwrap();
+            assert!(!primary.metadata && !s.startup.frame_seen());
+            s.read_started.store(true, Ordering::Release);
+            assert_eq!(s.begin_request(0, 1), (1, SeekAction::Near));
+            assert_eq!(s.epoch.load(Ordering::Acquire), 0);
+            assert!(s.media_position.lock().unwrap().is_none() && s.index.lock().unwrap().is_none());
+            s.start_measuring(&primary, s.validated_file().unwrap().file);
+            check(cache, primary, receive);
+            assert_eq!(s.socket_budget.peak(), 0);
+            assert!(s.worker_threads.lock().unwrap().is_empty());
+            crate::origin::remove_test_policy(s.scope);
+        });
+    }
+
+    fn opening_tick(s: &Shared, primary: &Region, ms: u64, rate: u64, report: bool) {
+        let now = 10_000 + ms;
+        if report {
+            *s.player_reserve.lock().unwrap() = Some(PlayerReserve {
+                ahead: None, seeking: true, ..playing_at(now, 0.0)
+            });
+            *s.decoder_need.lock().unwrap() = Some((0, now));
+        }
+        let position = 16_384 + rate * ms / 1_000;
+        primary.position.store(position, Ordering::Release);
+        s.cursor.store(position, Ordering::Release);
+        s.assist_fill_at(now);
+    }
+
+    #[test]
+    fn zero_start_trickle_uses_the_body_clock_before_frame_duration_or_cues() {
+        for (report, known) in [(true, true), (true, false), (false, true), (false, false)] {
+            offline_opening(|cache, primary, jobs| {
+                let s = &cache.shared;
+                if !known {
+                    s.duration_us.store(0, Ordering::Release);
+                    s.bitrate.store(26_000_000, Ordering::Release);
+                }
+                // A long wait for headers, or an outstanding first read,
+                // is not a slow body and cannot justify another connection.
+                for now in [1_000, 4_000, 9_999] { s.assist_fill_at(now); }
+                assert!(jobs.try_recv().is_err());
+                primary.position.store(16_384, Ordering::Release);
+                s.note_first_payload(&primary, 10_000);
+                let footer = s.register_stream(s.real_end() - BLOCK, s.real_end(), true, true).unwrap();
+                for ms in [0, 500, 1_000, 1_500, 1_999] {
+                    opening_tick(s, &primary, ms, 80_000, report);
+                    assert!(jobs.try_recv().is_err());
+                }
+                opening_tick(s, &primary, 2_000, 80_000, report);
+                let second = jobs.try_recv().expect("0.64 Mbps should split two seconds after payload");
+                let split = second.region.start;
+                assert!(second.demand && second.region.supply_assist && !footer.cancel.cancelled());
+                assert_eq!(primary.partition_end.load(Ordering::Acquire), split);
+                assert_eq!(split - primary.position.load(Ordering::Acquire), 240_000);
+                assert_eq!(s.streams.regions.lock().unwrap().len(), CONN_CAP);
+                footer.cancel.cancel();
+                second.region.position.store(split + 1, Ordering::Release);
+                opening_tick(s, &primary, 2_500, 80_000, report);
+                assert!(jobs.try_recv().is_err(), "no unproven third socket");
+                if known {
+                    let mut probe = second.probe;
+                    let front = primary.position.load(Ordering::Acquire);
+                    assert_eq!(probe.payload(12_500, front, split, split + 1), buffer::AssistLink::Unknown);
+                    let end = split + 1 + 3_000_000;
+                    second.region.position.store(end, Ordering::Release);
+                    assert_eq!(probe.payload(13_500, front + 80_000, split, end), buffer::AssistLink::Independent);
+                    s.confirm_independent(&second.region, 0, probe);
+                    opening_tick(s, &primary, 3_500, 80_000, report);
+                    let third = jobs.try_recv().expect("additive pair still below the 73.7 Mbps movie");
+                    assert_eq!(third.region.start, second.region.limit.load(Ordering::Acquire));
+                    opening_tick(s, &primary, 4_000, 80_000, report);
+                    assert!(jobs.try_recv().is_err());
+                    assert_eq!(s.streams.regions.lock().unwrap().len(), CONN_CAP);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn opening_never_splits_healthy_unverified_parked_or_pressured_supply() {
+        for case in ["healthy", "429", "503", "cooldown", "host", "file", "parked", "paused", "warm"] {
+            offline_opening(|cache, primary, jobs| {
+                let s = &cache.shared;
+                let policy = crate::origin::policy_for(s.scope);
+                let host = crate::origin::key(&s.inner.url_now().parse().unwrap());
+                let rate = if case == "healthy" { 11_055_000 } else { 80_000 };
+                match case {
+                    "429" => { policy.throttle(host, Some(120)); }
+                    "503" => policy.note_pressure(host),
+                    "cooldown" => s.cool_until.store(u64::MAX, Ordering::Relaxed),
+                    "host" => s.assist_loopback.store(false, Ordering::Relaxed),
+                    "file" => s.inner.routes.state.lock().unwrap().verified = None,
+                    "parked" => primary.read_ahead_waiting.store(true, Ordering::Release),
+                    "warm" => s.read_started.store(false, Ordering::Release),
+                    "paused" => *s.player_reserve.lock().unwrap() = Some(PlayerReserve {
+                        paused: true, ..playing_at(10_000, 0.0)
+                    }),
+                    _ => {}
+                }
+                primary.position.store(16_384, Ordering::Release);
+                s.note_first_payload(&primary, 10_000);
+                for ms in (0..=60_000).step_by(500) {
+                    opening_tick(s, &primary, ms, rate, case != "paused");
+                    assert!(jobs.try_recv().is_err(), "{case} split at {ms} ms");
+                }
+                assert_eq!(primary.limit.load(Ordering::Acquire), s.real_end());
+            });
+        }
     }
 
     #[test]
@@ -10791,6 +11432,150 @@ mod reserve_policy_tests {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn preheated_unaligned_chapter_serves_two_local_requests_without_a_second_get() {
+        let total = 128 * BLOCK;
+        let origin = VirtualOrigin::start(total, std::time::Duration::ZERO, 1_000_000_000);
+        let url = format!("http://127.0.0.1:{}/chapters.mp4", origin.port);
+        Cache::with_preheat_fixture(&url, |cache| {
+            let s = &cache.shared;
+            cache.player_reserve(Some(15.0), false, false, true, true);
+            let start = 40 * BLOCK + 17;
+            let len = 2 * BLOCK + 3 * BLOCK / 4;
+            let end = start + len;
+            assert!(s.cold.put_span(start - 17, &[42; 9]));
+            cache.preheat_range(40.25, 2.5).unwrap();
+            assert!(s.run_preheat());
+            assert!(!s.run_preheat());
+            let fetches = origin.fetches();
+            assert_eq!(fetches.len(), 1);
+            assert_eq!((fetches[0].1, fetches[0].2), (start, len));
+            assert_eq!(s.cold.written.load(Ordering::Acquire), len + 9);
+            assert_eq!(s.hot.lock().unwrap().len(), 0);
+            assert_eq!(s.resident_end(start, total), end);
+            assert!(s.cold.has_byte(start - 17), "unrelated partial page was lost");
+            assert!(!s.cold.has_byte(start - 1) && !s.cold.has_byte(end));
+            assert_eq!(cache.preheat_range(40.25, 2.5), Err("already-cached"));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut reader = BufReader::new(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let (conn, _) = listener.accept().unwrap();
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| s.serve(conn));
+                for (offset, headers) in [(0, "X-Nvp-Cache-Only: 1"), (31, "Connection: close")] {
+                    let at = start + offset;
+                    write!(reader.get_mut(), "GET /stream HTTP/1.1\r\nHost: local\r\nRange: bytes={at}-{}\r\n{headers}\r\n\r\n",
+                        end - 1).unwrap();
+                    let (status, range, body) = read_http_response(&mut reader);
+                    assert!(status.contains("206"));
+                    assert_eq!(range, Some(format!("bytes {at}-{}/{total}", end - 1)));
+                    assert_eq!(body.len() as u64, end - at);
+                    assert!(body.iter().enumerate().all(|(i, &v)| v == ((at + i as u64) % 251) as u8));
+                }
+                server.join().unwrap().unwrap();
+            });
+            assert!(s.cold.hits() >= 2 * (len / CLIENT_READ_BYTES as u64));
+            assert_eq!(origin.fetches().len(), 1);
+            assert!(s.stream_threads.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn one_client_buffer_reads_many_noncontiguous_disk_pages_byte_for_byte() {
+        super::playback_regressions::offline_sized("offline://media/read.mkv", 64 * BLOCK, 32, |cache| {
+            let s = &cache.shared;
+            let pattern = |at: u64| ((at ^ (at >> 17)) % 251) as u8;
+            for block in [7, 5, 6, 8] {
+                let bytes: Vec<u8> = (0..BLOCK).map(|i| pattern(block * BLOCK + i)).collect();
+                assert!(s.cold.put(block, &bytes));
+            }
+            let mut buf = vec![0; CLIENT_READ_BYTES];
+            let allocation = buf.as_ptr();
+            let mut at = 5 * BLOCK + 111;
+            let end = 9 * BLOCK - 13;
+            let mut pieces = 0;
+            while at < end {
+                let want = buf.len().min((end - at) as usize);
+                let n = s.read_at(at, &mut buf[..want], 0, false, false, None).unwrap();
+                assert!(n > 0 && n <= want);
+                assert_eq!(buf.as_ptr(), allocation);
+                assert!(buf[..n].iter().enumerate().all(|(i, &v)| v == pattern(at + i as u64)));
+                at += n as u64;
+                pieces += 1;
+            }
+            assert!(pieces > 12);
+            assert_eq!(s.cold.hits(), pieces);
+            assert_eq!(s.socket_budget.peak(), 0);
+        });
+    }
+
+    #[test]
+    fn preheat_interrupts_a_blocked_body_and_discards_short_or_pressured_responses() {
+        use std::time::{Duration, Instant};
+        for case in ["commit", "reserve", "short", "429", "503", "wrong-range"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/preheat", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            Cache::with_preheat_fixture(&url, |cache| {
+                let s = &cache.shared;
+                cache.player_reserve(Some(18.0), false, false, true, true);
+                cache.preheat_range(30.0, 2.5).unwrap();
+                let job = s.preheats.lock().unwrap().front().unwrap().clone();
+                let (done, finished) = std::sync::mpsc::channel();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| done.send(s.run_preheat()).unwrap());
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "missing preheat GET for {case}");
+                                std::thread::yield_now();
+                            }
+                            Err(e) => panic!("preheat listener: {e}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(rd.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" { break; }
+                    }
+                    if matches!(case, "429" | "503") {
+                        write!(stream, "HTTP/1.1 {case} Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    } else {
+                        let start = job.start + u64::from(case == "wrong-range");
+                        write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\nx",
+                            job.end - job.start, job.end - 1, s.real_end()).unwrap();
+                        if matches!(case, "commit" | "reserve") {
+                            let deadline = Instant::now() + Duration::from_secs(3);
+                            while s.fetched.load(Ordering::Acquire) == 0 {
+                                assert!(Instant::now() < deadline, "body did not start");
+                                std::thread::yield_now();
+                            }
+                            if case == "commit" {
+                                cache.commit_seek(crate::origin::new_seek_fence(), Some(50.), None);
+                            } else { cache.player_reserve(Some(9.5), false, false, true, true); }
+                            assert!(job.cancel.cancelled());
+                        } else { let _ = stream.shutdown(std::net::Shutdown::Write); }
+                    }
+                    assert!(finished.recv_timeout(Duration::from_secs(2)).expect("blocked preheat did not stop"));
+                });
+                if matches!(case, "429" | "503") {
+                    assert!(s.cool_until.load(Ordering::Acquire) >= now_secs() + 55);
+                    assert!(job.cancel.cancelled());
+                    assert!(cache.preheat_range(70., 2.5).is_err());
+                }
+                assert!(s.preheats.lock().unwrap().is_empty());
+                assert_eq!(s.cold.written.load(Ordering::Acquire), 0);
+                assert!(!s.cold.has_byte(job.start));
+                assert!(s.origin_reason.lock().unwrap().is_none());
+            });
+        }
+    }
 
     fn read_http_response(reader: &mut BufReader<std::net::TcpStream>)
         -> (String, Option<String>, Vec<u8>) {
@@ -13077,10 +13862,13 @@ mod tests {
             shared.assist_player_demand(resuming, 10_000, epoch, 3_000);
             assert!(!lane.cancel.cancelled(), "mpv's own start cancelled the lane helping it");
         });
-        with_assist_stream("starved-beginning", |shared, region, epoch| {
+        with_assist_stream("unconfirmed-after-seek", |shared, region, epoch| {
+            // This fixture already sought to 40 MiB. A zero resume hint
+            // alone cannot convert a post-seek body into the opening GET.
+            assert_ne!(epoch, 0);
             shared.resume_byte.store(0, Ordering::Relaxed);
             slow_supply(shared, region, epoch, true);
-            assert!(supply_lane(shared).is_none(), "a start from zero keeps its single socket");
+            assert!(supply_lane(shared).is_none());
         });
     }
 

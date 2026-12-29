@@ -313,11 +313,13 @@ final class EmbeddedMPV: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.fastio.embedded-mpv", autoreleaseFrequency: .workItem)
+    private let boundaries = PlaybackBoundaries.current
     private let pointerLock = NSLock()
     private var pointer = EmbeddedPointerBuffer()
     private var previews = EmbeddedPreviewMailbox()
     // Accessed only by the serial command queue.
     private var subtitleFont: ImportedSubtitleFont?
+    private var proxyPackets = false
     private var handle: OpaquePointer?
     private let lifetime = EmbeddedPlaybackLifetime()
     private var eventThread: Thread?
@@ -380,6 +382,9 @@ final class EmbeddedMPV: @unchecked Sendable {
         let result = await startup.run { [self] in
             queue.sync { initialize(ipcPath: ipcPath, authenticated: authenticated) }
         }
+        // Cancellation can land during mpv_initialize, before an owner has
+        // installed the event thread or taken responsibility for the handle.
+        guard !Task.isCancelled else { stop(); return .cancelled }
         if result != .started { stop() }
         return result
     }
@@ -444,6 +449,7 @@ final class EmbeddedMPV: @unchecked Sendable {
         observe("eof-reached", MPV_FORMAT_FLAG)
         observe("paused-for-cache", MPV_FORMAT_FLAG)
         observe("demuxer-cache-duration", MPV_FORMAT_DOUBLE)
+        if boundaries != nil { observe("chapter-list", MPV_FORMAT_NODE) }
         observe("cache-buffering-state", MPV_FORMAT_DOUBLE)
         observe("core-idle", MPV_FORMAT_FLAG)
         observe("seeking", MPV_FORMAT_FLAG)
@@ -744,7 +750,10 @@ final class EmbeddedMPV: @unchecked Sendable {
         }
         queue.async { [weak self] in
             guard let self, self.lifetime.isRunning, let handle = self.handle else { return }
-            _ = mpv_set_property_string(handle, name, value)
+            // Adaptive reserve updates (including a restore on seek) must
+            // respect this file's byte ceiling. Smaller limits still win.
+            let setting = self.proxyPackets ? Self.proxyPacketValue(name, value) : value
+            _ = mpv_set_property_string(handle, name, setting)
         }
     }
 
@@ -768,6 +777,7 @@ final class EmbeddedMPV: @unchecked Sendable {
     }
 
     func scriptMessage(_ name: String, _ body: String) {
+        if name == "fastio-skip" { boundaries?.setSkipSegments(body) }
         if name == "fastio-activity", body.isEmpty {
             offerPointer(nil)
             return
@@ -921,23 +931,57 @@ final class EmbeddedMPV: @unchecked Sendable {
         return "reconnect=0,reconnect_streamed=0,max_redirects=0"
     }
 
+    private static let proxyPacketLimits = [("demuxer-max-bytes", 32), ("demuxer-max-back-bytes", 12)]
+
+    static func proxyPacketValue(_ name: String, _ value: String) -> String {
+        guard let (_, limit) = proxyPacketLimits.first(where: { $0.0 == name }),
+              value.hasSuffix("MiB"), let mib = Int(value.dropLast(3)) else { return value }
+        return "\(min(mib, limit))MiB"
+    }
+
+    /// Constrain explicit per-file byte limits before quoting the nested
+    /// lavf options. Direct and unowned URLs pass through unchanged.
     static func loadCommand(url: String, start: Double, proxyMemory: EmbeddedPlaybackMemory?, supplyBps: Double?) -> [String] {
         var args = EmbeddedPlaybackMemory.loadCommand(url: url, start: start, proxyMemory: proxyMemory,
                                                       supplyBps: supplyBps)
-        if let options = streamLavfOptions(url: url, proxyMemory: proxyMemory) {
-            // loadfile takes one comma-separated option list. Quote its nested
-            // key/value list so neither reconnect_streamed nor max_redirects
-            // becomes a top-level mpv option.
-            let setting = "stream-lavf-o=\"\(options)\""
-            if args.count == 5 { args[4] += "," + setting }
-            else { args += ["-1", setting] }
+        guard let lavf = streamLavfOptions(url: url, proxyMemory: proxyMemory) else { return args }
+        var options: [String] = []
+        if args.count == 5 {
+            options = args.removeLast().split(separator: ",").map { option in
+                let pair = option.split(separator: "=", maxSplits: 1)
+                guard pair.count == 2 else { return String(option) }
+                let name = String(pair[0])
+                return name + "=" + proxyPacketValue(name, String(pair[1]))
+            }
+        } else {
+            args.append("-1")
         }
+        options.append("stream-lavf-o=\"\(lavf)\"")
+        args.append(options.joined(separator: ","))
         return args
+    }
+
+    /// nvp owns the long contiguous window. Bound the second copy even if
+    /// size or duration was missing, without enlarging a low-bitrate queue.
+    /// Keep the options file-local so a later direct load gets mpv defaults.
+    static func playbackLoad(url: String, start: Double, proxyMemory: EmbeddedPlaybackMemory?,
+                             supplyBps: Double?) -> (command: [String], proxy: Bool) {
+        var args = loadCommand(url: url, start: start, proxyMemory: proxyMemory, supplyBps: supplyBps)
+        guard streamLavfOptions(url: url, proxyMemory: proxyMemory) != nil else { return (args, false) }
+        for (name, limit) in proxyPacketLimits where !args[4].contains(name + "=") {
+            args[4] += ",\(name)=\(limit)MiB"
+        }
+        return (args, true)
     }
 
     func loadFile(url: String, start: Double, proxyMemory: EmbeddedPlaybackMemory? = nil, supplyBps: Double? = nil) {
         guard rendererReady else { return }
-        command(Self.loadCommand(url: url, start: start, proxyMemory: proxyMemory, supplyBps: supplyBps))
+        let load = Self.playbackLoad(url: url, start: start, proxyMemory: proxyMemory, supplyBps: supplyBps)
+        queue.async { [weak self] in
+            guard let self, self.lifetime.isRunning, let handle = self.handle else { return }
+            self.proxyPackets = load.proxy
+            Self.runCommand(handle, load.command)
+        }
     }
 
     func quit() { command(["quit"]) }
@@ -998,10 +1042,42 @@ final class EmbeddedMPV: @unchecked Sendable {
         }
     }
 
+    /// mpv owns the node only during this callback. Copy the two fields we
+    /// need here rather than waiting for Lua or a visible chapter menu.
+    private static func chapters(_ node: mpv_node) -> [NuvioPlayerChapter] {
+        guard node.format == MPV_FORMAT_NODE_ARRAY, let list = node.u.list?.pointee,
+              list.num > 0, let entries = list.values else { return [] }
+        return (0..<min(Int(list.num), 4096)).compactMap { index in
+            let entry = entries[index]
+            guard entry.format == MPV_FORMAT_NODE_MAP, let map = entry.u.list?.pointee,
+                  map.num > 0, let keys = map.keys, let values = map.values else { return nil }
+            var time: Double?
+            var title: String?
+            for i in 0..<Int(map.num) {
+                guard let key = keys[i] else { continue }
+                let value = values[i]
+                switch String(cString: key) {
+                case "time" where value.format == MPV_FORMAT_DOUBLE: time = value.u.double_
+                case "time" where value.format == MPV_FORMAT_INT64: time = Double(value.u.int64)
+                case "title" where value.format == MPV_FORMAT_STRING:
+                    if let text = value.u.string { title = String(cString: text) }
+                default: break
+                }
+            }
+            return time.map { NuvioPlayerChapter(time: $0, title: title) }
+        }
+    }
+
     private func handleProperty(_ event: mpv_event) {
         guard let raw = event.data else { return }
         let property = raw.assumingMemoryBound(to: mpv_event_property.self).pointee
         guard let name = property.name.map({ String(cString: $0) }) else { return }
+        if name == "chapter-list" {
+            let node = property.format == MPV_FORMAT_NODE
+                ? property.data?.assumingMemoryBound(to: mpv_node.self).pointee : nil
+            boundaries?.setChapters(node.map(Self.chapters) ?? [])
+            return
+        }
         if name == "video-out-params" {
             let node = property.format == MPV_FORMAT_NODE
                 ? property.data?.assumingMemoryBound(to: mpv_node.self).pointee : nil
@@ -1029,6 +1105,8 @@ final class EmbeddedMPV: @unchecked Sendable {
             pipLock.withLock { nativeVideoLead = WindowVideoSurface.lead(for: value as? Double) }
             return
         }
+        if name == "demuxer-cache-duration" { boundaries?.observePackets(value as? Double) }
+        if name == "seeking" { boundaries?.seeking(value as? Bool ?? false) }
         if name == "fullscreen", let flag = value as? Bool {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.lifetime.isRunning else { return }

@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import Darwin
 import AppKit
+import os
 
 // MARK: - Playback state
 //
@@ -50,6 +51,87 @@ struct PlaybackTelemetry: Equatable, Sendable {
     var paused: Bool
     var buffering: Bool
     var readySource: PlaybackSourceAttempt? = nil
+}
+
+/// One small mailbox per proxied playback. The session's startup task
+/// constructs the mpv adapter, which captures this binding once. Retired
+/// event threads can only update their own mailbox, even on a same-key replay.
+final class PlaybackBoundaries: Sendable {
+    // Socket readers can outlive the session that started them. Only the
+    // session and its player own the data, never an inherited task binding.
+    private struct Binding: Sendable { weak var source: PlaybackBoundaries? }
+    @TaskLocal private static var binding: Binding?
+    static var current: PlaybackBoundaries? { binding?.source }
+
+    static func withCurrent<Result>(_ source: PlaybackBoundaries?, _ operation: () -> Result) -> Result {
+        $binding.withValue(Binding(source: source), operation: operation)
+    }
+
+    private struct State: Sendable {
+        var skipEnds: [Double] = []
+        var chapterSkipEnds: [Double] = []
+        var chapters: [NuvioPlayerChapter] = []
+        var packets = PlaybackReserveReport()
+        var sentMilliseconds: Set<Double> = []
+
+        func upcoming(position: Double, duration: Double) -> [Double] {
+            guard position.isFinite, position >= 0, packets.seconds != nil, !packets.seeking else { return [] }
+            let skip = [skipEnds.first { $0 > position }, chapterSkipEnds.first { $0 > position }]
+                .compactMap { $0 }.min()
+            let index = (NuvioPlayerChapter.index(in: chapters, position: position) ?? -1) + 1
+            let chapter = chapters.indices.contains(index) ? chapters[index].time : nil
+            // Select the immediate boundaries *before* excluding sent ones.
+            // Otherwise a stationary player would walk the whole chapter list.
+            return [skip, chapter].compactMap { $0 }.filter {
+                (duration <= 0 || $0 < duration) && !sentMilliseconds.contains(($0 * 1000).rounded())
+            }
+        }
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    /// Reuse the already merged online/local segment message sent to the
+    /// OSC. No second IntroDB, AnimeSkip or media request.
+    func setSkipSegments(_ body: String) {
+        let ends = body.split(separator: "\n").compactMap { line -> Double? in
+            let fields = line.split(separator: "|", omittingEmptySubsequences: false)
+            guard fields.count == 3, fields[2] == "Intro" || fields[2] == "Recap",
+                  let start = Double(fields[0]), let end = Double(fields[1]),
+                  start.isFinite, end.isFinite, start >= 0, end > start else { return nil }
+            return end
+        }.sorted()
+        state.withLock { $0.skipEnds = ends }
+    }
+
+    func setChapters(_ input: [NuvioPlayerChapter]) {
+        let chapters = input.filter { $0.time.isFinite && $0.time >= 0 }.sorted { $0.time < $1.time }
+        // The OSC also derives skip segments from container chapter labels.
+        let ends = zip(chapters, chapters.dropFirst()).compactMap { chapter, next -> Double? in
+            guard let title = chapter.title?.lowercased(), next.time > chapter.time,
+                  title.contains("intro") || title.contains("opening") || title.contains("recap")
+                    || title == "op" || title.contains("mixed op") else { return nil }
+            return next.time
+        }
+        state.withLock { $0.chapters = chapters; $0.chapterSkipEnds = ends }
+    }
+
+    func observePackets(_ seconds: Double?) { state.withLock { $0.packets.observe(seconds) } }
+    func seeking(_ value: Bool) { state.withLock { $0.packets.seek(value) } }
+
+    func hasPending(position: Double, duration: Double) -> Bool {
+        state.withLock { !$0.upcoming(position: position, duration: duration).isEmpty }
+    }
+
+    /// Claim before suspending for IPC. A negative acknowledgement still
+    /// counts as a send and a seek back must not trigger another attempt.
+    func claim(position: Double, duration: Double, nvpAhead: Double) -> [Double] {
+        state.withLock { state in
+            guard nvpAhead.isFinite, nvpAhead >= 0, let packets = state.packets.seconds,
+                  packets + nvpAhead >= 15 else { return [] }
+            let targets = state.upcoming(position: position, duration: duration)
+            return targets.filter { state.sentMilliseconds.insert(($0 * 1000).rounded()).inserted }
+        }
+    }
 }
 
 /// Identity captured once at launch, so every later sample is keyed to the
@@ -195,6 +277,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private var daemonSession: (any PlaybackSessionControlling)?
+    private var preheatTask: Task<Void, Never>?
     private var nextAdvanceGate = NextEpisodeAdvanceGate()
     /// Consecutive automatic Up next advances ("Are you still watching?").
     private(set) var stillWatching = StillWatchingStreak()
@@ -780,6 +863,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private func beginPlayGeneration(keeping playbackKey: String? = nil) -> UInt64 {
+        cancelPreheat()
         stopPreparation()
         if resumePicker != nil { resumePicker = nil }
         resumeRepair = nil
@@ -867,6 +951,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
     }
 
     private func apply(state newState: PlaybackState) {
+        if !newState.isActive { cancelPreheat() }
         if !newState.isActive || newState == .playing { stopPreparation() }
         if newState == .playing { resumeRepair = nil; resumeRefreshInFlight = false; seasonPack.clearFallback() }
         // A pack file that fails to start hands over to discovery once.
@@ -1193,13 +1278,37 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             durationSeconds: identity.durationSeconds, sizeBytes: identity.sizeBytes, playbackKey: identity.key)
     }
 
+    private func cancelPreheat() {
+        preheatTask?.cancel()
+        preheatTask = nil
+    }
+
+    private func preheatUpcoming(_ boundaries: PlaybackBoundaries, sample: PlaybackTelemetry, key: String) {
+        guard preheatTask == nil, !sample.paused, !sample.buffering,
+              boundaries.hasPending(position: sample.position, duration: sample.duration) else { return }
+        let owner = daemonSession is EmbeddedPlaybackSession ? sample.sessionID : nil
+        preheatTask = Task(priority: .utility) { [weak self] in
+            defer { if !Task.isCancelled { self?.preheatTask = nil } }
+            let daemon = NvpDaemonClient.shared
+            guard let reserve = await daemon.preheatReserve(key: key, owner: owner),
+                  !Task.isCancelled, let control = self?.playbackControlSample,
+                  control.ready, control.sessionID == sample.sessionID, !control.buffering, !control.paused else { return }
+            for time in boundaries.claim(position: control.position, duration: control.duration, nvpAhead: reserve.seconds) {
+                guard !Task.isCancelled else { return }
+                await daemon.preheatRange(key: reserve.key, atSeconds: time)
+            }
+        }
+    }
+
     private func startDaemon(url: String, identity: PlaybackIdentity, source: PlaybackSource?,
                              torrentID: String?, fileID: Int?, torboxKey: String,
                              originProxy: String?, sourceHint: String?, requestHeaders: [String: String] = [:],
                              upgrade: UpgradeTarget? = nil) {
         guard let target = URL(string: url) else { fail("The stream link is invalid."); return }
-        if sessionHooks.events == nil, !target.isFileURL, torrentToken == nil, siloLease == nil,
-           requestHeaders.isEmpty, let warm = Self.openingTarget(identity: identity, url: target, scope: .current) {
+        let proxied = sessionHooks.events == nil && !target.isFileURL && torrentToken == nil
+            && siloLease == nil && requestHeaders.isEmpty
+        let boundaries = proxied ? PlaybackBoundaries() : nil
+        if proxied, let warm = Self.openingTarget(identity: identity, url: target, scope: .current) {
             PlaybackWarmer.shared.stopBrowsing(keeping: warm)
             ContinueWatchingPrefetcher.shared.cancel(keeping: warm)
             // Start the head/index request in parallel with mpv and its
@@ -1231,6 +1340,10 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             self.telemetry = sample
             self.siloLease?.update(sample)
             if !target.isFileURL, self.playbackControlSample?.ready == true {
+                if let boundaries {
+                    let key = identity.cacheKey ?? "-/-/\(identity.sizeBytes.map(String.init) ?? "-")"
+                    self.preheatUpcoming(boundaries, sample: sample, key: key)
+                }
                 let reason: NextEpisodeReason?
                 let scope = PlaybackSourceAttempt.Scope.current
                 if let plan = identity.nextEpisode, self.seasonPack.ready(for: plan, scope: scope) != nil {
@@ -1295,7 +1408,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
             session.onStillWatching = onStillWatching
             session.autoplayStreak = streak
             daemonSession = session
-            session.start()
+            PlaybackBoundaries.withCurrent(boundaries) { session.start() }
             return
         }
         let session = DaemonPlaybackSession(url: target, identity: identity, source: source,
@@ -1309,7 +1422,7 @@ final class PlayerBridge: ObservableObject, PlaybackControlling {
         session.onStillWatching = onStillWatching
         session.autoplayStreak = streak
         daemonSession = session
-        session.start()
+        PlaybackBoundaries.withCurrent(boundaries) { session.start() }
     }
 
     /// A failed remembered-source lookup may open the picker for the same tap.
@@ -1588,6 +1701,7 @@ final class PlayerEngine: @unchecked Sendable {
 
 final class MpvIPC: @unchecked Sendable {
     private let path: String
+    private let boundaries = PlaybackBoundaries.current
     private let queue = DispatchQueue(label: "com.fastio.mpv-ipc")
     private let lock = NSLock()
     private let writeLock = NSLock()
@@ -1637,6 +1751,7 @@ final class MpvIPC: @unchecked Sendable {
     /// X2: hand the seek grid to the OSC once per file. Lua keeps it in memory,
     /// so far seeks need no socket round-trip (and cannot block the player).
     func scriptMessage(_ name: String, _ body: String) {
+        if name == "fastio-skip" { boundaries?.setSkipSegments(body) }
         command(["script-message", name, body])
     }
 
@@ -1726,7 +1841,8 @@ final class MpvIPC: @unchecked Sendable {
             ["observe_property", 10, "demuxer-cache-duration"],
             ["observe_property", 11, "seeking"],
             ["observe_property", 12, "aid"],
-            ["observe_property", 13, "sid"]
+            ["observe_property", 13, "sid"],
+            ["observe_property", 14, "chapter-list"]
         ]
         return encode(observes)
     }()
@@ -1793,6 +1909,20 @@ final class MpvIPC: @unchecked Sendable {
               let name = object["name"] as? String else { return }
         let raw = object["data"]
         let value: Any? = raw is NSNull ? nil : raw
+        if let boundaries {
+            switch name {
+            case "demuxer-cache-duration": boundaries.observePackets(value as? Double)
+            case "seeking": boundaries.seeking(value as? Bool ?? false)
+            case "chapter-list":
+                let chapters = value as? [[String: Any]] ?? []
+                boundaries.setChapters(chapters.prefix(4096).compactMap {
+                    guard let time = $0["time"] as? Double else { return nil }
+                    return NuvioPlayerChapter(time: time, title: $0["title"] as? String)
+                })
+                return
+            default: break
+            }
+        }
         onEvent?(name, value)
     }
 
