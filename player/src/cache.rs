@@ -10168,8 +10168,13 @@ mod playback_regressions {
             assert_eq!(cache.preheat_range(40.0, 2.5), Err("already-cached"));
             assert_eq!(cache.preheat_range(60.0, 2.5), Err("low-reserve"));
             for b in 0..12 { assert!(s.cold.put(b, &block)); }
-            assert_eq!(s.buffered_ahead_secs(), 12.0);
+            // The first cue starts 17 bytes into this 1 MiB/s fixture.
+            // The combined reserve is still just below the 15 s gate.
+            let lead = s.buffered_ahead_secs();
+            assert!((lead - (12.0 - 17.0 / BLOCK as f64)).abs() < 1e-9);
             assert_eq!(cache.preheat_range(4.0, 2.5), Err("already-cached"));
+            assert_eq!(cache.preheat_range(60.0, 2.5), Err("low-reserve"));
+            cache.player_reserve(Some(3.001), false, false, true, true);
             cache.preheat_range(60.0, 2.5).unwrap();
             let job = s.preheats.lock().unwrap().front().unwrap().clone();
             // The foreground pump caught up between admission and dispatch.

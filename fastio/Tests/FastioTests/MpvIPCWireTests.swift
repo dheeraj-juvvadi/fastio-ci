@@ -74,11 +74,11 @@ final class MpvIPCWireTests: XCTestCase {
             ipc.scriptMessage("fastio-meta", body)
             ipc.quit()
         }) { _, peer in
-            let requests = try commands(peer, count: 15)
-            XCTAssertEqual(requests.count, 15)
             let expected = ["playback-time", "duration", "pause", "paused-for-cache", "user-data/fastio-next",
                             "user-data/fastio-osc-visible", "user-data/fastio-source", "speed", "eof-reached",
-                            "demuxer-cache-duration", "seeking", "aid", "sid"]
+                            "demuxer-cache-duration", "seeking", "aid", "sid", "chapter-list"]
+            let requests = try commands(peer, count: expected.count + 2)
+            XCTAssertEqual(requests.count, expected.count + 2)
             for (offset, property) in expected.enumerated() {
                 let values = requests[offset]
                 guard values.count == 3 else { return XCTFail("Malformed subscription") }
@@ -86,8 +86,8 @@ final class MpvIPCWireTests: XCTestCase {
                 XCTAssertEqual(values[1] as? Int, offset + 1)
                 XCTAssertEqual(values[2] as? String, property)
             }
-            XCTAssertEqual(requests[13] as? [String], ["script-message", "fastio-meta", body])
-            XCTAssertEqual(requests[14] as? [String], ["quit"])
+            XCTAssertEqual(requests[expected.count] as? [String], ["script-message", "fastio-meta", body])
+            XCTAssertEqual(requests[expected.count + 1] as? [String], ["quit"])
         }
     }
 
