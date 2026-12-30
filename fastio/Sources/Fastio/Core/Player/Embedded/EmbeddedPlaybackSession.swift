@@ -116,6 +116,9 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var sceneDeadline: Task<Void, Never>?
     private var sceneIndexTask: Task<Void, Never>?
     private var nextSceneIndex = -Double.infinity
+    private var sceneWarm = SceneWarmDwell()
+    private var sceneWarmTimer: (key: SceneReadScheduler.Key, task: Task<Void, Never>)?
+    private var sceneWarmRead: Task<Void, Never>?
     private var scenePressure: DispatchSourceMemoryPressure?
     private var sceneRequest: ScenePreviewRequest? { sceneHover.request }
     private var sceneArchiveSetup: Task<Void, Never>?
@@ -917,6 +920,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             clearSceneProbe()
         }
         guard let request = sceneRequest else { return }
+        updateSceneWarm()
         guard sceneReserveReady else {
             // Reserve pressure cancels *all* reads, including passed cues.
             // Keep the visible surface and destination for a healthy wake.
@@ -1094,6 +1098,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         let hadWork = sceneRequest != nil || sceneReads.count > 0 || timelineBuilder != nil
         let through = sceneRequest?.id ?? 0
         cancelSceneReads(reason)
+        cancelSceneWarm(reason)
         mpv?.onScene?(nil, nil)
         sceneHover.cancel()
         cancelScenePreparation()
@@ -1136,6 +1141,81 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         mpv?.onScene?(request, nil)
         if let attempt = sceneReads.joinedAttempt, attempt > 0 { sceneHover.join(attempt: attempt) }
         pumpScene()
+        updateSceneWarm()
+    }
+
+    // A small rendition's thumbnail says nothing about the playing file, but
+    // its cue still names the place a click would seek to. Sheets have no cue.
+    private func stepSceneWarm(ready: Bool, at now: Double) -> SceneWarmDwell.Step {
+        guard let request = sceneRequest, let key = sceneReads.desired, sceneSheet == nil,
+              case .proxy = sceneInput, ownsSceneSource(scenePreview, url: currentURL) else {
+            sceneWarm.cancel()
+            return .idle
+        }
+        let cue = ready ? sceneReads.resolved(key, at: request.time) : nil
+        return sceneWarm.step(on: key, resolved: cue, reserve: sceneWarmReserve, seeking: seeking, at: now)
+    }
+
+    private var sceneWarmReserve: Double { buffering ? 0 : (previewSeconds ?? 0) / max(1, playbackRate) }
+
+    /// One `warm=1` request after the pointer has rested on a cue, so that a
+    /// click there starts from local bytes. The helper keeps its own limits
+    /// and never uses the last free connection, so wait for every thumbnail
+    /// read to end before spending a cue's only request.
+    private func updateSceneWarm() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if sceneWarmReserve < SceneWarmDwell.minimumReserve {
+            sceneWarmRead?.cancel()
+            sceneWarmRead = nil
+        }
+        let ready = sceneHover.phase == .settled && sceneReads.count == 0 && !sceneHover.coolingDown(at: now)
+        switch stepSceneWarm(ready: ready, at: now) {
+        case .wait(let seconds) where ready:
+            // Movement inside the cue keeps the timer it already has.
+            guard let key = sceneReads.desired, sceneWarmTimer?.key != key else { return }
+            clearSceneWarmTimer()
+            let task = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                sceneWarmTimer = nil
+                updateSceneWarm()
+            }
+            sceneWarmTimer = (key, task)
+        case .send:
+            clearSceneWarmTimer()
+            guard let time = sceneRequest?.time, case .proxy(let url) = sceneInput else { return }
+            let worker = scenePreview
+            sceneWarmRead?.cancel()
+            sceneWarmRead = Task(priority: .utility) { _ = await worker.warm(url, at: time) }
+        case .idle, .hold, .wait:
+            // The read that is still running steps the dwell when it ends.
+            clearSceneWarmTimer()
+        }
+    }
+
+    /// True when the pointer had already rested here before its thumbnail
+    /// could be requested. That one request then does both jobs.
+    private func warmsWithThumbnail(_ key: SceneReadScheduler.Key, attempt: Int, at now: Double) -> Bool {
+        guard attempt > 0, key.rendition == nil, sceneReads.count == 0,
+              case .send = stepSceneWarm(ready: true, at: now) else { return false }
+        clearSceneWarmTimer()
+        return true
+    }
+
+    private func clearSceneWarmTimer() {
+        sceneWarmTimer?.task.cancel()
+        sceneWarmTimer = nil
+    }
+
+    // A request already on its way may finish after a leave or a click. It is
+    // the only one its cue gets, and a click wants exactly those bytes.
+    private func cancelSceneWarm(_ reason: SceneInterruption) {
+        clearSceneWarmTimer()
+        sceneWarm.cancel()
+        guard reason == .source || reason == .memoryPressure else { return }
+        sceneWarmRead?.cancel()
+        sceneWarmRead = nil
+        if reason == .source { sceneWarm = SceneWarmDwell() }
     }
 
     /// The timer owns no request or image. Movement only replaces the
@@ -1214,12 +1294,13 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private func startSceneRead(_ sampled: ScenePreviewRequest, key: SceneReadScheduler.Key,
                                 attempt: Int, at now: Double) {
         let worker = scenePreview, url = currentURL, input = sceneInput, sheet = sceneSheet
+        let warm = warmsWithThumbnail(key, attempt: attempt, at: now)
         sceneReads.start(key, request: sampled, attempt: attempt, at: now) { [weak self] in
             let frame: ScenePreview.Picture?
             let miss: PreviewMiss
             do {
-                frame = try await worker.picture(sampled, input: input, sheet: sheet,
-                                                 network: attempt != 0, token: key.rendition) { [weak self] in
+                frame = try await worker.picture(sampled, input: input, sheet: sheet, network: attempt != 0,
+                                                 token: key.rendition, warm: warm) { [weak self] in
                     guard let self, attempt == 1, self.sceneReads.desired == key,
                           let current = self.sceneRequest else { return false }
                     return await self.renewPreviewLink(for: current, worker: worker, url: url)
@@ -1244,6 +1325,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             guard self.sceneReads.desired == key, self.sceneHover.phase != .settled else {
                 self.sceneHover.respectCooldown(miss, at: ProcessInfo.processInfo.systemUptime)
                 self.pumpScene()
+                self.updateSceneWarm()
                 return
             }
             if attempt == 0, !self.usesDirectPlayer || sheet != nil {
@@ -1262,6 +1344,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         sceneDeadline = nil
         let now = ProcessInfo.processInfo.systemUptime
         sceneHover.finish(request, at: now)
+        updateSceneWarm()
         guard mpv.isCurrentScene(request.id) else { return }
         if let frame { mpv.onScene?(request, frame.image) }
         guard report else { return }

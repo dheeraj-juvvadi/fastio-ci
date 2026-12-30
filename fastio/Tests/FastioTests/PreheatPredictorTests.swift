@@ -10,6 +10,7 @@ final class PreheatPredictorTests: XCTestCase {
     private let center = CGPoint(x: 396, y: 576)
     private let viewport = PreheatViewport(size: CGSize(width: 1280, height: 800), scale: 2)
     private let movie = MediaItem(id: "tt-preheat", type: .movie, name: "Offline fixture")
+    private let scope = PlaybackSourceAttempt.Scope(profile: UUID(), account: nil, resolverAccount: "offline")
 
     /// Shared with eval_preheat.py. A 600 ms reach sampled at 60 Hz. Frame 27
     /// is 150 ms before the click. No frame after the cutoff is fed to move().
@@ -232,6 +233,174 @@ final class PreheatPredictorTests: XCTestCase {
         XCTAssertEqual(reads, 2)
         XCTAssertEqual(plays, 1)
         coordinator.reset(endingSession: true)
+    }
+
+    // MARK: Play, Resume and Details controls
+
+    /// Run every warm already queued on the main actor.
+    @MainActor
+    private func settle() async {
+        for _ in 0..<3 { await Task(priority: .utility) { @MainActor in }.value }
+    }
+
+    @MainActor
+    private func consider(_ control: ControlPreheat, _ confidence: Float, in coordinator: PreheatCoordinator) {
+        coordinator.consider(id: control.id, confidence: confidence,
+                             destination: control.destination, viewport: viewport)
+    }
+
+    @MainActor
+    func testPlayAndResumeControlsWarmOnceAndOnlyFromNinetyPercent() async {
+        let controls = [("play", ControlPreheat.play(movie, on: "test", scope: scope)),
+                        ("resume", ControlPreheat.resume(movie, on: "test", scope: scope))]
+        for (verb, control) in controls {
+            XCTAssertEqual(control.id, verb + "/test")
+            let warm = expectation(description: "\(verb) warmed")
+            var warmed: [PreheatPlayback] = []
+            let coordinator = PreheatCoordinator(read: { _, _ in }, playback: { intent in
+                warmed.append(intent)
+                warm.fulfill()
+            })
+            for confidence: Float in [0.72, 0.80, 0.89, 0.8999] {
+                consider(control, confidence, in: coordinator)
+                XCTAssertEqual(coordinator.activeID, control.id)
+            }
+            await settle()
+            XCTAssertTrue(warmed.isEmpty, "\(verb) must stay read-only below 0.90")
+            for _ in 0..<10 { consider(control, 0.90, in: coordinator) }
+            await fulfillment(of: [warm], timeout: 2)
+            await settle()
+            XCTAssertEqual(warmed.map { String(describing: $0.action) }, [verb])
+            XCTAssertEqual(warmed.map(\.item.id), [movie.id])
+            XCTAssertEqual(warmed.map(\.scope), [scope])
+            coordinator.reset(endingSession: true)
+        }
+    }
+
+    @MainActor
+    func testVeerOffAndScrollCancelSuspendedPlaybackWarms() async {
+        for control in [ControlPreheat.play(movie, on: "test", scope: scope),
+                        ControlPreheat.resume(movie, on: "test", scope: scope)] {
+            for scrolling in [false, true] {
+                let started = expectation(description: "\(control.id) began")
+                let cancelled = expectation(description: "\(control.id) observed cancellation")
+                let gate = AsyncStream<Void>.makeStream()
+                defer { gate.continuation.finish() }
+                let coordinator = PreheatCoordinator(read: { _, _ in }, playback: { _ in
+                    started.fulfill()
+                    for await _ in gate.stream { break }
+                    if Task.isCancelled { cancelled.fulfill() }
+                })
+                consider(control, 0.95, in: coordinator)
+                consider(control, 0.35, in: coordinator)
+                XCTAssertEqual(coordinator.activeID, control.id, "A dip to 0.35 keeps the target")
+                await fulfillment(of: [started], timeout: 2)
+                if scrolling { coordinator.scroll(at: 2) } else { consider(control, 0.349, in: coordinator) }
+                XCTAssertNil(coordinator.activeID)
+                await fulfillment(of: [cancelled], timeout: 2)
+            }
+        }
+    }
+
+    @MainActor
+    func testLeavingBeforeAPlaybackWarmStartsSkipsIt() async {
+        let control = ControlPreheat.resume(movie, on: "test", scope: scope)
+        for scrolling in [false, true] {
+            let coordinator = PreheatCoordinator(read: { _, _ in XCTFail("Read after leaving") },
+                                                 playback: { _ in XCTFail("Warmed after leaving") })
+            consider(control, 1, in: coordinator)
+            if scrolling { coordinator.scroll(at: 2) } else { consider(control, 0.349, in: coordinator) }
+            XCTAssertNil(coordinator.activeID)
+            await settle()
+        }
+    }
+
+    @MainActor
+    func testPlayResumeAndDetailsTargetsNeverCollide() async {
+        let show = MediaItem(id: movie.id, type: .series, name: "Offline show")
+        var controls: [ControlPreheat] = []
+        for surface in ["home-hero/", "title-page/"] {
+            for item in [movie, show] {
+                let control = surface + HomeHeroEntry.id(for: item)
+                controls.append(.play(item, on: control, scope: scope))
+                controls.append(.resume(item, on: control, scope: scope))
+                controls.append(.details(item, on: control))
+            }
+        }
+        XCTAssertEqual(Set(controls.map(\.id)).count, 12)
+
+        // Certainty about Details says nothing about Play or Resume beside it.
+        let coordinator = PreheatCoordinator(read: { _, _ in },
+                                             playback: { _ in XCTFail("Confidence crossed to another control") })
+        let play = controls[0], resume = controls[1], details = controls[2]
+        let path: [(ControlPreheat, Float)] = [(details, 1), (play, 0.89), (details, 1), (resume, 0.89)]
+        for (control, confidence) in path {
+            consider(control, confidence, in: coordinator)
+            XCTAssertEqual(coordinator.activeID, control.id)
+        }
+        await settle()
+        coordinator.reset(endingSession: true)
+    }
+
+    func testPlayOnAShowWarmsOnlyWhenItResumes() {
+        XCTAssertEqual(ControlPreheat.title(movie, resumes: false, on: "test", scope: scope)?.id, "play/test")
+        XCTAssertEqual(ControlPreheat.title(movie, resumes: true, on: "test", scope: scope)?.id, "resume/test")
+        for type in [MediaType.series, .tv] {
+            let show = MediaItem(id: "tt-show", type: type, name: "Offline show")
+            XCTAssertEqual(ControlPreheat.title(show, resumes: true, on: "test", scope: scope)?.id, "resume/test")
+            XCTAssertNil(ControlPreheat.title(show, resumes: false, on: "test", scope: scope))
+        }
+    }
+
+    private func row(_ item: String, _ season: Int? = nil, _ episode: Int? = nil, at position: Double,
+                     type: String = "series", watched: Bool = false, remote: Double? = nil) -> WatchHistoryEntry {
+        WatchHistoryEntry(id: WatchHistory.key(itemID: item, season: season, episode: episode), itemID: item,
+                          mediaType: type, title: item, positionSeconds: position,
+                          durationSeconds: remote == nil ? 1_000 : 0, season: season, episode: episode,
+                          watched: watched, remoteProgressPercent: remote)
+    }
+
+    func testOnlyATitlesNewestUnfinishedRowIsResumable() {
+        // Newest first, as WatchHistory keeps them.
+        let history = [
+            row("halfway", 1, 3, at: 400), row("halfway", 1, 2, at: 500),
+            row("finished", 1, 3, at: 950), row("finished", 1, 2, at: 500),
+            row("marked", at: 0, watched: true), row("marked", 2, 1, at: 300),
+            row("film", at: 600, type: "movie"), row("seen", at: 950, type: "movie"),
+            row("elsewhere", 1, 1, at: 0, remote: 40)
+        ]
+        XCTAssertEqual(ControlPreheat.resumable(in: history).map(\.id), ["halfway:1:3", "marked:2:1", "film"])
+        let recent = (0..<ControlPreheat.recentRows).map { row("other-\($0)", at: 950, type: "movie") }
+        XCTAssertTrue(ControlPreheat.resumable(in: recent + history).isEmpty)
+    }
+
+    func testPlayOnHomeLeavesPrefetchedRowsToThePrefetcher() {
+        let history = [
+            row("film", at: 600, type: "movie"), row("show", 1, 2, at: 400),
+            row("later", at: 300, type: "movie"), row("finished", 1, 1, at: 950)
+        ]
+        let shelf = Array(history.prefix(3))
+        func target(_ id: String, _ type: MediaType, _ shelf: [WatchHistoryEntry]) -> String {
+            ControlPreheat.home(MediaItem(id: id, type: type, name: id), history: history, shelf: shelf,
+                                on: "test", scope: scope).id
+        }
+        XCTAssertEqual(ControlPreheat.prefetched(shelf), ["film", "show:1:2"])
+        XCTAssertEqual(target("film", .movie, shelf), "details/test")
+        XCTAssertEqual(target("show", .series, shelf), "details/test")
+        XCTAssertEqual(target("later", .movie, shelf), "resume/test")
+        XCTAssertEqual(target("unseen", .movie, shelf), "play/test")
+        XCTAssertEqual(target("finished", .series, shelf), "details/test")
+
+        // With Continue Watching hidden, Home prefetches nothing.
+        XCTAssertEqual(target("film", .movie, []), "resume/test")
+        XCTAssertEqual(target("show", .series, []), "resume/test")
+
+        // One number can name a film and a show. Neither borrows the other's row.
+        XCTAssertEqual(target("show", .movie, shelf), "play/test")
+        XCTAssertEqual(target("later", .series, shelf), "details/test")
+
+        // A next-up card has no position to prefetch, but still takes a place.
+        XCTAssertEqual(ControlPreheat.prefetched([row("next", 1, 2, at: 0, remote: 0)] + shelf), ["film"])
     }
 
     @MainActor

@@ -131,6 +131,38 @@ impl SeekIndex {
             .saturating_sub(self.bytes.first().copied().unwrap_or(0));
         if span <= 1.0 { 0 } else { (bytes as f64 * 8.0 / span) as u64 }
     }
+
+    /// Half-open byte range of the next `duration_s` seconds of media, from
+    /// the exact keyframe that a seek to `at_s` reads first. MKV clusters,
+    /// MP4 sync samples and sidx segments are all absolute offsets here.
+    /// Interpolate only inside the cue interval that holds the end, so a
+    /// sparse index cannot turn two seconds into an entire chapter. After
+    /// the last cue use the known duration, or else the average bitrate.
+    /// Never empty, longer than `max_bytes` or past the end of the file.
+    pub fn keyframe_span_bytes(&self, at_s: f64, duration_s: f64, max_bytes: u64) -> Option<(u64, u64)> {
+        let until = at_s + duration_s;
+        if !at_s.is_finite() || at_s < 0.0 || !until.is_finite() || duration_s <= 0.0 || max_bytes == 0
+            || self.is_empty() || self.len() != self.bytes.len()
+            || self.duration_s.is_some_and(|end| at_s >= end) { return None; }
+        let (keyframe, start) = self.snap(at_s);
+        // cluster_at clamps to the first cue. That is not a preceding keyframe.
+        if !keyframe.is_finite() || keyframe > at_s || start >= self.total { return None; }
+        let last = self.cluster_at(until);
+        let (from, base) = (self.times[last], self.bytes[last]);
+        let (to, next) = match self.times.get(last + 1) {
+            Some(&to) => (Some(to), self.bytes[last + 1]),
+            None => (self.duration_s, self.total),
+        };
+        let whole = next.saturating_sub(base) as f64;
+        let length = match to {
+            Some(to) if to > until && to > from => whole * ((until - from) / (to - from)),
+            None if self.implied_bps() > 0 => (until - from) * self.implied_bps() as f64 / 8.0,
+            _ => whole,
+        };
+        let end = base.saturating_add(length.ceil() as u64)
+            .min(self.total).min(start.saturating_add(max_bytes));
+        (end > start).then_some((start, end))
+    }
 }
 
 /// A complete index, a single bounded metadata read, or no usable plan yet.
@@ -2376,6 +2408,115 @@ mod tests {
         assert_eq!(idx.snap(4.0), (4.0, 250));
         assert_eq!(idx.snap(99.0), (4.0, 250));
         assert_eq!(SeekIndex::default().snap(7.0), (7.0, 0));
+    }
+
+    #[test]
+    fn keyframe_span_starts_at_the_exact_mkv_cluster_and_ends_inside_its_cue_interval() {
+        const MIB: u64 = 1 << 20;
+        let grid = SeekIndex {
+            times: vec![0., 10., 12., 20.],
+            bytes: vec![17, 10 * MIB + 17, 11 * MIB + 17, 27 * MIB + 17],
+            total: 28 * MIB + 17, duration_s: Some(21.0),
+        };
+        let start = 10 * MIB + 17;
+        for at in [10.0, 10.5, 11.999] {
+            assert_eq!(grid.keyframe_span_bytes(at, 500.0, u64::MAX), Some((start, grid.total)), "{at}");
+        }
+        assert_eq!(grid.keyframe_span_bytes(12.0, 500.0, u64::MAX), Some((11 * MIB + 17, grid.total)));
+        // One second of the first interval, then exactly to the next cue.
+        assert_eq!(grid.keyframe_span_bytes(10.0, 1.0, u64::MAX), Some((start, start + MIB / 2)));
+        assert_eq!(grid.keyframe_span_bytes(10.5, 1.5, u64::MAX), Some((start, start + MIB)));
+        // The next interval has four times the bitrate: 2 MiB for its second.
+        assert_eq!(grid.keyframe_span_bytes(10.5, 2.5, u64::MAX), Some((start, start + 3 * MIB)));
+        // An hour between two cues still costs two seconds, not an hour.
+        let sparse = SeekIndex { times: vec![0., 3600.], bytes: vec![0, 3600 * MIB],
+            total: 7200 * MIB, duration_s: Some(7200.) };
+        assert_eq!(sparse.keyframe_span_bytes(0.0, 2.0, u64::MAX), Some((0, 2 * MIB)));
+    }
+
+    #[test]
+    fn keyframe_span_never_exceeds_the_byte_cap_or_the_end_of_the_file() {
+        const MIB: u64 = 1 << 20;
+        let grid = SeekIndex {
+            times: vec![0., 10., 12., 20.],
+            bytes: vec![17, 10 * MIB + 17, 11 * MIB + 17, 27 * MIB + 17],
+            total: 28 * MIB + 17, duration_s: Some(21.0),
+        };
+        let start = 10 * MIB + 17;
+        assert_eq!(grid.keyframe_span_bytes(10.5, 500.0, 4 * MIB), Some((start, start + 4 * MIB)));
+        assert_eq!(grid.keyframe_span_bytes(10.5, 1.5, 4 * MIB), Some((start, start + MIB)));
+        assert_eq!(grid.keyframe_span_bytes(10.5, 1.5, 1), Some((start, start + 1)));
+        assert_eq!(grid.keyframe_span_bytes(20.9, 2.5, 4 * MIB), Some((27 * MIB + 17, grid.total)));
+        for tenth in 0..210 {
+            for seconds in [0.001, 1.5, 2.0, 30.0] {
+                for cap in [1, 4096, 4 * MIB] {
+                    let at = f64::from(tenth) / 10.0;
+                    let Some((from, end)) = grid.keyframe_span_bytes(at, seconds, cap) else { continue; };
+                    assert_eq!(from, grid.snap(at).1);
+                    assert!(from < end && end <= grid.total && end - from <= cap, "{at} {seconds} {cap}");
+                }
+            }
+        }
+        // A cue beyond a shorter measured length addresses no bytes at all.
+        let short = SeekIndex { total: 27 * MIB, ..grid };
+        assert_eq!(short.keyframe_span_bytes(20.5, 2.0, 4 * MIB), None);
+        assert_eq!(short.keyframe_span_bytes(12.0, 60.0, u64::MAX), Some((11 * MIB + 17, 27 * MIB)));
+    }
+
+    #[test]
+    fn keyframe_span_addresses_mp4_sync_samples_and_whole_fragments() {
+        let base = 5u64 << 30;
+        let HeadPlan::Index(movie) = parse_head(&video_movie(base, false), base + 10_000)
+            else { panic!("no sync samples") };
+        assert_eq!(movie.keyframe_span_bytes(3.25, 0.75, u64::MAX), Some((base + 1021, base + 4027)));
+        assert_eq!(movie.keyframe_span_bytes(2.0, 1.0, u64::MAX), Some((base + 1021, base + 3016)));
+        assert_eq!(movie.keyframe_span_bytes(2.0, 1.0, 100), Some((base + 1021, base + 1121)));
+        assert_eq!(movie.keyframe_span_bytes(5.2, 2.5, u64::MAX), Some((base + 8016, base + 10_000)));
+        assert_eq!(movie.keyframe_span_bytes(6.0, 2.0, u64::MAX), None);
+        let (init, segment, _) = fragment_fixture();
+        let (at, length) = (init.len() as u64, segment.len() as u64);
+        let HeadPlan::Index(sidx) = parse_head(&init, at + length) else { panic!("no sidx") };
+        assert_eq!(sidx.keyframe_span_bytes(0.0, 0.5, u64::MAX), Some((at, at + length.div_ceil(2))));
+        assert_eq!(sidx.keyframe_span_bytes(0.4, 5.0, u64::MAX), Some((at, at + length)));
+    }
+
+    #[test]
+    fn keyframe_span_uses_the_average_bitrate_only_after_the_last_cue_of_an_unknown_length() {
+        let mut grid = SeekIndex { times: vec![0., 2., 4.], bytes: vec![0, 2000, 4000],
+            total: 100_000, duration_s: None };
+        assert_eq!(grid.keyframe_span_bytes(4.0, 2.0, u64::MAX), Some((4000, 6000)));
+        assert_eq!(grid.keyframe_span_bytes(3.0, 3.0, u64::MAX), Some((2000, 6000)));
+        assert_eq!(grid.keyframe_span_bytes(1.0, 2.0, u64::MAX), Some((0, 3000)));
+        assert_eq!(grid.keyframe_span_bytes(4.0, 2.0, 1500), Some((4000, 5500)));
+        assert_eq!(grid.keyframe_span_bytes(4.0, 9999.0, u64::MAX), Some((4000, 100_000)));
+        // With a duration, the last interval is a known range again.
+        grid.duration_s = Some(8.0);
+        assert_eq!(grid.keyframe_span_bytes(4.0, 1.0, u64::MAX), Some((4000, 28_000)));
+        // A single cue without a duration has no bitrate. Only the cap is left.
+        let single = SeekIndex { times: vec![0.], bytes: vec![64], total: 100_000, duration_s: None };
+        assert_eq!(single.keyframe_span_bytes(1.0, 2.0, 5000), Some((64, 5064)));
+        assert_eq!(single.keyframe_span_bytes(1.0, 2.0, u64::MAX), Some((64, 100_000)));
+    }
+
+    #[test]
+    fn keyframe_span_rejects_invalid_times_empty_grids_and_missing_keyframes() {
+        let grid = SeekIndex { times: vec![1., 3., 5.], bytes: vec![100, 300, 500], total: 1000,
+            duration_s: Some(9.0) };
+        assert_eq!(grid.keyframe_span_bytes(1.0, 2.0, 4096), Some((100, 300)));
+        for (at, seconds, cap) in [
+            (-1.0, 2.0, 4096), (f64::NAN, 2.0, 4096), (f64::INFINITY, 2.0, 4096),
+            (3.0, 0.0, 4096), (3.0, -2.0, 4096), (3.0, f64::NAN, 4096), (3.0, f64::INFINITY, 4096),
+            (f64::MAX, f64::MAX, 4096), (3.0, 2.0, 0), (9.0, 2.0, 4096), (99.0, 2.0, 4096),
+            (0.999, 2.0, 4096),
+        ] {
+            assert_eq!(grid.keyframe_span_bytes(at, seconds, cap), None, "{at} {seconds} {cap}");
+        }
+        assert_eq!(SeekIndex::default().keyframe_span_bytes(0.0, 2.0, 4096), None);
+        let torn = SeekIndex { bytes: vec![100, 300], ..grid.clone() };
+        assert_eq!(torn.keyframe_span_bytes(3.0, 2.0, 4096), None);
+        // Interleaving can place a later sync sample at a lower offset.
+        let backwards = SeekIndex { bytes: vec![100, 700, 200], ..grid };
+        assert_eq!(backwards.keyframe_span_bytes(3.0, 2.0, 4096), None);
     }
 
     #[test]

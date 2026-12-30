@@ -205,6 +205,8 @@ struct SceneHover: Sendable {
         max(window.delay(at: now), retryAt - now, cooldownUntil - now)
     }
 
+    func coolingDown(at now: Double) -> Bool { now < cooldownUntil }
+
     /// Reassess the reserve after every delayed wake. When admission is
     /// immediate, one worker owns the entire local-first read through decode.
     mutating func admit(_ target: ScenePreviewRequest, ready: Bool, at now: Double) -> Admission {
@@ -385,6 +387,16 @@ struct SceneReadScheduler {
 
     mutating func select(_ key: Key) { desired = key }
 
+    /// The cue that holds this position, once the index or a finished picture
+    /// has named it. Until then a key may carry only the bare position.
+    mutating func resolved(_ key: Key, at time: Double) -> Key? {
+        var span: Range<Double>?
+        if let plan, plan.small == (key.rendition != nil) { span = plan.cue(at: time) }
+        if span == nil { span = images.lookup(at: time, rendition: key.rendition)?.cue }
+        guard let cue = span else { return nil }
+        return Key(generation: generation, rendition: key.rendition, start: cue.lowerBound)
+    }
+
     func probeDelay(at now: Double) -> Double { max(0, lastProbe + PreviewReadWindow.spacing - now) }
 
     @MainActor
@@ -423,6 +435,46 @@ struct SceneReadScheduler {
             images.removeAll()
         }
     }
+}
+
+/// Decides when a resting pointer earns its one `warm=1` request. A click
+/// usually follows a dwell, and the seek then starts from local bytes. The
+/// caller supplies the clock and owns the timer.
+struct SceneWarmDwell {
+    typealias Key = SceneReadScheduler.Key
+
+    enum Step: Equatable {
+        case idle
+        /// Rested long enough, but the cue cannot be warmed yet.
+        case hold
+        case wait(Double)
+        case send(Key)
+    }
+
+    static let threshold = 0.220
+    static let minimumReserve = 8.0
+    private var resting: (key: Key, since: Double)?
+    private var sent = Set<Key>()
+
+    /// `resolved` is the hovered cue, or nil while it is unknown or its own
+    /// thumbnail still needs the connection. A cue counts as sent even if the
+    /// helper then declines, so lingering can never repeat a request.
+    mutating func step(on hovered: Key, resolved: Key?, reserve: Double, seeking: Bool, at now: Double) -> Step {
+        guard !seeking, reserve >= Self.minimumReserve, !sent.contains(resolved ?? hovered) else {
+            cancel()
+            return .idle
+        }
+        if resting?.key != hovered { resting = (hovered, now) }
+        let left = (resting?.since ?? now) + Self.threshold - now
+        if left > 0 { return .wait(left) }
+        guard let resolved else { return .hold }
+        cancel()
+        sent.insert(resolved)
+        return .send(resolved)
+    }
+
+    /// Leaving the cue in any way makes the next dwell start from zero.
+    mutating func cancel() { resting = nil }
 }
 
 /// Native playback consumes pictures directly. The file adapter is retained
@@ -592,6 +644,22 @@ actor ScenePreview {
         parts.query = nil
         guard let url = parts.url else { return }
         _ = try? await readLoopback(URLRequest(url: url, timeoutInterval: 2))
+    }
+
+    /// Asks the helper to keep the bytes that a seek to this position would
+    /// read first. Its reply repeats the thumbnail, which is not needed here.
+    /// The result is how many more bytes are on their way to the helper.
+    @discardableResult
+    func warm(_ proxy: URL, at time: Double) async -> Int? {
+        guard !closed, !Task.isCancelled, boundInput == nil || boundInput == .proxy(proxy),
+              var parts = URLComponents(url: proxy, resolvingAgainstBaseURL: false),
+              parts.scheme == "http", parts.host == "127.0.0.1" else { return nil }
+        parts.path = "/scene-preview/interactive/\(time)"
+        parts.query = "warm=1"
+        guard let url = parts.url else { return nil }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
+        guard let (_, response) = try? await readLoopback(request), response.statusCode == 200 else { return nil }
+        return response.value(forHTTPHeaderField: "X-Fastio-Warm-Bytes").flatMap { Int($0) }
     }
 
     // The background reader has its own decoder so a slow 4K decode
@@ -770,7 +838,7 @@ actor ScenePreview {
     /// Actor reentrancy overlaps HTTP waits but serializes codec access.
     /// Each admitted operation retains its own ownership across awaits.
     func picture(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?,
-                 network: Bool, token: UUID? = nil, renew: Renew? = nil) async throws -> Picture? {
+                 network: Bool, token: UUID? = nil, warm: Bool = false, renew: Renew? = nil) async throws -> Picture? {
         guard request.id > invalidatedThrough, accepts(input, sheet: sheet),
               admitted.count < SceneReadScheduler.capacity, admitted.insert(request).inserted else { return nil }
         defer { admitted.remove(request) }
@@ -780,7 +848,8 @@ actor ScenePreview {
         // bytes first, so it needs no separate cache-only round trip.
         let local = await localPicture(request, input: input, sheet: sheet, probeProxy: !network)
         if network, local == nil, current(request) {
-            result = try await remotePicture(request, input: input, sheet: sheet, token: token, renew: renew)
+            result = try await remotePicture(request, input: input, sheet: sheet, token: token,
+                                             warm: warm, renew: renew)
         } else {
             result = local
         }
@@ -853,7 +922,7 @@ actor ScenePreview {
     }
 
     private func remotePicture(_ request: ScenePreviewRequest, input: Input, sheet: ScenePreviewSheet?,
-                               token: UUID?, renew: Renew?) async throws -> Picture? {
+                               token: UUID?, warm: Bool = false, renew: Renew?) async throws -> Picture? {
         if let sheet {
             defer { sheetMiss[request.id] = nil }
             let still = await sheet.image(at: request.time) { @Sendable [self] raw, limit in
@@ -864,7 +933,8 @@ actor ScenePreview {
             if let miss = sheetMiss[request.id] { throw miss }
         }
         guard case .proxy = input, current(request) else { return nil }
-        return try await sample(input, at: request.time, network: true, token: token, renew: renew, owner: request)
+        return try await sample(input, at: request.time, network: true, token: token, renew: renew, warm: warm,
+                                owner: request)
     }
 
     private func saveToArchive(_ picture: Picture, at time: Double) {
@@ -1063,7 +1133,8 @@ actor ScenePreview {
     }
 
     private func sample(_ input: Input, at time: Double, network: Bool, token: UUID?, renew: Renew?,
-                        preparing: Bool = false, owner: ScenePreviewRequest? = nil) async throws -> Picture? {
+                        preparing: Bool = false, warm: Bool = false,
+                        owner: ScenePreviewRequest? = nil) async throws -> Picture? {
         switch input {
         case .none: return nil
         case .file(let local):
@@ -1084,7 +1155,8 @@ actor ScenePreview {
                 mode = network ? (liveToken.map { "lite-\($0.uuidString)" } ?? "interactive") : "cache"
             }
             parts.path = "/scene-preview/\(mode)/\(time)"
-            parts.query = nil
+            // Only the playing file can be warmed, never a small rendition.
+            parts.query = warm && mode == "interactive" ? "warm=1" : nil
             guard let url = parts.url else { return nil }
             let began = ProcessInfo.processInfo.systemUptime
             guard let (data, response) = try await packet(url, network: network && !preparing, renew: renew, owner: owner),

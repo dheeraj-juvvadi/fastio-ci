@@ -32,6 +32,15 @@ struct DetailEpisodeRow: View {
     private var title: String { video.title ?? "Episode" }
     private var watchAction: String { isWatched ? "Mark unwatched" : "Mark watched" }
 
+    /// The row knows its episode but not its show. The saved position for this
+    /// exact video names the show, and only a resumable one has a source ready.
+    private var playPreheat: ControlPreheat? {
+        guard progress > 0, !isWatched,
+              let saved = ControlPreheat.resumable(in: WatchHistory.shared.entries)
+                .first(where: { ($0.sourceVideoID ?? $0.id) == video.id }) else { return nil }
+        return .resume(saved.mediaItem, on: "episode/" + video.id, scope: .current)
+    }
+
     private var episodeFacts: String {
         let date: String? = DetailFormatting.releaseDate(video.released)
         let minutes: Int? = duration.flatMap { Int(exactly: ($0 / 60).rounded()) }
@@ -142,6 +151,7 @@ struct DetailEpisodeRow: View {
                         .focused($watchFocused)
                     iconButton("play.fill", label: "Play", size: statusWidth / 3, action: onPlay)
                         .focused(focus, equals: .episodePlay(video.id))
+                        .preheatTarget(playPreheat)
                     menu(size: statusWidth / 3)
                 }
             } else {

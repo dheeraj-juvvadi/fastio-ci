@@ -3,6 +3,11 @@
 import AppKit
 import SwiftUI
 
+extension EnvironmentValues {
+    /// The title Play belongs to, for the action row inside its hero.
+    @Entry var detailPlayItem: MediaItem? = nil
+}
+
 struct NuvioDetailHero<Actions: View>: View {
     let item: MediaItem
     let scale: CGFloat
@@ -54,7 +59,8 @@ struct NuvioDetailHero<Actions: View>: View {
                 .frame(minHeight: 112 * scale, maxHeight: expanded ? nil : 112 * scale, alignment: .topLeading)
             }
             if settings.isEnabled(.actions) {
-                actions().frame(maxWidth: 520 * scale).padding(.top, 28 * scale)
+                actions().environment(\.detailPlayItem, item)
+                    .frame(maxWidth: 520 * scale).padding(.top, 28 * scale)
             }
         }
         .foregroundStyle(Theme.ink)
@@ -92,6 +98,7 @@ struct NuvioDetailActions: View {
     @State private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.detailFocus) private var pageFocus
+    @Environment(\.detailPlayItem) private var item
     @FocusState private var localFocus: DetailFocus?
     private var binding: FocusState<DetailFocus?>.Binding { pageFocus ?? $localFocus }
     private var focus: DetailFocus? { binding.wrappedValue }
@@ -99,6 +106,14 @@ struct NuvioDetailActions: View {
     private var duration: Animation? { NuvioDesktop.tween(240, reduced: reduced) }
     private var side: CGFloat { 56 * scale }
     private var enabled: Bool { actions.hasPlaybackTarget && !actions.isStarting }
+
+    /// The saved time is shown only when Play resumes the title's newest row.
+    /// Shuffle chooses its own episode, so there is no source to warm for it.
+    private var playPreheat: ControlPreheat? {
+        guard let item, !actions.shuffleEnabled else { return nil }
+        return ControlPreheat.title(item, resumes: actions.playSubtitle != nil,
+                                    on: "title-page/" + HomeHeroEntry.id(for: item), scope: .current)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -158,6 +173,7 @@ struct NuvioDetailActions: View {
             }
             .buttonStyle(.plain).focusEffectDisabled().focused(binding, equals: .play)
             .fFocusRing(DetailSplitSegmentShape(isLeading: true), isFocused: focus == .play)
+            .preheatTarget(playPreheat)
             .disabled(!enabled)
             .accessibilityIdentifier("details-play")
             .accessibilityValue(actions.playSubtitle ?? "")

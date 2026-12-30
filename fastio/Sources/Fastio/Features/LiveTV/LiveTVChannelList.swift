@@ -136,6 +136,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         }
 
         func update(_ next: LiveTVChannelList) {
+            let mounting = model == nil
             let changedSource = model?.rows.index !== next.rows.index
             let reset = changedSource || model?.resetKey != next.resetKey || model?.isFiltering == true
             // Labels describe absolute start times, including across a
@@ -151,9 +152,10 @@ struct LiveTVChannelList: NSViewRepresentable {
                 select(nil)
                 if changedSource { discardRows() }
                 else { finishBatch() }
-                // Mount one actionable row with the initial scroll geometry.
-                // Opening and replacing results share the same drawing budget.
-                if next.count > Self.rowsPerLayout { preparedCount = 1 }
+                // A first mount already creates, attaches and sizes the scroll
+                // view, so its rows start on the next layout. Replaced results
+                // keep that view and bring one actionable row with them.
+                if next.count > Self.rowsPerLayout { preparedCount = mounting ? 0 : 1 }
             } else if let slot = selectedSlot, slot >= next.count {
                 selectedSlot = nil
             }
@@ -196,6 +198,7 @@ struct LiveTVChannelList: NSViewRepresentable {
         /// Publish the final document height once, including on first mount.
         /// Build the native rows of each new viewport over successive layouts
         /// without toggling the scrollbar or changing the clip view geometry.
+        /// The first row ever built also sets up its type, so it goes alone.
         private func prepareRows(in range: Range<Int>) {
             guard let preparedCount, !range.isEmpty else { return }
             guard range.lowerBound == 0, range.count > Self.rowsPerLayout, range.count > preparedCount else {
@@ -208,7 +211,7 @@ struct LiveTVChannelList: NSViewRepresentable {
                 await BrowseMount.afterLayout()
                 guard !Task.isCancelled, let self else { return }
                 self.continuation = nil
-                self.preparedCount = preparedCount + Self.rowsPerLayout
+                self.preparedCount = preparedCount + (preparedCount == 0 ? 1 : Self.rowsPerLayout)
                 self.synchronize(changed: true, continuingAt: preparedCount)
             }
         }
@@ -309,12 +312,14 @@ struct LiveTVChannelList: NSViewRepresentable {
         }
 
         func move(to slot: Int) {
-            guard let model, model.count > 0, !slots.isEmpty else { return }
+            guard let model, model.count > 0 else { return }
             let target = max(0, min(model.count - 1, slot))
+            // A key press can arrive before the first row does.
             if let preparedCount, target >= preparedCount {
                 finishBatch()
                 synchronize(changed: true)
             }
+            guard !slots.isEmpty else { return }
             let height = LiveTVChannelList.height
             let top = CGFloat(target) * height
             let clip = contentView

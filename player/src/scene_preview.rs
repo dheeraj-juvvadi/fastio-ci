@@ -22,6 +22,18 @@ const MIN_PLAYER_RESERVE: f64 = 0.75;
 // the 4K frame needs an extra round trip. Leaving the timeline cancels it.
 const DEADLINE: Duration = Duration::from_millis(2800);
 
+// A deliberate dwell is likely to become a click. Let the one GET that the
+// thumbnail needs anyway run on over the next seconds of media. The limit
+// covers the whole range, including the keyframe itself.
+const WARM_SECONDS: f64 = 2.0;
+const WARM_LIMIT: u64 = 4 * BLOCK;
+const WARM_START: f64 = 8.0;
+const WARM_STOP: f64 = 5.0;
+// Counted from the reply. The thumbnail never waits for any of it.
+const WARM_TIME: Duration = Duration::from_millis(2500);
+// A click keeps all but the last unfinished step of a trailing read.
+const WARM_STEP: u64 = BLOCK / 4;
+
 // Track the high-water mark over a short rolling window, separately per
 // rendition. One unusually large packet ages out after eight more reads.
 #[derive(Clone, Default)]
@@ -239,6 +251,8 @@ pub(super) struct PreviewState {
     lite: Option<Lite>,
     renewed: Option<(u64, String)>,
     expired_at: Option<(u64, Instant)>,
+    // The trailing read of one dwelled cue: the cue's offset and its owner.
+    warming: Option<(u64, Arc<crate::transport::Cancellation>)>,
 }
 
 /// One observation per player heartbeat, independent of how fast the mouse
@@ -295,6 +309,11 @@ impl PreviewPressure {
         self.sample = Some((report.observed_ms, player, helper));
     }
 
+    /// The two estimates can overlap, so never add them.
+    fn reserve(self) -> Option<f64> {
+        self.sample.map(|(_, player, helper)| player.max(helper))
+    }
+
     // Keep the 4/6/8 s latch for preparation and priming. Apply the same
     // interactive decision at admission and on every in-flight watchdog poll.
     fn for_remote(mut self, interactive: bool) -> Self {
@@ -345,6 +364,158 @@ impl Drop for Flight<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.gate.lock() {
             state.active.retain(|other| *other != self.key);
+        }
+    }
+}
+
+/// Only an exact `warm=1` is understood. A path with any other query keeps
+/// its existing meaning, which is a time that does not parse.
+fn split_warm(path: &str) -> (&str, bool) {
+    match path.split_once('?') {
+        Some((path, query)) if query.split('&').any(|pair| pair == "warm=1") => (path, true),
+        _ => (path, false),
+    }
+}
+
+/// One bounded range of the playing file, from the dwelled keyframe on. It
+/// belongs to the source, epoch and playhead generation that asked for it.
+struct Warm {
+    start: u64,
+    end: u64,
+    file: FileGeneration,
+    uri: ureq::http::Uri,
+    epoch: u64,
+    generation: u64,
+}
+
+/// What may still run on a preview connection once its reply has been sent.
+enum Drain {
+    Reuse(Instant),
+    Warm(Instant, Arc<Warm>),
+}
+
+/// Bytes of a warm range as they arrive. Pieces end on the file's block
+/// boundaries, so the disk tier receives whole pages, and an interrupted
+/// read leaves every finished step behind it playable.
+struct WarmRun<'a> {
+    shared: &'a Shared,
+    warm: Arc<Warm>,
+    cancel: Arc<crate::transport::Cancellation>,
+    start: u64,
+    // Bytes added to the request that the thumbnail needed anyway.
+    added: u64,
+    span: ResidentSpan,
+    pending: Vec<u8>,
+    // Finished pieces already offered to the disk tier, and the next offset.
+    stored: usize,
+    disk_at: u64,
+}
+
+impl<'a> WarmRun<'a> {
+    /// At most one per cache. reclaim_warm ends it when the pointer moves on.
+    fn begin(shared: &'a Shared, warm: Arc<Warm>, cancel: &Arc<crate::transport::Cancellation>,
+             start: u64, added: u64) -> Option<Self> {
+        let mut state = shared.scene_preview.lock().ok()?;
+        if state.warming.is_some() { return None; }
+        state.warming = Some((warm.start, cancel.clone()));
+        drop(state);
+        let span = ResidentSpan { speculative: Some(warm.file.clone()), ..Default::default() };
+        Some(Self { shared, warm, cancel: cancel.clone(), start, added, span,
+            pending: Vec::new(), stored: 0, disk_at: start })
+    }
+
+    fn end(&self) -> u64 { self.start + (self.span.len() + self.pending.len()) as u64 }
+
+    /// Bytes left before the next multiple of `step` or the end of the range.
+    fn room(&self, step: u64) -> usize {
+        let at = self.end();
+        (step - at % step).min(self.warm.end.saturating_sub(at)) as usize
+    }
+
+    fn current(&self) -> bool {
+        self.shared.speculative_current(&self.warm.file, self.warm.epoch, self.warm.generation, &self.cancel)
+    }
+
+    /// Accept at most `room(WARM_STEP)` bytes. False once the range no longer
+    /// belongs to this source or playhead.
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        if self.pending.is_empty() {
+            let room = self.room(BLOCK);
+            self.pending.reserve_exact(room);
+        }
+        self.pending.extend_from_slice(bytes);
+        let end = self.end();
+        if end >= self.warm.end || end.is_multiple_of(BLOCK) {
+            self.span.push(Arc::new(std::mem::take(&mut self.pending)));
+        } else if !end.is_multiple_of(WARM_STEP) {
+            return true;
+        }
+        self.publish()
+    }
+
+    /// Replace the span published so far with a longer one. An unfinished
+    /// piece is copied, outside the gate that orders this with a new seek.
+    fn publish(&self) -> bool {
+        let mut span = self.span.clone();
+        if !self.pending.is_empty() { span.push(Arc::new(self.pending.clone())); }
+        let _gate = self.shared.request_gate.lock().expect("request gate");
+        if !self.current() { return false; }
+        self.shared.retain_passive_span(self.start, span);
+        self.shared.signal();
+        true
+    }
+
+    /// Hover bytes in RAM only borrow what playback leaves unused, which is
+    /// often nothing. Append finished pieces to the disk tier as well, within
+    /// the allowance of a chapter preheat. Never called before the reply.
+    fn store(&mut self) {
+        let s = self.shared;
+        while let Some(piece) = self.span.chunks.get(self.stored).cloned() {
+            let at = self.disk_at;
+            let end = at + piece.len() as u64;
+            self.stored += 1;
+            self.disk_at = end;
+            if !self.current() { return; }
+            let disk = {
+                let _writer = s.cold.writer.lock().expect("cold writer");
+                let limit = s.preheat_limit(at);
+                // Do not nest a range inside one that the index already has.
+                let held = s.cold.span_end(at).is_some_and(|to| to >= end)
+                    || s.cold.index.lock().expect("cold index").preheated_at(at).is_some_and(|(_, to)| to >= end);
+                if held || s.cold.writable_until(limit) < piece.len() as u64 { None }
+                else { s.cold.append_locked(&piece, limit) }
+            };
+            let Some(disk) = disk else { continue; };
+            let _gate = s.request_gate.lock().expect("request gate");
+            if !self.current() { return; }
+            s.cold.publish_preheat(at, end, disk);
+        }
+    }
+
+    /// The reply is complete. Read until the range ends or the watchdog
+    /// cancels, which also interrupts a blocked read.
+    fn read_tail(&mut self, body: &mut impl Read) {
+        self.store();
+        let mut scratch = [0; 32 * 1024];
+        while self.end() < self.warm.end {
+            if self.cancel.cancelled() { return; }
+            let want = scratch.len().min(self.room(WARM_STEP));
+            let Ok(n) = body.read(&mut scratch[..want]) else { return; };
+            if n == 0 || self.cancel.cancelled() { return; }
+            self.shared.fetched.fetch_add(n as u64, Ordering::Relaxed);
+            self.shared.spec_hover.fetch_add(n as u64, Ordering::Relaxed);
+            if !self.push(&scratch[..n]) { return; }
+            self.store();
+        }
+        // Reading the end of the body returns the connection to the pool.
+        let _ = body.read(&mut scratch[..1]);
+    }
+}
+
+impl Drop for WarmRun<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.scene_preview.lock() {
+            state.warming.take_if(|(_, cancel)| Arc::ptr_eq(cancel, &self.cancel));
         }
     }
 }
@@ -713,6 +884,13 @@ impl Miss {
 }
 
 fn send_frame(writer: &mut impl Write, bytes: &[u8], source: &str, plan: &SamplePlan) -> Result<()> {
+    send_warm_frame(writer, bytes, source, plan, 0)
+}
+
+/// `warming` counts the media bytes after the keyframe that are still on
+/// their way when this reply leaves. Zero covers every reason not to fetch.
+fn send_warm_frame(writer: &mut impl Write, bytes: &[u8], source: &str, plan: &SamplePlan,
+                   warming: u64) -> Result<()> {
     let header = &plan.header;
     let (container, content_type, init) = if header.is_mp4() {
         let init = header.mp4_init(bytes.len()).ok_or_else(|| anyhow::anyhow!("invalid MP4 packet"))?;
@@ -722,7 +900,8 @@ fn send_frame(writer: &mut impl Write, bytes: &[u8], source: &str, plan: &Sample
     if bytes.is_empty() || length > SAMPLE_LIMIT + HEADER_LIMIT + 64 { bail!("invalid preview length"); }
     write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Fastio-Preview: {source}\r\n\
         X-Fastio-Container: {container}\r\nX-Fastio-Codec: {}\r\nX-Fastio-Cue-Start: {}\r\n\
-        X-Fastio-Cue-End: {}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        X-Fastio-Cue-End: {}\r\nX-Fastio-Warm-Bytes: {warming}\r\nContent-Length: {length}\r\n\
+        Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         header.codec, plan.from, plan.to)?;
     if let Some((prefix, tail)) = init {
         writer.write_all(prefix)?;
@@ -870,6 +1049,7 @@ impl Shared {
             write!(writer, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
             return Ok(());
         }
+        let (path, dwell) = split_warm(path);
         let request = path.strip_prefix("/scene-preview/").and_then(|path| path.split_once('/'))
             .and_then(|(network, time)| {
                 let time = time.parse::<f64>().ok()?;
@@ -881,9 +1061,14 @@ impl Shared {
         let mut miss = Miss::Empty;
         if let Some((network, time)) = request {
             let mut sent = None;
-            let result = self.scene_sample(time, network, client, &mut miss, |frame, plan| {
-                sent = Some(send_frame(writer, frame, "network", plan));
-                sent.as_ref().is_some_and(Result::is_ok)
+            let result = self.scene_sample(time, network, dwell, client, &mut miss, |frame, source, plan, warming| {
+                let reply = send_warm_frame(writer, frame, source, plan, warming);
+                let delivered = reply.is_ok();
+                // The origin read outlives this reply. End the response now
+                // for a client that reads until the connection closes.
+                if warming > 0 && delivered { let _ = client.shutdown(std::net::Shutdown::Write); }
+                sent = Some(reply);
+                delivered
             });
             // A drained response can be cancelled after delivery. Never
             // append a second response or turn a delivered frame into a miss.
@@ -895,8 +1080,8 @@ impl Shared {
         miss.reply(writer)
     }
 
-    fn scene_sample(&self, time: f64, network: &str, client: &std::net::TcpStream,
-                    miss: &mut Miss, deliver: impl FnOnce(&[u8], &SamplePlan) -> bool)
+    fn scene_sample(&self, time: f64, network: &str, dwell: bool, client: &std::net::TcpStream,
+                    miss: &mut Miss, deliver: impl FnOnce(&[u8], &'static str, &SamplePlan, u64) -> bool)
         -> Option<(Frame, &'static str, SamplePlan)> {
         let preparation = network.strip_prefix("prepare-");
         let token = network.strip_prefix("lite-").or(preparation);
@@ -930,6 +1115,14 @@ impl Shared {
         // Coalesce by the original cue even if a resident moof later
         // narrows the packet to a different absolute offset.
         let cue_offset = plan.offset;
+        if interactive { self.reclaim_warm(cue_offset); }
+        // Only the playing file can warm its own cache. A small rendition has
+        // different bytes, and a background request is not a dwell.
+        let mut warm = original.as_ref().filter(|_| dwell && network == "interactive").and_then(|file| {
+            let (start, end) = index.keyframe_span_bytes(plan.from, WARM_SECONDS, WARM_LIMIT)?;
+            let uri = file.url.parse().ok()?;
+            Some(Arc::new(Warm { start, end, file: file.clone(), uri, epoch, generation }))
+        });
         let mut cluster = match preview_input(&mut plan, neighbour.as_mut(),
             |off, out| self.preview_read_resident(off, out), || {
                 if network == "cache" { return false; }
@@ -937,7 +1130,12 @@ impl Shared {
                 if interactive { *miss = blocked.unwrap_or(Miss::Busy); }
                 blocked.is_none() && !client_gone(client)
             })? {
-            PreviewInput::Local(frame) => return Some((frame, "cache", plan)),
+            PreviewInput::Local(frame) => {
+                if let Some(warm) = warm.take() {
+                    self.warm_resident(warm, client, |added| deliver(frame.bytes(), "cache", &plan, added));
+                }
+                return Some((frame, "cache", plan));
+            }
             PreviewInput::Missing(cluster) => cluster,
         };
         let (_flight, mut alternate, sizes) = {
@@ -1003,6 +1201,8 @@ impl Shared {
             for _ in 0..if plan.fragment { 3 } else { 2 } {
                 if plan.limit <= cluster.len() || cancel.cancelled() { break; }
                 let mut stop;
+                // Only the first GET of a request can carry the warm range.
+                let mut extended;
                 let mut response = loop {
                     if interactive { *miss = Miss::Busy; }
                     // A concurrent fill can complete between the initial
@@ -1048,7 +1248,13 @@ impl Shared {
                         return None;
                     }
                     let start = plan.offset + cluster.len() as u64;
-                    let length = (stop - cluster.len()) as u64;
+                    let mut length = (stop - cluster.len()) as u64;
+                    extended = warm.take().filter(|warm| target == warm.file.url.as_ref()
+                        && self.warm_extends(warm, start, start + length)).and_then(|warm| {
+                            let added = warm.end - (start + length);
+                            WarmRun::begin(self, warm, cancel, start, added)
+                        });
+                    if let Some(run) = &extended { length = run.warm.end - start; }
                     let request = ranged_request_with_agent(&self.seek_agent, &target, start, length).config().max_redirects(0).build();
                     let Ok(response) = crate::transport::preadmitted(||
                         crate::metrics::request(request, start, length)) else {
@@ -1101,6 +1307,20 @@ impl Shared {
                     }
                     break response;
                 };
+                if let Some(run) = extended {
+                    let warm = run.warm.clone();
+                    stop = plan.limit.min((warm.end - plan.offset) as usize);
+                    let sample = self.warm_frame(&mut response, &plan, &mut cluster, stop, run, |frame, added| {
+                        if cancel.cancelled() { return false; }
+                        let now = Instant::now();
+                        let _ = draining.set(if added > 0 { Drain::Warm(now, warm) } else { Drain::Reuse(now) });
+                        deliver.take().is_some_and(|reply| reply(frame, "network", &plan, added))
+                    });
+                    if let Some(sample) = sample { return Some((sample, "network")); }
+                    if cluster.len() != stop { return None; }
+                    source = "network";
+                    continue;
+                }
                 let offset = plan.offset;
                 let start = offset.checked_add(cluster.len() as u64)?;
                 let end = offset.checked_add(stop as u64)?;
@@ -1121,8 +1341,8 @@ impl Shared {
                     if !interactive || cancel.cancelled() { return false; }
                     // The local HTTP client can close immediately on reading
                     // Content-Length. Keep only this origin read alive briefly.
-                    let _ = draining.set(Instant::now());
-                    deliver.take().is_some_and(|reply| reply(frame, &plan))
+                    let _ = draining.set(Drain::Reuse(Instant::now()));
+                    deliver.take().is_some_and(|reply| reply(frame, "network", &plan, 0))
                 }, raw) {
                     if !plan.header.is_mp4() { self.scene_preview.lock().ok()?.sizes.record(cluster.len()); }
                     return Some((sample, "network"));
@@ -1141,12 +1361,12 @@ impl Shared {
     }
 
     fn preview_transport<T>(&self, epoch: u64, version: u64, interactive: bool, client: Option<&std::net::TcpStream>,
-                            budget: Duration, work: impl FnOnce(&crate::transport::Cancellation, &OnceLock<Instant>) -> Option<T>) -> Option<T> {
+                            budget: Duration, work: impl FnOnce(&Arc<crate::transport::Cancellation>, &OnceLock<Drain>) -> Option<T>) -> Option<T> {
         if !self.preview_origin_ready(epoch, version, interactive) { return None; }
         let cancel = Arc::new(crate::transport::Cancellation::default());
         let shared = self.self_weak.get()?.clone();
         let peer = client.map(std::net::TcpStream::try_clone).transpose().ok()?;
-        let draining = Arc::new(OnceLock::<Instant>::new());
+        let draining = Arc::new(OnceLock::<Drain>::new());
         let watch = ClientWatch {
             cancel: cancel.clone(),
             handle: Some(std::thread::spawn({
@@ -1156,10 +1376,13 @@ impl Shared {
                     let deadline = Instant::now() + budget;
                     while !cancel.cancelled() {
                         let expired = match draining.get() {
-                            Some(start) => start.elapsed() >= REUSE_TIME,
-                            None => peer.as_ref().is_some_and(client_gone),
+                            // The reply is complete and no longer at stake.
+                            Some(Drain::Warm(start, warm)) => start.elapsed() >= WARM_TIME
+                                || shared.upgrade().is_none_or(|s| !s.warm_ready(warm, WARM_STOP)),
+                            Some(Drain::Reuse(start)) => Instant::now() >= deadline || start.elapsed() >= REUSE_TIME,
+                            None => Instant::now() >= deadline || peer.as_ref().is_some_and(client_gone),
                         };
-                        if Instant::now() >= deadline || expired
+                        if expired
                             || shared.upgrade().is_none_or(|s| !s.preview_origin_ready(epoch, version, interactive)) {
                             cancel.cancel();
                             return;
@@ -1175,6 +1398,124 @@ impl Shared {
         let completed = !cancel.cancelled();
         drop(watch);
         result.filter(|_| completed)
+    }
+
+    /// Stricter than an ordinary hover, since nobody has asked for these
+    /// bytes yet. Checked before a range is extended, once more at the reply,
+    /// and by every watchdog poll until the read ends.
+    fn warm_ready(&self, warm: &Warm, minimum: f64) -> bool {
+        let source = (warm.epoch, warm.file.version);
+        if !self.preview_origin_ready(source.0, source.1, true) { return false; }
+        let now = crate::origin::now_ms();
+        let committed = self.committed_seek.lock().expect("committed seek").as_ref()
+            .is_some_and(|seek| now.saturating_sub(seek.at_ms) < SEEK_SETTLE_MS);
+        if committed || now_secs() < self.cool_until.load(Ordering::Acquire)
+            || self.fail_run.load(Ordering::Acquire) > 0
+            || crate::transfer_slots::cooling_down(warm.uri.host().unwrap_or(""))
+            || !crate::origin::policy_for(self.scope).media_lane_ready(self.scope, crate::origin::key(&warm.uri)) {
+            return false;
+        }
+        let report = *self.player_reserve.lock().expect("player reserve");
+        let Some(report) = report else { return false; };
+        if report.epoch != warm.epoch || report.seeking || report.ahead.is_none()
+            || now.saturating_sub(report.observed_ms) > 5_000
+            || self.decoder_starved(report, now, warm.epoch) { return false; }
+        // A paused player spends nothing. warm_admits measured its reserve.
+        if report.paused { return true; }
+        let pressure = self.scene_preview.lock().expect("preview state").pressure;
+        pressure.source == source && pressure.reserve().is_some_and(|seconds| seconds >= minimum)
+    }
+
+    /// Leave one of the three sockets free for the click itself. Only a
+    /// paused player needs the cache scan, once per request and never per poll.
+    fn warm_admits(&self, warm: &Warm) -> bool {
+        if crate::origin::policy_for(self.scope).busy_connections() + 1 >= crate::transport::SOCKET_CAP
+            || !self.warm_ready(warm, WARM_START) { return false; }
+        let report = *self.player_reserve.lock().expect("player reserve");
+        report.is_some_and(|report| !report.paused
+            || report.ahead.is_some_and(|ahead| ahead.max(self.buffered_ahead_secs()) >= WARM_START))
+    }
+
+    /// The longer range must join what is already local, and must bring in
+    /// something that neither the cache nor a playback read has.
+    fn warm_extends(&self, warm: &Warm, start: u64, end: u64) -> bool {
+        end < warm.end && self.warm_admits(warm)
+            && self.resident_end(warm.start, start) >= start
+            && self.preheat_missing(end, warm.end).is_ok()
+    }
+
+    /// A pointer on another keyframe takes the spare connection back.
+    fn reclaim_warm(&self, cue: u64) {
+        let Ok(mut state) = self.scene_preview.lock() else { return; };
+        let passed = state.warming.take_if(|(at, _)| *at != cue);
+        drop(state);
+        // Cancellation closes a socket. Never do that while holding the gate.
+        if let Some((_, cancel)) = passed { cancel.cancel(); }
+    }
+
+    /// The thumbnail's own request, extended over the warm range. Reply on the
+    /// first complete packet, as an ordinary read does, and only then read the
+    /// rest. A response that cannot be verified still yields its picture, but
+    /// adds nothing to the cache.
+    fn warm_frame(&self, response: &mut crate::metrics::Response, plan: &SamplePlan, cluster: &mut Vec<u8>,
+                  stop: usize, mut run: WarmRun<'_>, reply: impl FnOnce(&[u8], u64) -> bool) -> Option<Frame> {
+        if plan.header.is_mp4() && !original_representation(response.headers()) { return None; }
+        let mut live = run.warm.file.accepts(response, run.start, run.warm.end)
+            && response.body().content_length() == Some(run.warm.end - run.start);
+        let mut body = response.reader();
+        let mut scratch = [0; 32 * 1024];
+        while cluster.len() < stop {
+            if run.cancel.cancelled() { return None; }
+            let mut want = scratch.len().min(stop - cluster.len());
+            if live { want = want.min(run.room(WARM_STEP)); }
+            let n = body.read(&mut scratch[..want]).ok()?;
+            if n == 0 || run.cancel.cancelled() { return None; }
+            cluster.extend_from_slice(&scratch[..n]);
+            live = live && run.push(&scratch[..n]);
+            let sampled = cluster.len();
+            let Some(frame) = plan.sample(cluster) else { continue; };
+            // The keyframe is playable before the client hears about it.
+            live = live && run.publish() && self.warm_ready(&run.warm, WARM_STOP);
+            let delivered = reply(frame.bytes(), if live { run.added } else { 0 });
+            if !plan.header.is_mp4() {
+                if let Ok(mut state) = self.scene_preview.lock() { state.sizes.record(sampled); }
+            }
+            if delivered && live { run.read_tail(&mut body); }
+            return Some(frame);
+        }
+        if live {
+            run.publish();
+            // A keyframe longer than the range continues with another GET.
+            // Reading the end of this body lets it use the same connection.
+            if run.end() == run.warm.end { let _ = body.read(&mut scratch[..1]); }
+        }
+        None
+    }
+
+    /// The picture is already local. Reply first, then fetch what the cache
+    /// lacks with at most one admitted GET. A refusal leaves the reply to the
+    /// caller, so the picture never waits for an origin.
+    fn warm_resident(&self, warm: Arc<Warm>, client: &std::net::TcpStream, reply: impl FnOnce(u64) -> bool) {
+        if !self.warm_admits(&warm) { return; }
+        let Ok(start) = self.preheat_missing(warm.start, warm.end) else { return; };
+        let length = warm.end - start;
+        self.preview_transport(warm.epoch, warm.file.version, true, Some(client), DEADLINE, |cancel, draining| {
+            let mut run = WarmRun::begin(self, warm.clone(), cancel, start, length)?;
+            let file = crate::origin::file_identity(&warm.file.url);
+            if !crate::origin::policy_for(self.scope).try_frame(self.scope, &warm.uri, file, warm.generation) {
+                return None;
+            }
+            let _ = draining.set(Drain::Warm(Instant::now(), warm.clone()));
+            if !reply(length) || cancel.cancelled() { return None; }
+            let request = ranged_request_with_agent(&self.seek_agent, &warm.file.url, start, length)
+                .config().max_redirects(0).build();
+            let mut response = crate::transport::preadmitted(||
+                crate::metrics::request(request, start, length)).ok()?;
+            if self.provider_pressure(&response) || !warm.file.accepts(&response, start, warm.end)
+                || response.body().content_length() != Some(length) { return None; }
+            run.read_tail(&mut response.reader());
+            Some(())
+        });
     }
 
     fn preview_read_resident(&self, offset: u64, output: &mut [u8]) -> Option<usize> {
@@ -1932,5 +2273,613 @@ mod tests {
         let active = PlayerReserve { paused: false, ..p };
         assert!(!active.permits_preview(200, 3));
         assert!(PlayerReserve { ahead: Some(MIN_RESERVE), ..active }.permits_preview(200, 3));
+    }
+
+    // Warm reads. The title has a cue every two seconds and two mebibytes,
+    // offset by 17 bytes, so the cue at four seconds spans CUE..CUE_END.
+    const TITLE: u64 = 128 * BLOCK;
+    const CUE: u64 = 4 * BLOCK + 17;
+    const CUE_END: u64 = 6 * BLOCK + 17;
+    const DWELL: &str = "/scene-preview/interactive/4?warm=1";
+    const KEYFRAME: usize = 40_000;
+    // The first request of an ordinary hover at this title's bitrate.
+    const FIRST_READ: u64 = 128 * 1024;
+
+    /// One Matroska cluster that holds a single video keyframe.
+    fn keyframe(length: usize) -> Vec<u8> {
+        let size = |n: usize| (0x1000_0000 | n as u32).to_be_bytes();
+        let mut bytes: Vec<u8> = vec![0x1f, 0x43, 0xb6, 0x75];
+        bytes.extend_from_slice(&size(length - 8));
+        bytes.push(0xa3);
+        bytes.extend_from_slice(&size(length - 13));
+        bytes.extend_from_slice(&[0x81, 0x12, 0x34, 0x80]);
+        bytes.resize(length, 0x42);
+        bytes
+    }
+
+    #[derive(Default)]
+    struct MediaLog {
+        ranges: Vec<(u64, u64)>,
+        // Send nothing from this file offset on until the test releases it.
+        hold: Option<u64>,
+        extra_header: &'static str,
+        closed: bool,
+    }
+
+    /// Serves `media` as one title, repeated from byte `first` on, so a few
+    /// megabytes can stand in for all of it.
+    struct MediaServer {
+        first: u64,
+        media: Vec<u8>,
+        log: Mutex<MediaLog>,
+        changed: std::sync::Condvar,
+    }
+
+    impl MediaServer {
+        fn piece(&self, at: u64, end: u64) -> &[u8] {
+            let length = self.media.len() as u64;
+            let from = (at + length - self.first) % length;
+            &self.media[from as usize..(from + (end - at)).min(length) as usize]
+        }
+
+        fn answer(&self, stream: std::net::TcpStream) -> std::io::Result<()> {
+            stream.set_nodelay(true)?;
+            let mut writer = stream.try_clone()?;
+            let mut range = None;
+            for line in BufReader::new(stream).lines() {
+                let line = line?.to_ascii_lowercase();
+                if let Some(bytes) = line.strip_prefix("range: bytes=") {
+                    let (first, last) = bytes.split_once('-').expect("a closed range");
+                    range = Some((first.parse::<u64>().unwrap(), last.parse::<u64>().unwrap() + 1));
+                }
+                if !line.is_empty() { continue; }
+                let (start, end) = range.take().expect("previews only send range requests");
+                let extra = {
+                    let mut log = self.log.lock().unwrap();
+                    log.ranges.push((start, end));
+                    log.extra_header
+                };
+                write!(writer, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\n{extra}\
+                    Content-Length: {}\r\nContent-Range: bytes {start}-{}/{TITLE}\r\n\r\n", end - start, end - 1)?;
+                let mut at = start;
+                while at < end {
+                    let log = self.log.lock().unwrap();
+                    let log = self.changed.wait_while(log, |log| log.hold == Some(at)).unwrap();
+                    let stop = log.hold.filter(|&hold| hold > at).map_or(end, |hold| hold.min(end));
+                    drop(log);
+                    let piece = self.piece(at, stop.min(at + 64 * 1024));
+                    writer.write_all(piece)?;
+                    at += piece.len() as u64;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A loopback origin that records every range it is asked for.
+    struct RangeOrigin {
+        server: Arc<MediaServer>,
+        address: std::net::SocketAddr,
+        url: String,
+        accepting: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RangeOrigin {
+        fn new(first: u64, media: Vec<u8>) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = Arc::new(MediaServer { first, media, log: Mutex::default(),
+                changed: std::sync::Condvar::new() });
+            let accepting = std::thread::spawn({
+                let server = server.clone();
+                move || {
+                    for stream in listener.incoming() {
+                        if server.log.lock().unwrap().closed { return; }
+                        let (server, stream) = (server.clone(), stream.unwrap());
+                        // A cancelled read ends in the middle of a write.
+                        std::thread::spawn(move || { let _ = server.answer(stream); });
+                    }
+                }
+            });
+            Self { server, address, url: format!("http://{address}/title.mkv"), accepting: Some(accepting) }
+        }
+
+        /// A keyframe at byte 17 and every `step` bytes after it, each
+        /// followed by filler that names its 4 KiB page.
+        fn matroska(step: u64, length: usize) -> Self {
+            let mut media = keyframe(length);
+            let filler = length as u64..step;
+            media.extend(filler.map(|at| (at / 4096 % 251) as u8));
+            Self::new(17, media)
+        }
+
+        fn ranges(&self) -> Vec<(u64, u64)> { self.server.log.lock().unwrap().ranges.clone() }
+
+        fn bytes(&self, start: u64, end: u64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let mut at = start;
+            while at < end {
+                let piece = self.server.piece(at, end);
+                bytes.extend_from_slice(piece);
+                at += piece.len() as u64;
+            }
+            bytes
+        }
+
+        fn hold(&self, at: u64) { self.server.log.lock().unwrap().hold = Some(at); }
+
+        fn release(&self) {
+            self.server.log.lock().unwrap().hold = None;
+            self.server.changed.notify_all();
+        }
+    }
+
+    impl Drop for RangeOrigin {
+        fn drop(&mut self) {
+            if let Ok(mut log) = self.server.log.lock() {
+                log.closed = true;
+                log.hold = None;
+            }
+            self.server.changed.notify_all();
+            // Wake the accept loop so that it sees the flag.
+            let _ = std::net::TcpStream::connect(self.address);
+            if let Some(accepting) = self.accepting.take() { let _ = accepting.join(); }
+        }
+    }
+
+    /// A playing title with twelve seconds in reserve and nothing but its
+    /// opening bytes in the cache. No test here may start a playback read.
+    fn warm_fixture(origin: &RangeOrigin, head: &[u8], check: impl FnOnce(&Cache)) {
+        Cache::with_preheat_fixture(&origin.url, |cache| {
+            let s = &cache.shared;
+            // Preview pacing needs a moving clock for a second request.
+            crate::origin::install_test_policy(s.scope, crate::origin::realtime_test_policy());
+            s.resize_hot(32);
+            s.retain_metadata_span(0, head.to_vec());
+            cache.player_reserve(Some(12.0), false, false, true, true);
+            check(&cache);
+            assert!(s.stream_threads.lock().unwrap().is_empty(), "a preview started a playback read");
+        });
+    }
+
+    /// Eight mebibytes between cues, so two seconds exceed the byte limit.
+    fn spread_cues(s: &Shared) {
+        *s.index.lock().unwrap() = Some(Arc::new(SeekIndex {
+            times: (0..16).map(|cue| (cue * 2) as f64).collect(),
+            bytes: (0..16).map(|cue| cue * 8 * BLOCK + 17).collect(),
+            total: TITLE, duration_s: Some(32.0),
+        }));
+    }
+
+    /// Leave bytes where an earlier ordinary hover would have put them.
+    fn retain(s: &Shared, origin: &RangeOrigin, start: u64, length: u64) {
+        let file = s.validated_file().unwrap();
+        s.retain_original(&file, s.epoch.load(Ordering::Acquire), s.req_gen.load(Ordering::Acquire),
+            &crate::transport::Cancellation::default(), start, &origin.bytes(start, start + length));
+    }
+
+    fn connection() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (listener.accept().unwrap().0, peer)
+    }
+
+    /// Runs the handler to its end, which includes any trailing read.
+    fn ask(s: &Shared, path: &str) -> (String, Vec<u8>) {
+        let (client, _peer) = connection();
+        let mut wire = Vec::new();
+        s.serve_scene_preview(path, &client, &mut wire).unwrap();
+        let (headers, body) = split_reply(&wire);
+        (headers.to_string(), body.to_vec())
+    }
+
+    fn warm_bytes(headers: &str) -> u64 {
+        headers.lines().find_map(|line| line.strip_prefix("X-Fastio-Warm-Bytes: "))
+            .expect("every picture reports its warm bytes").parse().unwrap()
+    }
+
+    fn wait_until(failure: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{failure}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn only_an_exact_warm_query_is_accepted_beside_other_parameters() {
+        let path = "/scene-preview/interactive/12.5";
+        assert_eq!(split_warm(path), (path, false));
+        for query in ["warm=1", "warm=1&v=2", "v=2&warm=1", "v=2&warm=1&w=3"] {
+            assert_eq!(split_warm(&format!("{path}?{query}")), (path, true), "{query}");
+        }
+        for query in ["", "warm", "warm=", "warm=0", "warm=10", "warm=true", "Warm=1", "swarm=1",
+                      "v=warm=1", "warm=1;v=2"] {
+            let whole = format!("{path}?{query}");
+            assert_eq!(split_warm(&whole), (whole.as_str(), false), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_dwelled_cue_extends_its_own_get_and_a_click_then_reads_local_bytes() {
+        let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+        let media = origin.bytes(CUE, CUE_END);
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            let (headers, body) = ask(s, DWELL);
+            assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+            assert!(headers.contains("X-Fastio-Preview: network\r\n"));
+            assert_eq!(warm_bytes(&headers), CUE_END - CUE - FIRST_READ);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(), [(CUE, CUE_END)], "one GET for the picture and the warm range");
+            assert!(s.passive_spans.lock().unwrap().iter()
+                .any(|(at, span)| *at == CUE && span.len() == media.len()));
+            assert!(s.read_cached_span(CUE, CUE_END - CUE).unwrap() == media);
+            // Playback may take the borrowed RAM back at any moment.
+            s.passive_spans.lock().unwrap().clear();
+            assert!(s.read_cached_span(CUE, CUE_END - CUE).unwrap() == media);
+            // Two seconds are two mebibytes here, so this is one second on.
+            let click = CUE + BLOCK;
+            let (generation, _) = s.begin_request(click, 1);
+            let mut next = [0; 4096];
+            let n = s.read_at(click, &mut next, generation, false, false, None).unwrap();
+            assert!(n > 0);
+            assert_eq!(next[..n], media[BLOCK as usize..][..n]);
+            assert_eq!(origin.ranges().len(), 1, "the click went back to the origin");
+            assert!(s.streams.regions.lock().unwrap().is_empty());
+            let state = s.scene_preview.lock().unwrap();
+            assert!(state.warming.is_none() && state.active.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_warm_range_never_exceeds_four_mebibytes_including_the_keyframe() {
+        let origin = RangeOrigin::matroska(8 * BLOCK, KEYFRAME);
+        let start = 16 * BLOCK + 17;
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            spread_cues(s);
+            let (headers, body) = ask(s, DWELL);
+            assert_eq!(warm_bytes(&headers), 4 * BLOCK - FIRST_READ);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(), [(start, start + 4 * BLOCK)]);
+            assert_eq!(s.resident_end(start, TITLE), start + 4 * BLOCK);
+        });
+    }
+
+    #[test]
+    fn a_keyframe_longer_than_the_warm_range_is_finished_by_one_continuation() {
+        let origin = RangeOrigin::matroska(8 * BLOCK, 5 * BLOCK as usize);
+        let start = 16 * BLOCK + 17;
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            spread_cues(s);
+            let (headers, body) = ask(s, DWELL);
+            assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), 0);
+            assert!(body.len() > 5 * BLOCK as usize - 100 && body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(),
+                [(start, start + 4 * BLOCK), (start + 4 * BLOCK, start + 5 * BLOCK)]);
+        });
+    }
+
+    #[test]
+    fn a_resident_keyframe_fetches_only_the_missing_tail_and_then_nothing() {
+        let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            retain(s, &origin, CUE, FIRST_READ);
+            let (headers, body) = ask(s, DWELL);
+            assert!(headers.contains("X-Fastio-Preview: cache\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), CUE_END - CUE - FIRST_READ);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(), [(CUE + FIRST_READ, CUE_END)]);
+            assert!(s.read_cached_span(CUE, CUE_END - CUE).unwrap() == origin.bytes(CUE, CUE_END));
+            // Covered now, so the same dwell needs no origin at all.
+            let (headers, body) = ask(s, DWELL);
+            assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), 0);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_partly_resident_keyframe_is_completed_and_extended_by_one_get() {
+        let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            retain(s, &origin, CUE, 1000);
+            let (headers, body) = ask(s, DWELL);
+            assert!(headers.contains("X-Fastio-Preview: network\r\n"), "{headers}");
+            // The block header already says where this keyframe ends.
+            assert_eq!(warm_bytes(&headers), CUE_END - CUE - KEYFRAME as u64);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(), [(CUE + 1000, CUE_END)]);
+            assert!(s.read_cached_span(CUE, CUE_END - CUE).unwrap() == origin.bytes(CUE, CUE_END));
+        });
+    }
+
+    #[test]
+    fn a_dwell_without_headroom_or_under_pressure_keeps_the_ordinary_range() {
+        for case in ["reserve", "commit", "pressure", "cooling", "failing", "starved", "sockets", "warming"] {
+            let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+            warm_fixture(&origin, MKV_HEAD, |cache| {
+                let s = &cache.shared;
+                let policy = crate::origin::policy_for(s.scope);
+                let host = crate::origin::key(&origin.url.parse::<ureq::http::Uri>().unwrap());
+                let mut held = Vec::new();
+                match case {
+                    "reserve" => cache.player_reserve(Some(7.9), false, false, true, true),
+                    "commit" => cache.commit_seek(crate::origin::new_seek_fence(), Some(50.0), None),
+                    "pressure" => policy.note_pressure(host),
+                    "cooling" => s.cool_until.store(now_secs() + 60, Ordering::Release),
+                    "failing" => s.fail_run.store(1, Ordering::Release),
+                    "starved" => cache.decoder_need(true),
+                    "sockets" => held.extend((0..2).map(|_|
+                        policy.acquire_connection(s.scope, host, 2, 1, || false).unwrap())),
+                    _ => s.scene_preview.lock().unwrap().warming = Some((CUE, Arc::default())),
+                }
+                let (headers, body) = ask(s, DWELL);
+                assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{case}: {headers}");
+                assert!(headers.contains("X-Fastio-Preview: network\r\n"), "{case}");
+                assert_eq!(warm_bytes(&headers), 0, "{case}");
+                assert!(body.ends_with(&[0x42; 64]), "{case}");
+                assert_eq!(origin.ranges(), [(CUE, CUE + FIRST_READ)], "{case}");
+                // A refused run must not release the one that is in progress.
+                assert_eq!(s.scene_preview.lock().unwrap().warming.is_some(), case == "warming", "{case}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_dwell_during_a_seek_serves_the_local_picture_without_an_origin_read() {
+        for case in ["commit", "settling", "seeking"] {
+            let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+            warm_fixture(&origin, MKV_HEAD, |cache| {
+                let s = &cache.shared;
+                retain(s, &origin, CUE, FIRST_READ);
+                match case {
+                    "commit" => cache.commit_seek(crate::origin::new_seek_fence(), Some(4.0), None),
+                    "settling" => s.settle_until.store(crate::origin::now_ms() + SEEK_SETTLE_MS, Ordering::Release),
+                    _ => cache.player_reserve(Some(12.0), false, true, true, true),
+                }
+                let (headers, body) = ask(s, DWELL);
+                assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{case}: {headers}");
+                assert!(headers.contains("X-Fastio-Preview: cache\r\n"), "{case}");
+                assert_eq!(warm_bytes(&headers), 0, "{case}");
+                assert!(body.ends_with(&[0x42; 64]), "{case}");
+                if case != "commit" {
+                    // A picture that is not local waits, as for any hover.
+                    let (headers, _) = ask(s, "/scene-preview/interactive/8?warm=1");
+                    assert!(headers.contains("X-Fastio-Preview-Reason: seek-active\r\n"), "{case}: {headers}");
+                }
+                assert!(origin.ranges().is_empty(), "{case}");
+            });
+        }
+    }
+
+    #[test]
+    fn the_thumbnail_is_complete_before_the_rest_of_its_range_arrives() {
+        for source in ["network", "cache"] {
+            let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+            warm_fixture(&origin, MKV_HEAD, |cache| {
+                let s = &cache.shared;
+                // The origin sends nothing beyond what the picture needs.
+                if source == "cache" {
+                    retain(s, &origin, CUE, FIRST_READ);
+                    origin.hold(CUE + FIRST_READ);
+                } else {
+                    origin.hold(CUE + KEYFRAME as u64);
+                }
+                let (client, mut peer) = connection();
+                std::thread::scope(|scope| {
+                    let serving = scope.spawn(|| s.serve_scene_preview(DWELL, &client, &mut &client));
+                    // Read to the end of the connection, not to Content-Length.
+                    let mut wire = Vec::new();
+                    peer.read_to_end(&mut wire).unwrap();
+                    assert!(!serving.is_finished(), "{source}: nothing was left to read");
+                    let (headers, body) = split_reply(&wire);
+                    assert!(headers.contains(&format!("X-Fastio-Preview: {source}\r\n")), "{headers}");
+                    assert_eq!(warm_bytes(headers), CUE_END - CUE - FIRST_READ, "{source}");
+                    assert!(body.ends_with(&[0x42; 64]), "{source}");
+                    assert!(s.resident_end(CUE, CUE_END) < CUE_END, "{source}");
+                    origin.release();
+                    serving.join().unwrap().unwrap();
+                });
+                assert_eq!(s.resident_end(CUE, CUE_END), CUE_END, "{source}");
+                assert_eq!(origin.ranges().len(), 1, "{source}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_seek_a_low_reserve_or_a_closed_source_drops_the_trailing_read_at_once() {
+        let received = 5 * BLOCK + BLOCK / 2;
+        for case in ["commit", "reserve", "closed"] {
+            let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+            origin.hold(received + 17);
+            warm_fixture(&origin, MKV_HEAD, |cache| {
+                let s = &cache.shared;
+                std::thread::scope(|scope| {
+                    let serving = scope.spawn(|| ask(s, DWELL));
+                    wait_until("the trailing read never started",
+                        || s.resident_end(CUE, CUE_END) >= received);
+                    let stopped = Instant::now();
+                    match case {
+                        "commit" => cache.commit_seek(crate::origin::new_seek_fence(), Some(4.0), None),
+                        "reserve" => cache.player_reserve(Some(4.5), false, false, true, true),
+                        _ => s.stop_session(),
+                    }
+                    let (headers, body) = serving.join().unwrap();
+                    // Far below WARM_TIME, which would end the read as well.
+                    assert!(stopped.elapsed() < Duration::from_secs(1), "{case} left the read running");
+                    assert_eq!(warm_bytes(&headers), CUE_END - CUE - FIRST_READ, "{case}");
+                    assert!(body.ends_with(&[0x42; 64]), "{case}");
+                });
+                {
+                    let state = s.scene_preview.lock().unwrap();
+                    assert!(state.warming.is_none() && state.active.is_empty(), "{case}");
+                }
+                assert_eq!(origin.ranges(), [(CUE, CUE_END)], "{case}");
+                if case != "closed" {
+                    assert_eq!(s.resident_end(CUE, CUE_END), received, "{case} lost bytes it already had");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn another_cue_takes_the_connection_back_from_a_trailing_read() {
+        let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+        origin.hold(CUE + BLOCK);
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            std::thread::scope(|scope| {
+                let serving = scope.spawn(|| ask(s, DWELL));
+                wait_until("the trailing read never started",
+                    || s.resident_end(CUE, CUE_END) >= 5 * BLOCK);
+                let (headers, body) = ask(s, "/scene-preview/interactive/8");
+                let answered = Instant::now();
+                assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+                assert_eq!(warm_bytes(&headers), 0);
+                assert!(body.ends_with(&[0x42; 64]));
+                let (headers, _) = serving.join().unwrap();
+                assert!(answered.elapsed() < Duration::from_secs(1), "the passed cue kept its connection");
+                assert_eq!(warm_bytes(&headers), CUE_END - CUE - FIRST_READ);
+            });
+            let ranges = origin.ranges();
+            assert_eq!(ranges.len(), 2);
+            assert_eq!((ranges[0], ranges[1].0), ((CUE, CUE_END), 8 * BLOCK + 17));
+            assert!(ranges[1].1 - ranges[1].0 < BLOCK, "a plain hover was extended");
+        });
+    }
+
+    #[test]
+    fn mp4_samples_and_fragments_are_extended_in_one_get() {
+        fn file(parts: [(usize, &[u8]); 2]) -> RangeOrigin {
+            let mut bytes = vec![0xab_u8; 4 * BLOCK as usize];
+            for (at, part) in parts { bytes[at..at + part.len()].copy_from_slice(part); }
+            RangeOrigin::new(0, bytes)
+        }
+        // The sync sample at two seconds has twelve bytes at offset 1021. The
+        // one two seconds later starts at 4027.
+        let movie = index::preview_movie_fixture(0, false);
+        let HeadPlan::Index(grid) = index::parse_head(&movie, TITLE) else { panic!("no sample grid") };
+        let origin = file([(0, &movie), (1021, b"keyframe1234")]);
+        warm_fixture(&origin, &movie, |cache| {
+            let s = &cache.shared;
+            assert!(s.preview_index.set(grid).is_ok());
+            let (headers, body) = ask(s, "/scene-preview/interactive/2?warm=1");
+            assert!(headers.contains("Content-Type: video/mp4\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), 4027 - 1033);
+            assert!(body.ends_with(b"keyframe1234"));
+            assert_eq!(origin.ranges(), [(1021, 4027)]);
+            assert_eq!(s.read_cached_span(1021, 4027 - 1021).unwrap(), origin.bytes(1021, 4027));
+        });
+        // Half of a four-second segment, after the usual 16 KiB moof probe.
+        let (init, segment, _) = index::fragment_fixture();
+        let base = init.len() as u64;
+        let origin = file([(0, &init), (init.len(), &segment)]);
+        warm_fixture(&origin, &init, |cache| {
+            let s = &cache.shared;
+            let grid = SeekIndex { times: vec![0.0, 4.0], bytes: vec![base, base + 2 * BLOCK],
+                total: TITLE, duration_s: Some(8.0) };
+            assert!(s.preview_index.set(grid).is_ok());
+            let (headers, body) = ask(s, "/scene-preview/interactive/0?warm=1");
+            assert!(headers.contains("Content-Type: video/mp4\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), BLOCK - 16 * 1024);
+            assert!(body.ends_with(b"video!"));
+            assert_eq!(origin.ranges(), [(base, base + BLOCK)]);
+            assert_eq!(s.resident_end(base, TITLE), base + BLOCK);
+        });
+    }
+
+    #[test]
+    fn only_an_interactive_request_with_an_exact_warm_query_is_extended() {
+        let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            for query in ["?", "?warm=0", "?warm=10", "?v=2", "?v=warm=1"] {
+                let (headers, _) = ask(s, &format!("/scene-preview/interactive/4{query}"));
+                assert!(headers.starts_with("HTTP/1.1 204 No Content\r\n"), "{query}: {headers}");
+            }
+            assert!(origin.ranges().is_empty());
+            let (headers, body) = ask(s, "/scene-preview/interactive/4");
+            assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), 0);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(), [(CUE, CUE + FIRST_READ)]);
+            // A small rendition has other bytes. Its hover never warms the
+            // playing file, not even when it falls back to it.
+            let (headers, _) = ask(s, "/scene-preview/lite-b8194311-7870-454d-b91c-d00f48dc54f1/8?warm=1");
+            assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), 0);
+            let ranges = origin.ranges();
+            assert_eq!((ranges.len(), ranges[1].0), (2, 8 * BLOCK + 17));
+            assert!(ranges[1].1 - ranges[1].0 < BLOCK);
+        });
+    }
+
+    #[test]
+    fn an_unverified_response_draws_its_picture_and_warms_nothing() {
+        let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+        // The playing file has no validator, so this one names another file.
+        origin.server.log.lock().unwrap().extra_header = "ETag: \"another file\"\r\n";
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            let (headers, body) = ask(s, DWELL);
+            assert!(headers.contains("X-Fastio-Preview: network\r\n"), "{headers}");
+            assert_eq!(warm_bytes(&headers), 0);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(), [(CUE, CUE_END)]);
+            assert_eq!(s.resident_end(CUE, CUE_END), CUE);
+            assert_eq!(s.cold.written.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn a_warm_read_needs_eight_seconds_to_start_and_five_to_continue() {
+        let origin = RangeOrigin::matroska(2 * BLOCK, KEYFRAME);
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            let file = s.validated_file().unwrap();
+            let (epoch, version) = (s.epoch.load(Ordering::Acquire), file.version);
+            let warm = Warm { start: CUE, end: CUE_END, uri: file.url.parse().unwrap(), file, epoch,
+                generation: s.req_gen.load(Ordering::Acquire) };
+            let hover = || s.preview_origin_ready(epoch, version, true);
+            let report = |ahead: f64, paused: bool| {
+                // Every heartbeat is later than the one before it.
+                std::thread::sleep(Duration::from_millis(2));
+                cache.player_reserve(Some(ahead), paused, false, true, true);
+            };
+            report(8.0, false);
+            assert!(s.warm_admits(&warm));
+            report(7.9, false);
+            assert!(!s.warm_admits(&warm) && s.warm_ready(&warm, WARM_STOP));
+            // A slow decline, which an ordinary hover survives to 3.5 seconds.
+            s.scene_preview.lock().unwrap().pressure = PreviewPressure::default();
+            for (ahead, continues) in [(5.1, true), (5.0, true), (4.9, false)] {
+                report(ahead, false);
+                assert!(hover(), "{ahead}");
+                assert_eq!(s.warm_ready(&warm, WARM_STOP), continues, "{ahead}");
+            }
+            // A paused player spends nothing, but still needs a reserve first.
+            report(0.0, true);
+            assert!(!s.warm_admits(&warm) && s.warm_ready(&warm, WARM_STOP));
+            report(9.0, true);
+            assert!(s.warm_admits(&warm));
+            report(12.0, false);
+            assert!(s.warm_admits(&warm));
+            cache.decoder_need(true);
+            assert!(hover() && !s.warm_ready(&warm, WARM_STOP), "the decoder is waiting for bytes");
+            cache.decoder_need(false);
+            // A hover may proceed without a player report. A warm read may not.
+            *s.player_reserve.lock().unwrap() = None;
+            s.served.store(1, Ordering::Release);
+            assert!(hover() && !s.warm_ready(&warm, WARM_STOP));
+            assert!(origin.ranges().is_empty());
+        });
     }
 }

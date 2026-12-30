@@ -4,17 +4,23 @@ import CoreGraphics
 import Foundation
 
 /// Owned by one ScenePreview actor. Keep the codec warm across independent
-/// keyframes. The separate mpv reader is only for local movie seeks.
+/// keyframes. The media engine is tried first for MP4 packets, and FFmpeg
+/// reads whatever it declines. The separate mpv reader is only for local
+/// movie seeks.
 final class SceneFrameDecoder {
     // CSceneDecode.h fixes the caller-owned BGRA buffer at this stride.
-    private static let outputStride = 320 * 4
+    static let outputStride = 320 * 4
     static let outputCapacity = outputStride * 180
     private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+    private let hardware: HardwareSceneDecoder
     private var direct: OpaquePointer?
     private var handle: OpaquePointer?
+
+    init(hardware: HardwareSceneDecoder = HardwareSceneDecoder()) { self.hardware = hardware }
     deinit { close() }
 
     func close() {
+        hardware.reset()
         scene_decoder_free(direct)
         direct = nil
         if let handle { mpv_terminate_destroy(handle) }
@@ -30,6 +36,9 @@ final class SceneFrameDecoder {
         else if packet.dropFirst(4).starts(with: "ftyp".utf8) { kind = "mp4" }
         else { return nil }
         guard container == nil || container == kind else { return nil }
+        if kind == "mp4", let image = hardware.decode(packet) { return Task.isCancelled ? nil : image }
+        // A declined packet costs a moment, and the pointer may have left.
+        guard !Task.isCancelled else { return nil }
         if direct == nil { direct = scene_decoder_create() }
         guard let direct else { return nil }
         var pixels = Data(count: Self.outputCapacity)

@@ -705,6 +705,7 @@ struct HomeHeroSection: View {
                         onPlay?(item)
                     }
                 )
+                .preheatTarget(playPreheat(for: item))
                 PillButton(title: "Details", icon: "info.circle", height: 48) {
                     onOpenDetails?(item)
                 }
@@ -730,6 +731,13 @@ struct HomeHeroSection: View {
 
     private func heroProgress(for item: MediaItem) -> PlayProgress? {
         HomeHeroProgress.progress(for: item, entries: history.entries)
+    }
+
+    private func playPreheat(for item: MediaItem) -> ControlPreheat? {
+        guard playPendingItemID == nil else { return nil }
+        let shelf = Settings.shared.home.showContinueWatching ? history.continueWatching : []
+        return ControlPreheat.home(item, history: history.entries, shelf: shelf,
+                                   on: "home-hero/" + HomeHeroEntry.id(for: item), scope: .current)
     }
 
     /// Slim pager instead of a thumbnail strip: the art is already on screen,
@@ -878,5 +886,91 @@ struct HeroOverview: View {
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
             .help(text)
+    }
+}
+
+// MARK: - Preheat shared by Play and Resume controls
+
+/// The work one control may start while the pointer closes in on it. The verb
+/// leads the identifier, so a title's Play, Resume and Details controls never
+/// share an active warm.
+struct ControlPreheat {
+    let id: String
+    let destination: PreheatDestination
+    /// How far into the history a view may look while it updates.
+    static let recentRows = 200
+
+    private init(_ verb: String, _ control: String, _ destination: PreheatDestination) {
+        id = "\(verb)/\(control)"
+        self.destination = destination
+    }
+
+    static func play(_ item: MediaItem, on control: String, scope: PlaybackSourceAttempt.Scope) -> Self {
+        Self("play", control, .playback(.init(item: item, action: .play, scope: scope)))
+    }
+
+    static func resume(_ item: MediaItem, on control: String, scope: PlaybackSourceAttempt.Scope) -> Self {
+        Self("resume", control, .playback(.init(item: item, action: .resume, scope: scope)))
+    }
+
+    /// Read-only, for a click that opens the title's page.
+    static func details(_ item: MediaItem, on control: String) -> Self {
+        Self("details", control, .poster(item, diskOnly: false))
+    }
+
+    /// A title's own Play button. A warm is given a title, not an episode, so
+    /// a show qualifies only when Play resumes the episode it last had open.
+    static func title(_ item: MediaItem, resumes: Bool, on control: String,
+                      scope: PlaybackSourceAttempt.Scope) -> Self? {
+        if resumes { return .resume(item, on: control, scope: scope) }
+        guard item.type != .series, item.type != .tv else { return nil }
+        return .play(item, on: control, scope: scope)
+    }
+
+    /// Play on Home opens the title's page and starts from there. A show
+    /// moving on to another episode has no source to warm yet, and a row Home
+    /// prefetches is warm already, so for those only the page is read.
+    static func home(_ item: MediaItem, history: [WatchHistoryEntry], shelf: [WatchHistoryEntry],
+                     on control: String, scope: PlaybackSourceAttempt.Scope) -> Self {
+        let show = item.type == .series || item.type == .tv
+        let saved = resumable(in: history).first { $0.itemID == item.id && $0.isEpisode == show }
+        guard !prefetched(shelf).contains(saved?.id ?? item.id) else { return details(item, on: control) }
+        return title(item, resumes: saved != nil, on: control, scope: scope) ?? details(item, on: control)
+    }
+
+    /// The rows of `shelf` that `ContinueWatchingPrefetcher` warms by itself.
+    /// A second warm would take over their bytes, then drop them once the
+    /// pointer moved to another title.
+    static func prefetched(_ shelf: [WatchHistoryEntry]) -> Set<String> {
+        Set(ContinueWatchingPrefetcher.Target.leading(shelf).map(\.key))
+    }
+
+    /// Each title's newest row, if it can be resumed. This is the row that
+    /// `ResumePlaybackCoordinator.cachedSource` opens, so Resume on an older
+    /// episode of the same show would warm the wrong one.
+    static func resumable(in history: [WatchHistoryEntry]) -> [WatchHistoryEntry] {
+        var films = Set<String>(), shows = Set<String>()
+        return history.prefix(recentRows).filter { row in
+            let show = row.mediaType == "series" || row.mediaType == "tv"
+            // A watched mark on a whole show is not one of its episodes.
+            guard row.isEpisode == show else { return false }
+            let newest = show ? shows.insert(row.itemID).inserted : films.insert(row.itemID).inserted
+            return newest && !row.isEffectivelyCompleted && row.positionSeconds > 0
+        }
+    }
+}
+
+extension View {
+    /// Fills the control's frame from behind. The control keeps its identity,
+    /// and so its focus and animation, while its target comes and goes. Apply
+    /// it inside `disabled`, which is what withdraws the target.
+    func preheatTarget(_ control: ControlPreheat?) -> some View {
+        background {
+            if let control {
+                Color.clear
+                    .preheatTarget(id: control.id, destination: control.destination)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }

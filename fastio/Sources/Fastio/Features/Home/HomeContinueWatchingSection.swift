@@ -77,6 +77,10 @@ struct HomeContinueWatchingSection: View {
         let metrics = desktopMetrics
         let width = metrics?.size.width ?? 328
         let spacing = metrics?.gap ?? itemSpacing
+        // One short lookup for the shelf, not one for each card.
+        let scope = PlaybackSourceAttempt.Scope.current
+        let resumable = Set(ControlPreheat.resumable(in: WatchHistory.shared.entries).map(\.id))
+            .subtracting(ControlPreheat.prefetched(WatchHistory.shared.continueWatching))
         VStack(alignment: .leading, spacing: desktopScale.map { $0 * 10 } ?? 12) {
             if let desktopScale {
                 // Desktop keeps the heading's trailing slot empty. The
@@ -102,7 +106,8 @@ struct HomeContinueWatchingSection: View {
                     ForEach(entries) { entry in
                         ContinueWatchingCard(entry: entry, preferences: settings.home, metrics: metrics,
                                              premiere: premieres[entry.itemID], onOpen: onOpenDetails, onPlay: onPlay,
-                                             onChooseSource: onChooseSource, rowFocus: $gridFocus, focusID: entry.id)
+                                             onChooseSource: onChooseSource, rowFocus: $gridFocus, focusID: entry.id,
+                                             resumeScope: resumable.contains(entry.id) ? scope : nil)
                     }
                 }
                 .padding(.horizontal, sectionPadding)
@@ -114,7 +119,8 @@ struct HomeContinueWatchingSection: View {
                     ForEach(entries) { entry in
                         ContinueWatchingCard(entry: entry, preferences: settings.home, metrics: metrics,
                                              premiere: premieres[entry.itemID], onOpen: onOpenDetails, onPlay: onPlay,
-                                             onChooseSource: onChooseSource, rowFocus: focus, focusID: "\(identity)/\(entry.id)")
+                                             onChooseSource: onChooseSource, rowFocus: focus, focusID: "\(identity)/\(entry.id)",
+                                             resumeScope: resumable.contains(entry.id) ? scope : nil)
                             .id("\(identity)/\(entry.id)")
                     }
                 }
@@ -136,6 +142,8 @@ private struct ContinueWatchingCard: View {
     var onChooseSource: ((WatchHistoryEntry) -> Void)? = nil
     var rowFocus: FocusState<String?>.Binding
     let focusID: String
+    /// Set when a warm would prepare the source this card resumes.
+    let resumeScope: PlaybackSourceAttempt.Scope?
     @ObservedObject private var resumePlayback = ResumePlaybackCoordinator.shared
     @ObservedObject private var player = PlayerBridge.shared
 
@@ -221,6 +229,7 @@ private struct ContinueWatchingCard: View {
             }
         }
         .buttonStyle(.plain)
+        .preheatTarget(cardPreheat)
         .environment(\.artContext, true)
         .focusEffectDisabled()
         .focused(rowFocus, equals: focusID)
@@ -320,11 +329,33 @@ private struct ContinueWatchingCard: View {
         homeReleaseDate((premiere ?? homeEpisode(entry, preferences: preferences))?.released).map { $0 > Date() } ?? false
     }
 
+    private enum Opening { case details, prompt, play }
+
+    /// What a click on the card does. The preheat reads this too, so a card
+    /// that opens Details can never warm playback.
+    private var opening: Opening {
+        if metrics != nil, onOpen != nil,
+           preferences.continueWatchingAction.opensDetails(unaired: unaired) { return .details }
+        if onPlay == nil { return .details }
+        return !isNextUp && preferences.resumePrompt ? .prompt : .play
+    }
+
     private func open() {
-        if metrics != nil && preferences.continueWatchingAction.opensDetails(unaired: unaired), let onOpen { onOpen(mediaItem) }
-        else if !isNextUp && preferences.resumePrompt && onPlay != nil { askingResume = true }
-        else if let onPlay { onPlay(entry, false) }
-        else { onOpen?(mediaItem) }
+        switch opening {
+        case .details: onOpen?(mediaItem)
+        case .prompt: askingResume = true
+        case .play: onPlay?(entry, false)
+        }
+    }
+
+    /// Only a click that resumes at once may warm playback. Any other click
+    /// opens the title's page, or can end there, so that is read instead.
+    private var cardPreheat: ControlPreheat? {
+        if launching { return nil }
+        if let resumeScope, opening == .play {
+            return .resume(mediaItem, on: focusID, scope: resumeScope)
+        }
+        return .details(mediaItem, on: focusID)
     }
 
     private func markWatched() {

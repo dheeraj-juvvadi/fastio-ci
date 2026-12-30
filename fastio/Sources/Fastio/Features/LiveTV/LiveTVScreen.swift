@@ -285,7 +285,10 @@ struct ProfileLiveTV: View {
 private enum LiveTVStage: Int, CaseIterable, Comparable {
     // Each stage mounts one more small view type on its own run-loop turn,
     // so first-mount type and AppKit setup never lands in a single turn.
-    case canvas = -1, title, metadata, header, controls, search, editor, field, strip, grid, rows
+    // The render probe reports these raw values.
+    case canvas = -1, title, metadata, header, controls, search
+    case editor, bezel, bezelLayout, field
+    case strip, grid, rows
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
@@ -872,10 +875,58 @@ private struct LiveTVChannelSearch: View {
             } else {
                 Spacer(minLength: 0)
             }
-            LiveTVFindField(query: $filters.query,
-                            phase: stage == .search ? .slot : stage == .editor ? .prepare : .mounted)
+            LiveTVFindSlot(query: $filters.query, stage: stage)
         }
         .frame(height: 36)
+    }
+}
+
+/// Reserve the search field's frame, then bring up its editor one AppKit step
+/// per stage. Measuring a bezelled field for the first time builds its hosted
+/// bezel, the first layout builds its label, and attaching it draws both.
+/// Together they were the longest turn of a cold entry. Hiding the field does
+/// not defer them, but only the last step needs the window.
+private struct LiveTVFindSlot: NSViewRepresentable {
+    @Binding var query: String
+    let stage: LiveTVStage
+
+    func makeNSView(context: Context) -> Slot { Slot(frame: .zero) }
+    func updateNSView(_ slot: Slot, context: Context) { slot.update($query, stage: stage) }
+    static func dismantleNSView(_ slot: Slot, coordinator: ()) { slot.disconnect() }
+
+    // Keep the search slot independent of the placeholder, the current
+    // query and the field editor's changing intrinsic width.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Slot, context: Context) -> CGSize? {
+        CGSize(width: 220, height: 26)
+    }
+
+    final class Slot: NSView {
+        private var field: LiveTVFindField.Field?
+
+        /// A slot first mounted at a later stage runs the skipped steps at once.
+        func update(_ query: Binding<String>, stage: LiveTVStage) {
+            guard stage >= .editor else { return }
+            let field = self.field ?? LiveTVFindField.Field(frame: bounds)
+            self.field = field
+            guard stage > .editor else { return }
+            // A restored query is part of what gets measured and laid out.
+            field.connect(query)
+            switch stage {
+            case .bezel: _ = field.intrinsicContentSize
+            case .bezelLayout: field.layoutSubtreeIfNeeded()
+            default:
+                guard field.superview == nil else { return }
+                field.frame = bounds
+                field.autoresizingMask = [.width, .height]
+                addSubview(field)
+            }
+        }
+
+        func disconnect() {
+            field?.disconnect()
+            field?.removeFromSuperview()
+            field = nil
+        }
     }
 }
 
