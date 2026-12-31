@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Fastio
 
@@ -30,6 +31,7 @@ final class EmbeddedSeekLifecycleTests: XCTestCase {
     }
 
     private func movie(url: String? = nil, headers: [String: String] = [:],
+                       initialRestart: Double? = 120.5,
                        lookup: (@MainActor () async -> ProviderSourceIssue?)? = nil) throws -> EmbeddedPlaybackSession {
         let identity = PlaybackIdentity(itemID: item, mediaType: .movie, title: "Fixture", resumeSeconds: 0,
                                         cacheKey: "fixture", durationSeconds: duration)
@@ -42,8 +44,64 @@ final class EmbeddedSeekLifecycleTests: XCTestCase {
         player.onNaturalEnd = { self.completions += 1 }
         player.start()
         player.handle("duration", duration)
-        player.handle("playback-restart", 120.5)
+        player.handle("playback-restart", initialRestart)
         return player
+    }
+
+    func testRestartWithoutTimestampOrEOFStillStartsPlayback() throws {
+        let player = try movie(initialRestart: nil)
+        defer { player.stop() }
+        XCTAssertEqual(states, [.buffering, .playing])
+        XCTAssertEqual(player.playbackControlSample?.ready, true)
+    }
+
+    func testEmptyOpeningRestartCannotCompleteOrOverwriteAResume() async throws {
+        let next = NextEpisodePlan(videoID: "next", season: 1, episode: 2, title: "Fixture", itemID: item,
+                                   mediaType: "series", poster: nil, playbackKey: "\(item):1:2", addonManifests: [])
+        let identity = PlaybackIdentity(itemID: item, mediaType: .series, title: "Fixture", season: 1, episode: 1,
+                                        resumeSeconds: 17.25, cacheKey: "fixture", nextEpisode: next, durationSeconds: duration)
+        let writes = WatchHistory.shared.observe { change in
+            if case .upsert(let entry) = change, entry.id == identity.key {
+                XCTFail("Opening failure wrote progress at \(entry.positionSeconds)")
+            }
+        }
+        defer { writes.cancel() }
+
+        // The 45 s reproducer alone would pass history checks because short clips
+        // are excluded. Also exercise a full episode and a late time-pos read.
+        let openings: [(Double, Double?, ProviderSourceIssue?)] = [
+            (45, nil, nil), (duration, nil, .truncated), (duration, duration, nil)
+        ]
+        for (length, restart, issue) in openings {
+            let failed = expectation(description: "Opening failure reported")
+            var observed: [PlaybackState] = []
+            let player = EmbeddedPlaybackSession(url: try XCTUnwrap(URL(string: proxy)), identity: identity,
+                source: nil, torrentID: nil, fileID: nil, torboxKey: "", properties: [:], script: nil, timeline: nil,
+                onState: { state in
+                    observed.append(state)
+                    if case .failed = state { failed.fulfill() }
+                }, onTelemetry: { _ in }, onNext: { XCTFail("Unexpected automatic advance") }, onAnotherSource: {},
+                hooks: PlaybackTestHooks(events: AsyncStream { $0.finish() }, sourceIssue: { issue }))
+            defer { player.stop() }
+            player.onNaturalEnd = { XCTFail("No frame was playable") }
+            player.start()
+            player.handle("duration", length)
+            player.handle("playback-restart", restart, atEOF: true)
+            // These are already queued while the helper is asked about the failure.
+            player.handle("seek", length, atEOF: true)
+            player.handle("time-pos", length)
+            player.handle("playback-restart", length)
+            player.handle("eof-reached", true)
+            player.handle("end-file", "eof")
+            player.flushProgress()
+            XCTAssertEqual(observed, [.buffering])
+            XCTAssertEqual(player.playbackControlSample?.position, identity.resumeSeconds)
+            await fulfillment(of: [failed], timeout: 2)
+            guard case .failed(let reason) = observed.last else { return XCTFail("Expected a visible opening failure") }
+            XCTAssertEqual(observed, [.buffering, .failed(reason)])
+            if let issue { XCTAssertEqual(reason, issue.message) }
+            XCTAssertNil(WatchHistory.shared.entry(itemID: item, season: 1, episode: 1))
+        }
     }
 
     private func failSeek(_ player: EmbeddedPlaybackSession) {

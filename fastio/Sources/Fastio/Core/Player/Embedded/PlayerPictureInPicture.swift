@@ -21,7 +21,7 @@ enum PictureInPicturePlacement {
 final class PlayerPictureInPicture: NSPanel, NSWindowDelegate {
     private let video: EmbeddedPlayerView
     private let controls: PictureInPictureControls
-    private let isolated: Bool
+    let isolated: Bool
     private var ratio: CGFloat
     private weak var sourceWindow: NSWindow?
     var restore: (() -> Void)?

@@ -603,6 +603,12 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             if opened { timeline?.record("mpv file loaded (demux ready)") }
         case "playback-restart":
             guard opened, seekRecovery.restart(at: value as? Double, atEOF: atEOF) else { return }
+            // Before the first frame there is no seek attempt to catch an empty
+            // restart. mpv may already report its keep-open jump to the last frame.
+            if !firstFrame, atEOF, !usesDirectPlayer, EmbeddedMPV.proxyPort(currentURL.absoluteString) != nil {
+                failEarlyEnd()
+                return
+            }
             cancelSeekRetry()
             if let landed = value as? Double, landed.isFinite, landed >= 0 {
                 position = landed

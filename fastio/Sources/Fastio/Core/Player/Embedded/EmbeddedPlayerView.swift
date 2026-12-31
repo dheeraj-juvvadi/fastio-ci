@@ -130,9 +130,10 @@ final class EmbeddedPlayerView: NSView {
     /// bounds. Do not spend its initial redraw on a zero-sized backing.
     private func updateDrawable() {
         guard let window else { return }
-        // Capture hosts deliberately consume frames without a screen. For
-        // desktop playback use actual visibility, never focus or key status.
+        // The isolated run moves the video into an equally offscreen PiP panel.
+        // Desktop panels still follow actual window visibility.
         let consumer = window is OffscreenPlaybackDestination
+            || (window as? PlayerPictureInPicture)?.isolated == true
         guard consumer || window.occlusionState.contains(.visible) else {
             renderLayer.setWindowDemand(false)
             waitingForDrawable = true

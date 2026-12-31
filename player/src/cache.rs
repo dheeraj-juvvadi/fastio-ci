@@ -4002,11 +4002,11 @@ impl Shared {
         if real == 0 { return; }
         // Confirm only after the length itself is visible to other threads.
         if real == self.inner.total {
-            self.size_confirmed.store(true, Ordering::Release);
+            if !self.size_confirmed.swap(true, Ordering::Release) { self.signal(); }
             return;
         }
         let earlier = self.real_total.swap(real, Ordering::Relaxed);
-        self.size_confirmed.store(true, Ordering::Release);
+        if !self.size_confirmed.swap(true, Ordering::Release) { self.signal(); }
         if earlier == real { return; }
         // A wrong listing size does not change the file: every byte so far came
         // from this origin, so index spans inside the real length still hold.
@@ -4042,9 +4042,14 @@ impl Shared {
 
     /// A refused read past the end used to be silent, which hid a resume that
     /// seeked into bytes the listing promised and the origin never had.
-    fn note_unsatisfied(&self, start: u64, advertised: u64) {
-        eprintln!("nvp: client-416 start={start} real_end={} advertised={advertised} missing={}",
-            self.real_end(), self.truncated_bytes());
+    fn unsatisfied_range(&self, out: &mut impl Write, range: Option<&str>, total: u64) -> Result<()> {
+        let start = range.and_then(|v| v.strip_prefix("bytes="))
+            .and_then(|v| v.split_once('-')).and_then(|(start, _)| start.trim().parse::<u64>().ok())
+            .unwrap_or(total);
+        eprintln!("nvp: client-416 start={start} real_end={total} advertised={total} missing={}",
+            self.truncated_bytes());
+        write!(out, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        Ok(())
     }
 
     /// One line per live media socket while the player is waiting for bytes.
@@ -9225,11 +9230,13 @@ fn rss_mb() -> Option<u64> {
 /// `bytes=START-[END]`, or `bytes=-SUFFIX` for the last N bytes — mp4 index
 /// reads do use the suffix form. Resolved to an inclusive range.
 fn parse_range(v: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 { return None; }
     let s = v.strip_prefix("bytes=")?;
     let (a, b) = s.split_once('-')?;
     let (a, b) = (a.trim(), b.trim());
     if a.is_empty() {
         let n: u64 = b.parse().ok()?;
+        if n == 0 { return None; }
         let n = n.min(total);
         return Some((total.saturating_sub(n), total.saturating_sub(1)));
     }
@@ -9261,6 +9268,25 @@ impl Drop for ConnOwner<'_> {
 }
 
 impl Shared {
+    /// A pack hint can be much larger than the selected movie. Let the
+    /// opening GET publish its Content-Range before the demuxer caches EOF.
+    /// Never wait for a missing pump, a cached prefix, or the body to finish.
+    fn wait_for_opening_size(&self, client: &std::net::TcpStream) -> bool {
+        use std::time::{Duration, Instant};
+        if self.size_confirmed.load(Ordering::Acquire) || self.startup.frame_seen() { return true; }
+        let opening = self.streams.regions.lock().expect("origin streams").iter()
+            .find(|r| r.start == 0 && active_lane(r)).cloned();
+        let deadline = Instant::now() + HEADER_TIMEOUT;
+        while !self.size_confirmed.load(Ordering::Acquire)
+            && opening.as_ref().is_some_and(|r| r.position.load(Ordering::Acquire) == 0 && active_lane(r)) {
+            if self.inner.stop.load(Ordering::Acquire) || client_gone(client) { return false; }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.origin_reason.lock().expect("origin reason").is_some() { break; }
+            if !self.wait(left.min(Duration::from_millis(100))) { return false; }
+        }
+        !self.inner.stop.load(Ordering::Acquire) && self.fatal_reason.lock().expect("fatal reason").is_none()
+    }
+
     /// Minimal HTTP/1.1 range server. It answers exactly one URL, so the request
     /// is parsed for the method and the Range header and nothing else — but
     /// anything unrecognised still gets a valid response rather than a hang,
@@ -9273,7 +9299,6 @@ impl Shared {
         // connection that owns the playhead, and nothing else (C2.1).
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
         let _owner = ConnOwner { shared: self, conn: conn_id };
-        let total = self.inner.total;
         let mut rd = BufReader::new(conn.try_clone()?);
         let client = conn.try_clone()?;
         let mut w = conn;
@@ -9291,9 +9316,7 @@ impl Shared {
                 return Ok(());
             }
             let path = it.next().unwrap_or("");
-            let mut range = None;
-            let mut requested_range = false;
-            let mut suffix_range = false;
+            let mut range_header = None;
             let mut close = false;
             let mut cache_only = false;
             loop {
@@ -9306,12 +9329,8 @@ impl Shared {
                     break;
                 }
                 let low = t.to_ascii_lowercase();
-                if let Some(v) = low.strip_prefix("range:") {
-                    requested_range = true;
-                    let value = v.trim();
-                    suffix_range = value.strip_prefix("bytes=")
-                        .is_some_and(|interval| interval.trim_start().starts_with('-'));
-                    range = parse_range(value, total);
+                if low.starts_with("range:") {
+                    range_header = Some(low);
                 } else if low.starts_with("connection:") && low.contains("close") {
                     close = true;
                 } else if let Some(v) = low.strip_prefix("x-nvp-cache-only:") {
@@ -9321,22 +9340,27 @@ impl Shared {
             if method == "GET" && path.starts_with("/scene-preview/") {
                 return self.serve_scene_preview(path, &client, &mut w);
             }
-            if requested_range && range.is_none() {
-                self.note_unsatisfied(total, total);
-                write!(w, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-                return Ok(());
-            }
             let head = method == "HEAD";
-            let (start, end) = if head {
-                (0, total.saturating_sub(1))
-            } else {
-                range.unwrap_or((0, total.saturating_sub(1)))
+            let range = range_header.as_deref().and_then(|h| h.strip_prefix("range:")).map(str::trim);
+            let suffix_range = range.and_then(|v| v.strip_prefix("bytes="))
+                .is_some_and(|interval| interval.trim_start().starts_with('-'));
+            let bounds = |total: u64| match range {
+                _ if head => Some((0, total.saturating_sub(1))),
+                Some(value) => parse_range(value, total),
+                None => total.checked_sub(1).map(|end| (0, end)),
             };
-            if !head && start >= self.real_end() {
-                self.note_unsatisfied(start, total);
-                write!(w, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", self.real_end())?;
-                return Ok(());
+            // A suffix needs the measured end even to choose its first byte.
+            // Release the already reserved head before waiting. A HEAD or
+            // cache-only reader must never start a fetch or take ownership.
+            if !cache_only && !self.size_confirmed.load(Ordering::Acquire)
+                && (head || method == "GET" && suffix_range && bounds(self.real_end()).is_some()) {
+                if !head { self.select_opening(false); }
+                if !self.wait_for_opening_size(&client) { return Ok(()); }
             }
+            let total = self.real_end();
+            let Some((start, end)) = bounds(total) else {
+                return self.unsatisfied_range(&mut w, range, total);
+            };
             // A side reader (local skip detection) sees resident bytes only. It
             // never takes a generation, moves the playhead, starts a stream or
             // read-ahead, or opens an origin request. A miss is a 416, and a
@@ -9409,15 +9433,13 @@ impl Shared {
             if !head && !tail && start > 0 && self.resume_byte.load(Ordering::Relaxed) > 0 {
                 self.startup.mark(6);
             }
-            eprintln!("nvp: client-req gen={gen} {method} {start}-{end} len={} action={action:?} pos_s={:.1}",
-                end.saturating_sub(start) + 1, start as f64 * 8.0 / self.bitrate.load(Ordering::Relaxed).max(1) as f64);
             {
                 let _request = self.request_gate.lock().expect("request gate");
                 let dispatch = !head && (tail || self.owns_playhead(gen))
                     && self.origin_reason.lock().expect("origin reason").is_none();
                 if let Some(missing) = dispatch.then(|| self.eager_start(start,
                     end.saturating_add(1), tail, gen)).flatten() {
-                    let limit = if tail { end.saturating_add(1) } else { total };
+                    let limit = if tail { end.saturating_add(1) } else { self.inner.total };
                     // An EOF-spanning read on a verified media node continues as
                     // one foreground HTTP response. Splitting it imposed a
                     // second RTT and used two request admissions per seek.
@@ -9431,16 +9453,24 @@ impl Shared {
                         gen, seek_slice && missing == start);
                 }
             }
-            // A seek is answered with the first 2 MiB only. The player starts
-            // decoding from those bytes, and a short 206 is exactly what the
-            // real CDN does; answering the whole requested range just to have
-            // the client abandon it earns waste.
+            // Dispatch first, including selection of the bounded resume head.
+            // Never hold the request gate across an origin admission wait.
+            if method == "GET" && start == 0 && !suffix_range
+                && !self.wait_for_opening_size(&client) { return Ok(()); }
+            let response_total = self.real_end();
+            let span = if response_total == total { Some((start, end)) } else { bounds(response_total) };
+            let Some((start, end)) = span else {
+                return self.unsatisfied_range(&mut w, range, response_total);
+            };
+            let total = response_total;
             let status = if range.is_some() && !head {
                 "206 Partial Content"
             } else {
                 "200 OK"
             };
-            let body_len = if head { 0 } else { end.saturating_sub(start) + 1 };
+            let body_len = if head || range.is_none() { total } else { end - start + 1 };
+            eprintln!("nvp: client-req gen={gen} {method} {start}-{end} len={body_len} action={action:?} pos_s={:.1}",
+                start as f64 * 8.0 / self.bitrate.load(Ordering::Relaxed).max(1) as f64);
             let open_ended = range.is_none() || end >= total.saturating_sub(1);
             let mut superseded = false;
             let mut passive_buf: Vec<u8> = Vec::new();
@@ -11843,6 +11873,8 @@ mod reserve_policy_tests {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    include!("confirmed_length_tests.rs");
 
     #[test]
     fn a_seek_get_and_its_player_commit_share_one_admission_in_either_order() {
