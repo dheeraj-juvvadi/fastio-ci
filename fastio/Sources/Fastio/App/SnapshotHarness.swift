@@ -49,10 +49,11 @@ enum SnapshotHarness {
                 }
                 let requested = arguments[only + 1].split(separator: ",", omittingEmptySubsequences: false)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                // The private Spotlight comparisons need separately seeded
-                // artwork. Keep them out of the default capture batch.
+                // Keep the private Spotlight comparisons and packaged player
+                // resource checks out of the default capture batch.
                 guard !requested.isEmpty, requested.allSatisfy({
                     Self.allowed.contains($0) || SnapshotSpotlightFixture(rawValue: $0) != nil
+                        || SnapshotPlayerControls(rawValue: $0) != nil
                 }) else {
                     throw Failure(message: "Unknown or empty snapshot name; see the handoff report.")
                 }
@@ -254,6 +255,9 @@ extension SnapshotHarness {
         transport.urlCache = nil
         HTTP.sessionOverride = URLSession(configuration: transport)
         ResponseCache.diskDirectoryOverride = directory.appendingPathComponent("responses", isDirectory: true)
+        // A controls-only run needs the network isolation but no profile,
+        // library, artwork or watch history fixtures.
+        if configuration?.names.allSatisfy({ SnapshotPlayerControls(rawValue: $0) != nil }) == true { return }
         // This sentinel enables the real TMDB decoder against our intercepted
         // responses. It is not a credential and never leaves this process.
         try JSONEncoder().encode(EnrichmentSettings(tmdbAPIKey: "snapshot-fixture-no-credential"))
@@ -627,7 +631,9 @@ extension SnapshotHarness {
     /// Returns the fraction of the frame left fully transparent, or nil when
     /// the route writes no single frame.
     @MainActor private static func capture(_ name: String, directory: URL, size: CGSize) async throws -> Double? {
-        let originalProfiles = Settings.shared.profiles
+        let controls = SnapshotPlayerControls(rawValue: name)?.makeModel()
+        defer { controls?.timer.cancel(); controls?.teardown() }
+        let originalProfiles = controls == nil ? Settings.shared.profiles : []
         if name == "profiles-six" {
             Settings.shared.profiles += [Profile(name: "Alexandra Fernandes", avatarEmoji: "🎯"),
                                          Profile(name: "Satya Prakash", avatarEmoji: "⭐️")]
@@ -648,7 +654,9 @@ extension SnapshotHarness {
         let flatControls = ProcessInfo.processInfo.environment["FASTIO_SNAPSHOT_FLAT_CONTROLS"] == "1"
         let spotlight = SnapshotSpotlightFixture(rawValue: name)
         let content: AnyView
-        if let spotlight {
+        if let controls {
+            content = AnyView(NuvioPlayerControls(model: controls))
+        } else if let spotlight {
             let page = try await spotlight.page()
             content = AnyView(AppShell(snapshotRecommendations: page))
         } else {
@@ -661,7 +669,7 @@ extension SnapshotHarness {
             .environment(\.displayScale, 2)
             .environment(\.locale, Locale(identifier: "en_US"))
             .environment(\.screenIsActive, true)
-            .environment(\.catalogCardStyle, Settings.shared.posters)
+            .environment(\.catalogCardStyle, controls == nil ? Settings.shared.posters : PosterCustomization())
             .modifier(NuvioLanguageHost())
             .allowsHitTesting(false)
             .frame(width: size.width, height: size.height)
@@ -768,6 +776,16 @@ extension SnapshotHarness {
         var report = "transparent \(Coverage.percent(missing)) of sampled pixels (tolerance \(Coverage.percent(Coverage.tolerance)))\n"
             + "size \(Int(size.width))x\(Int(size.height)) pt @2x\n"
         report += "renderer \(captureMethod)\n"
+        if let controls {
+            // Read the production image cache only after the actual button
+            // row has mounted and the hosting view has drawn the frame.
+            guard controls.hitAreas[.playPause]?.isEmpty == false else {
+                throw Failure(message: "The player transport did not mount.")
+            }
+            let glyphs = "controller-glyphs=\(NuvioPlayerGlyph.images.count)"
+            report += glyphs + "\n"
+            print("[fastio snapshots] \(name) \(glyphs)")
+        }
         if let spotlight {
             report += "Spotlight \(spotlight.rawValue), isolated synthetic profile and offline artwork\n"
             if spotlight == .episode || spotlight.usesFullCatalog {
@@ -874,6 +892,7 @@ final class SnapshotWindow: NSWindow, OffscreenPlaybackDestination {
 extension SnapshotHarness {
     @MainActor private static func snapshotDefaults(for name: String) -> UserDefaults {
         let defaults = UserDefaults(suiteName: "fastio.snapshot.\(UUID().uuidString)")!
+        if SnapshotPlayerControls(rawValue: name) != nil { return defaults }
         let suffix = String(name.dropFirst("settings-".count))
         let section: String
         switch suffix {
@@ -1210,6 +1229,28 @@ private struct SnapshotPosterPreview: View {
                     PosterPreviewPanel(item: item, videoID: nil, preferences: PosterHoverPreferences())
                 }
             }
+    }
+}
+
+/// A numbered episode exposes Sources and Episodes in the real transport.
+/// The two snapshots exercise both sides of the play/pause button.
+private enum SnapshotPlayerControls: String {
+    case playing = "player-controls"
+    case paused = "player-controls-paused"
+
+    @MainActor func makeModel() -> NuvioPlaybackModel {
+        var prefs = PlayerInterfacePreferences()
+        prefs.pauseOverlayEnabled = false
+        prefs.showParentalGuide = false
+        let identity = PlaybackIdentity(itemID: "snapshot-series", mediaType: .series,
+                                        title: "North Coast", season: 1, episode: 2, resumeSeconds: 0)
+        let model = NuvioPlaybackModel(identity: identity, session: UUID(), prefs: prefs,
+                                       timer: PlayerSleepTimer(), sizing: .fit, player: nil)
+        model.receive(.init(name: "user-data/fastio-rail", value: "1412|3200|0|0|0|0|0|1"))
+        model.receive(.init(name: "playback-restart", value: nil))
+        model.receive(.init(name: "pause", value: self == .paused))
+        model.receive(.init(name: "mute", value: true))
+        return model
     }
 }
 

@@ -415,7 +415,7 @@ struct SettingsLedgerPreview: View {
                      "SettingsHailMary", "SettingsApothecary", "SettingsSpiderVerse"]
         return Dictionary(uniqueKeysWithValues: files.compactMap { name in
             let ext = name == "SettingsDuneLogo" ? "png" : "jpg"
-            guard let url = Bundle.module.url(forResource: name, withExtension: ext),
+            guard let url = FontRegistrar.bundledResourceURL(name, ext: ext, subdirectory: "Onboarding"),
                   let image = NSImage(contentsOf: url) else { return nil }
             return (name, image)
         })

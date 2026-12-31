@@ -27,8 +27,7 @@ struct OnboardingPoster: Sendable {
 private actor OnboardingCoverReader {
     func read(_ poster: OnboardingPoster) async -> CGImageBox? {
         guard !Task.isCancelled else { return nil }
-        let file = Bundle.module.url(forResource: poster.resource, withExtension: "jpg") ??
-            Bundle.module.url(forResource: poster.resource, withExtension: "jpg", subdirectory: "Onboarding")
+        let file = FontRegistrar.bundledResourceURL(poster.resource, ext: "jpg", subdirectory: "Onboarding")
         if let file, let data = try? Data(contentsOf: file, options: .mappedIfSafe),
            let image = ImagePipeline.decodeArtwork(data: data, maxPixel: 540) { return image }
         guard let url = poster.publicURL, !Task.isCancelled else { return nil }

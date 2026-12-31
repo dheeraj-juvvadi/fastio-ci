@@ -389,29 +389,52 @@ enum FontRegistrar {
         }
     }
 
-    /// Resolves a bundled resource without touching `Bundle.module`, which traps
-    /// when the SwiftPM resource bundle is absent from the assembled .app.
-    static func bundledResourceURL(_ name: String, ext: String) -> URL? {
-        let bundleName = "fastio_Fastio.bundle"
-        var bases: [URL] = []
-        if let r = Bundle.main.resourceURL { bases.append(r) }
-        bases.append(Bundle.main.bundleURL)
-        if let exe = Bundle.main.executableURL?.deletingLastPathComponent() { bases.append(exe) }
-        if let e = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent() {
-            bases.append(e.appendingPathComponent("Resources"))
-        }
-        for base in bases {
-            if let bundle = Bundle(url: base.appendingPathComponent(bundleName)) {
-                if ext == "wav", let clip = bundle.url(forResource: name, withExtension: ext, subdirectory: "Controller") {
-                    return clip
-                }
-                if ext == "ttf", let font = bundle.url(forResource: name, withExtension: ext, subdirectory: "Fonts") {
-                    return font
-                }
-                if let url = bundle.url(forResource: name, withExtension: ext) { return url }
+    private final class ResourceAnchor: NSObject {}
+
+    private static let defaultResourceRoots: [URL] = {
+        let main = Bundle.main
+        let executableDir = main.executableURL?.deletingLastPathComponent()
+        let locations: [URL?] = [
+            main.resourceURL, main.bundleURL, executableDir,
+            executableDir?.deletingLastPathComponent().appendingPathComponent("Resources")
+        ]
+        var bases = locations.compactMap { $0 }
+        // SwiftPM places the resource bundle beside the test bundle when hosted by XCTest.
+        let host = Bundle(for: ResourceAnchor.self).bundleURL
+        if host.pathExtension == "xctest" { bases.append(host.deletingLastPathComponent()) }
+        return resourceRoots(in: bases)
+    }()
+
+    private static func resourceRoots(in bases: [URL]) -> [URL] {
+        var roots: [URL] = []
+        for base in bases where base.isFileURL {
+            let package = base.appendingPathComponent("fastio_Fastio.bundle", isDirectory: true)
+            let resources = package.appendingPathComponent("Contents/Resources", isDirectory: true)
+            for root in [resources, package, base] where !roots.contains(root) {
+                guard FileManager.default.fileExists(atPath: root.path) else { continue }
+                roots.append(root)
             }
-            let direct = base.appendingPathComponent(name).appendingPathExtension(ext)
-            if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        }
+        return roots
+    }
+
+    /// SwiftPM's generated accessor can trap before finding a package under the app's Resources.
+    /// Explicit bases replace the runtime search paths, including when the list is empty.
+    static func bundledResourceURL(
+        _ name: String, ext: String, subdirectory: String? = nil, searchBases: [URL]? = nil
+    ) -> URL? {
+        let roots = searchBases.map { resourceRoots(in: $0) } ?? defaultResourceRoots
+        let folder = subdirectory ?? ["wav": "Controller", "svg": "Controller", "ttf": "Fonts", "png": "Marks"][ext]
+        let filename = name + "." + ext
+        for root in roots {
+            // Copied resources retain their directory. Processed resources can be flat.
+            let directories: [URL?] = [folder.map { root.appendingPathComponent($0, isDirectory: true) }, root]
+            for case let directory? in directories {
+                let file = directory.appendingPathComponent(filename, isDirectory: false)
+                var isDirectory: ObjCBool = false
+                if FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory),
+                   !isDirectory.boolValue { return file }
+            }
         }
         return nil
     }

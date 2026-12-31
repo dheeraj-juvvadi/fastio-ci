@@ -81,7 +81,7 @@ enum ServiceBrand: String, CaseIterable {
             image = NSImage(data: Data(svg.utf8))
         } else {
             let ext = [.jellyfin, .introDB, .tmdb].contains(self) ? "png" : "svg"
-            image = Bundle.module.url(forResource: rawValue, withExtension: ext)
+            image = FontRegistrar.bundledResourceURL(rawValue, ext: ext, subdirectory: "Marks")
                 .flatMap { NSImage(contentsOf: $0) }
         }
         guard let image else { return nil }

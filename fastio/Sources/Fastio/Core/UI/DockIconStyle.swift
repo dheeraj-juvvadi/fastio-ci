@@ -64,7 +64,7 @@ public enum DockIconStyle: String, CaseIterable, Codable, Identifiable, Sendable
     }
 
     private static func ember(pixels: Int) -> CGImage? {
-        guard let url = Bundle.module.url(forResource: "fastio-ember", withExtension: "png"),
+        guard let url = FontRegistrar.bundledResourceURL("fastio-ember", ext: "png", subdirectory: "Marks"),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

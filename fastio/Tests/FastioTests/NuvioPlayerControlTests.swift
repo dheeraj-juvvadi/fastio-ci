@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import Fastio
 
@@ -56,18 +57,46 @@ final class NuvioPlayerControlTests: XCTestCase {
         XCTAssertFalse(state.holding)
     }
 
-    @MainActor func testControlsUseActualSourceGlyphs() throws {
+    func testPlayerGlyphsResolveInsidePackagedAppResources() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: root) }
+        let base = root.appendingPathComponent("Fastio.app/Contents/Resources")
+        let resources = base.appendingPathComponent("fastio_Fastio.bundle/Contents/Resources")
+        let controller = resources.appendingPathComponent("Controller")
+        try files.createDirectory(at: controller, withIntermediateDirectories: true)
+        let play = controller.appendingPathComponent("ic_player_play.svg")
+        let pause = resources.appendingPathComponent("ic_player_pause.svg")
+        let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.utf8)
+        try svg.write(to: play)
+        try svg.write(to: resources.appendingPathComponent(play.lastPathComponent))
+        try svg.write(to: pause)
+
+        func glyph(_ name: String, in bases: [URL]) -> URL? {
+            FontRegistrar.bundledResourceURL("ic_player_" + name, ext: "svg",
+                                             subdirectory: "Controller", searchBases: bases)
+        }
+        XCTAssertEqual(glyph("play", in: [base])?.resolvingSymlinksInPath(), play.resolvingSymlinksInPath())
+        XCTAssertEqual(glyph("pause", in: [base])?.resolvingSymlinksInPath(), pause.resolvingSymlinksInPath())
+        XCTAssertNil(glyph("episodes", in: [base]))
+        XCTAssertNil(glyph("play", in: []))
+    }
+
+    @MainActor func testControlsUseActualSourceGlyphs() {
         let expected: Set<String> = ["play", "pause", "audio_filled", "subtitles", "episodes", "source", "aspect_ratio"]
         let controller = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/Fastio/Resources/Controller")
         let hasGlyphAssets = expected.contains { name in
             let resource = "ic_player_" + name
             return FileManager.default.fileExists(atPath: controller.appendingPathComponent(resource + ".svg").path) ||
-                Bundle.module.url(forResource: resource, withExtension: "svg", subdirectory: "Controller") != nil ||
-                Bundle.module.url(forResource: resource, withExtension: "svg") != nil
+                FontRegistrar.bundledResourceURL(resource, ext: "svg", subdirectory: "Controller") != nil
         }
-        try XCTSkipUnless(hasGlyphAssets, "Source-only snapshot omits the optional controller SVGs")
-        XCTAssertEqual(Set(NuvioPlayerGlyph.images.keys), expected)
+        if hasGlyphAssets {
+            XCTAssertEqual(Set(NuvioPlayerGlyph.images.keys), expected)
+        } else {
+            XCTAssertTrue(NuvioPlayerGlyph.images.isEmpty)
+            XCTAssertEqual(NuvioPlayerGlyph.image("play", fallback: "play.fill"), Image(systemName: "play.fill"))
+        }
     }
 
     @MainActor func testControlsRespectChaptersPreference() {

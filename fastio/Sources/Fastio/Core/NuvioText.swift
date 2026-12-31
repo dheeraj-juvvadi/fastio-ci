@@ -24,11 +24,12 @@ enum NuvioLanguage {
 
     static func isRTL(_ code: String) -> Bool { code == "ar" || code == "he" || code == "ur" }
 
-    static func load(_ code: String, bundle: Bundle = .module) -> [String: String] {
+    static func load(_ code: String, bundle: Bundle? = nil) -> [String: String] {
         guard supported.contains(code), code != "en", code != "ta" else { return [:] }
         let resource = "nuvio-" + code
-        guard let file = bundle.url(forResource: resource, withExtension: "json", subdirectory: "NuvioStrings")
-                ?? bundle.url(forResource: resource, withExtension: "json"),
+        let bases = bundle.map { [$0.resourceURL ?? $0.bundleURL] }
+        guard let file = FontRegistrar.bundledResourceURL(resource, ext: "json", subdirectory: "NuvioStrings",
+                                                         searchBases: bases),
               let bytes = try? Data(contentsOf: file, options: .mappedIfSafe),
               let labels = try? JSONDecoder().decode([String: String].self, from: bytes) else { return [:] }
         return labels

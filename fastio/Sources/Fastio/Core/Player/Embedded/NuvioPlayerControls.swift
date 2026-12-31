@@ -9,8 +9,7 @@ enum NuvioPlayerGlyph {
     private static let names = ["play", "pause", "audio_filled", "subtitles", "episodes", "source", "aspect_ratio"]
     static let images: [String: NSImage] = Dictionary(uniqueKeysWithValues: names.compactMap { name -> (String, NSImage)? in
         let resource = "ic_player_" + name
-        guard let url = Bundle.module.url(forResource: resource, withExtension: "svg", subdirectory: "Controller")
-                ?? Bundle.module.url(forResource: resource, withExtension: "svg"),
+        guard let url = FontRegistrar.bundledResourceURL(resource, ext: "svg", subdirectory: "Controller"),
               let image = NSImage(contentsOf: url) else { return nil }
         image.isTemplate = true
         return (name, image)
