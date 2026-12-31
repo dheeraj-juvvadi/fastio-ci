@@ -88,6 +88,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     private var buffering = false
     private var seeking = false
     private var seekSerial: UInt64 = 0
+    private var seekRecovery = EmbeddedSeekRecovery()
+    private var seekRetry: Task<Void, Never>?
     private var recovery = EmbeddedBufferRecovery()
     private var publishedRecovery = EmbeddedBufferRecovery.Status.clear
     private var recoveryGeneration = 0
@@ -389,7 +391,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         }
         timeline?.record("mpv initialized")
         player.onEvent = { [weak self] event in
-            self?.handle(event.name, event.value)
+            self?.handle(event.name, event.value, atEOF: event.atEOF)
         }
         player.onPreviewInvalidated = { [weak self] reason in self?.cancelHover(reason) }
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
@@ -540,7 +542,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
                            stalled: buffering || seeking || !firstFrame)
     }
 
-    func handle(_ name: String, _ value: Any?) {
+    func handle(_ name: String, _ value: Any?, atEOF: Bool = false) {
         guard !stopped else { return }
         if name == "user-data/fastio-source", let action = value as? String {
             guard Settings.shared.activeProfileID == profileID else { return }
@@ -569,7 +571,8 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         defer { if Self.nowPlayingEvents.contains(name) || (name == "time-pos" && (paused || seeking)) { publishNowPlaying() } }
         switch name {
         case "time-pos":
-            guard opened, let number = value as? Double, number.isFinite, number >= 0 else { return }
+            guard opened, let number = value as? Double, number.isFinite, number >= 0,
+                  seekRecovery.acceptsPosition(number) else { return }
             position = number
             upgradePositions?.yield(number)
             if !switching { scrobble.observePosition(position) }
@@ -599,16 +602,17 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         case "file-loaded":
             if opened { timeline?.record("mpv file loaded (demux ready)") }
         case "playback-restart":
-            guard opened else { return }
+            guard opened, seekRecovery.restart(at: value as? Double, atEOF: atEOF) else { return }
+            cancelSeekRetry()
             if let landed = value as? Double, landed.isFinite, landed >= 0 {
                 position = landed
                 upgradePositions?.yield(landed)
             }
             markFirstFrame()
         case "eof-reached":
-            // keep-open=yes pauses on the final frame without end-file.
+            // keep-open=yes can reach the final frame without end-file.
             // This includes an HTTP/range failure that mpv reports as EOF.
-            if opened, value as? Bool == true { handleEOF() }
+            if opened, value as? Bool == true { handleEOF(keepOpen: true) }
         case "speed":
             if let rate = value as? Double, rate.isFinite, rate > 0 {
                 playbackRate = rate
@@ -653,14 +657,19 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             mpv?.invalidateHover(.seek)
             // mpv's seeking property can also describe startup buffering.
             // Forward only the discrete seek event on an already playing file.
-            guard opened, firstFrame, !usesDirectPlayer, !switching, !replacingSceneSource,
-                  hooks.events == nil, Settings.shared.activeProfileID == profileID,
-                  let port = currentURL.port else { return }
-            let key = upgraded ? (upgrade?.cacheKey ?? cacheKey) : cacheKey
-            seekSerial &+= 1
+            guard let port = playingProxyPort else { return }
             // The seek event carries mpv's new absolute target. The last
             // observed playhead can still describe the file before the seek.
             let target = (value as? Double).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            guard seekRecovery.seek(to: target, duration: durationKnown ? duration : 0,
+                                    atEOF: atEOF, now: ProcessInfo.processInfo.systemUptime) else { return }
+            cancelSeekRetry()
+            // The observed seeking flag can be coalesced away on a fast
+            // failure. Only a real restart may confirm the new history row.
+            if seekRecovery.awaitingLanding { scrobble.beginSeek() }
+            guard hooks.events == nil else { return }
+            let key = upgraded ? (upgrade?.cacheKey ?? cacheKey) : cacheKey
+            seekSerial &+= 1
             Task { [sessionID, seekSerial] in
                 await NvpDaemonClient.shared.commitSeek(key: key, owner: sessionID, port: port,
                                                        serial: seekSerial, targetSeconds: target)
@@ -712,6 +721,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         case "user-data/fastio-next":
             handleNextRequest(value as? String)
         case "end-file":
+            cancelSeekRetry()
             let reason = value as? String
             if switching, reason == "stop" || reason == "redirect" {
                 return
@@ -766,11 +776,39 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         return .explaining(current: health?.key == key ? health?.sourceIssue : nil, remembered: latest ?? known)
     }
 
-    private func handleEOF() {
+    private var playingProxyPort: Int? {
+        guard opened, firstFrame, !usesDirectPlayer, !switching, !replacingSceneSource,
+              Settings.shared.activeProfileID == profileID else { return nil }
+        return EmbeddedMPV.proxyPort(currentURL.absoluteString)
+    }
+
+    private func handleEOF(keepOpen: Bool = false, canWait: Bool = true) {
         guard opened else { return }
         // A replacement's old file can report EOF while the new file loads.
         // Its end-file error is handled by the upgrade fallback separately.
         guard !switching else { return }
+        switch seekRecovery.end(keepOpen: keepOpen, now: ProcessInfo.processInfo.systemUptime, canWait: canWait) {
+        case .normal: break
+        case .waitForJump:
+            // Queued events usually precede observed properties. If EOF
+            // wins, allow one short turn for the restart and internal seek.
+            guard seekRetry == nil else { return }
+            seekRetry = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, !Task.isCancelled, !stopped, !terminalFailure else { return }
+                seekRetry = nil
+                handleEOF(keepOpen: true, canWait: false)
+            }
+            return
+        case .checking: return
+        case .failed:
+            failEarlyEnd()
+            return
+        case .retry(let target):
+            cancelSeekRetry()
+            retryFailedSeek(to: target)
+            return
+        }
         // A remembered resume position is not evidence of successful playback.
         // Unknown-length media can end normally once it has actually played.
         if firstFrame, duration <= 0 || position >= duration - 5 {
@@ -781,9 +819,68 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
             if !stopped, !terminalFailure { onNaturalEnd?() }
             finishCleanlyFromPlayer()
         } else {
-            truncatedEnd = true
-            explainReadFailure(fallback: firstFrame ? "The stream ended early. Try another source."
-                 : "This source returned no playable video. Try another source or play from the beginning.")
+            failEarlyEnd()
+        }
+    }
+
+    private func failEarlyEnd() {
+        cancelSeekRetry()
+        truncatedEnd = true
+        explainReadFailure(fallback: firstFrame ? "The stream ended early. Try another source."
+            : "This source returned no playable video. Try another source or play from the beginning.")
+    }
+
+    private func cancelSeekRetry() {
+        seekRetry?.cancel()
+        seekRetry = nil
+    }
+
+    private func supersedeSeek() {
+        cancelSeekRetry()
+        seekRecovery.supersede()
+    }
+
+    private func retryFailedSeek(to target: Double) {
+        guard !paused, let port = playingProxyPort else { failEarlyEnd(); return }
+        let key = upgraded ? (upgrade?.cacheKey ?? cacheKey) : cacheKey
+        let proxy = currentURL
+        let simulated = hooks.events != nil
+        let lookup = hooks.sourceIssue
+        seekRetry = Task { [weak self, sessionID] in
+            guard !Task.isCancelled else { return }
+            // Read only the connected helper. An outage, backoff, incomplete
+            // file or replacement owner must never trigger another media GET.
+            let allowed: Bool
+            let issue: ProviderSourceIssue?
+            if simulated {
+                issue = await lookup?()
+                allowed = true
+            } else {
+                let daemon = NvpDaemonClient.shared
+                let health = await daemon.passivePlaybackHealth(key: key)
+                let known = await daemon.knownSourceIssue(for: key)
+                issue = .explaining(current: health?.key == key ? health?.sourceIssue : nil, remembered: known)
+                let status = await daemon.embeddedProxyStatus(key: key, owner: sessionID)
+                allowed = status == .ready(proxy) && EmbeddedSeekRecovery.canRetry(health, key: key)
+            }
+            guard !Task.isCancelled, let self, !stopped, !terminalFailure, !explainingFailure else { return }
+            guard playingProxyPort == port else { finishCleanlyFromPlayer(); return }
+            if let issue {
+                truncatedEnd = true
+                failSource(issue, key: key)
+                return
+            }
+            guard allowed, !paused, mpv != nil || hooks.embeddedCommand != nil,
+                  seekRecovery.beginRetry(now: ProcessInfo.processInfo.systemUptime) else {
+                failEarlyEnd()
+                return
+            }
+            seekExactly(to: target)
+            onState(.buffering)
+            // The failed seek may leave eof-reached true throughout the
+            // retry. Bound that case even when no new notification arrives.
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            if !Task.isCancelled, !stopped, !terminalFailure { failEarlyEnd() }
         }
     }
 
@@ -829,11 +926,12 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     }
 
     private func configurePacketBudget(size: Int64?, proxy: URL) {
+        cancelSeekRetry()
+        seekRecovery = EmbeddedSeekRecovery()
         restorePacketBudget()
         packetBudget = nil
         packetCalibration = nil
-        guard let port = proxy.port, (1...65535).contains(port),
-              proxy.absoluteString == "http://127.0.0.1:\(port)/stream" else { return }
+        guard EmbeddedMPV.proxyPort(proxy.absoluteString) != nil else { return }
         packetBudget = EmbeddedPacketBudget(sizeBytes: size, duration: identity.durationSeconds)
         packetCalibration = .init(size: size, duration: identity.durationSeconds)
         // On a slow fill, mpv otherwise gives almost the entire forward
@@ -1748,7 +1846,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
 
     private var eligibleForRecovery: Bool {
         opened && firstFrame && buffering && !paused && !stopped && !terminalFailure
-            && !switching && !startURL.isFileURL && Settings.shared.activeProfileID == profileID
+            && !switching && seekRetry == nil && !startURL.isFileURL && Settings.shared.activeProfileID == profileID
             && (duration <= 0 || position < duration - 5)
     }
 
@@ -1763,12 +1861,16 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     }
 
     private func retryAtPlayhead() {
+        seekExactly(to: position)
+        timeline?.record("buffer recovery at current playhead")
+    }
+
+    private func seekExactly(to seconds: Double) {
         // Keep the loaded media, selected tracks, subtitle delay and decoder.
         // Replacing the file here would acquire another URL and discard them.
-        let command = ["seek", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), position), "absolute+exact"]
+        let command = ["seek", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), seconds), "absolute+exact"]
         if let perform = hooks.embeddedCommand { perform(command) }
         else { mpv?.command(command) }
-        timeline?.record("buffer recovery at current playhead")
     }
 
     private func clearRecovery() {
@@ -1804,6 +1906,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
     func applyPlaybackControl(_ command: PlaybackControlCommand, sessionID target: UUID) -> Bool {
         guard target == sessionID, command.isValid, playbackControlSample?.ready == true,
               let player = mpv else { return false }
+        if command.position != nil { supersedeSeek() }
         for values in command.mpvCommands { player.command(values) }
         return true
     }
@@ -1850,6 +1953,7 @@ final class EmbeddedPlaybackSession: PlaybackSessionControlling {
         nextCard.clear()
         stillDeadline?.cancel(); stillDeadline = nil
         stopped = true
+        cancelSeekRetry()
         scenePressure?.cancel()
         scenePressure = nil
         releaseScenePreviews()
@@ -1966,6 +2070,7 @@ extension EmbeddedPlaybackSession: NowPlayingClient {
             return true
         }
         guard firstFrame, let command = action.mpvCommand else { return false }
+        if command.first == "seek" { supersedeSeek() }
         player.command(command)
         return true
     }

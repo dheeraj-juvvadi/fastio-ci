@@ -310,6 +310,7 @@ final class EmbeddedMPV: @unchecked Sendable {
     struct Event {
         var name: String
         var value: Any?
+        var atEOF = false
     }
 
     private let queue = DispatchQueue(label: "com.fastio.embedded-mpv", autoreleaseFrequency: .workItem)
@@ -922,12 +923,15 @@ final class EmbeddedMPV: @unchecked Sendable {
 
     private static let noopUpdate: mpv_render_update_fn = { _ in }
 
-    /// Match the exact endpoint and session ownership used by loadCommand.
-    /// Per-file options are restored by mpv before the next load, including
-    /// after a quick-start switch. Direct HTTP keeps its reconnect policy.
+    /// Only the exact endpoint served by nvp qualifies for proxy policy.
+    static func proxyPort(_ url: String) -> Int? {
+        guard let port = URLComponents(string: url)?.port, (1...65535).contains(port),
+              url == "http://127.0.0.1:\(port)/stream" else { return nil }
+        return port
+    }
+
     static func streamLavfOptions(url: String, proxyMemory: EmbeddedPlaybackMemory?) -> String? {
-        guard proxyMemory != nil, let port = URLComponents(string: url)?.port,
-              (1...65535).contains(port), url == "http://127.0.0.1:\(port)/stream" else { return nil }
+        guard proxyMemory != nil, proxyPort(url) != nil else { return nil }
         return "reconnect=0,reconnect_streamed=0,max_redirects=0"
     }
 
@@ -968,6 +972,9 @@ final class EmbeddedMPV: @unchecked Sendable {
                              supplyBps: Double?) -> (command: [String], proxy: Bool) {
         var args = loadCommand(url: url, start: start, proxyMemory: proxyMemory, supplyBps: supplyBps)
         guard streamLavfOptions(url: url, proxyMemory: proxyMemory) != nil else { return (args, false) }
+        // We handle eof-reached ourselves. Keep the viewer's pause state
+        // through a failed seek, so recovery never needs to force unpause.
+        args[4] += ",keep-open-pause=no"
         for (name, limit) in proxyPacketLimits where !args[4].contains(name + "=") {
             args[4] += ",\(name)=\(limit)MiB"
         }
@@ -1035,8 +1042,13 @@ final class EmbeddedMPV: @unchecked Sendable {
                     // on restart. Never substitute the preceding playhead.
                     var seconds = Double.nan
                     let result = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &seconds)
+                    // keep-open can report a restart with both streams at EOF,
+                    // then issue its own seek to the last frame. The observed
+                    // EOF notification can trail both of these events.
+                    var eof: Int32 = 0
+                    let atEOF = mpv_get_property(handle, "eof-reached", MPV_FORMAT_FLAG, &eof) >= 0 && eof != 0
                     emit(id == MPV_EVENT_SEEK ? "seek" : "playback-restart",
-                         result >= 0 && seconds.isFinite && seconds >= 0 ? seconds : nil)
+                         result >= 0 && seconds.isFinite && seconds >= 0 ? seconds : nil, atEOF: atEOF)
                 }
             }
         }
@@ -1142,7 +1154,7 @@ final class EmbeddedMPV: @unchecked Sendable {
         emit("end-file", reason)
     }
 
-    private func emit(_ name: String, _ value: (any Sendable)?) {
+    private func emit(_ name: String, _ value: (any Sendable)?, atEOF: Bool = false) {
         if name == "user-data/fastio-scene-preview" {
             guard let ticket = pointerLock.withLock({ previews.offer(value as? String) }) else { return }
             DispatchQueue.main.async { [weak self] in
@@ -1155,7 +1167,7 @@ final class EmbeddedMPV: @unchecked Sendable {
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.lifetime.isRunning else { return }
-            self.onEvent?(Event(name: name, value: value))
+            self.onEvent?(Event(name: name, value: value, atEOF: atEOF))
         }
     }
 
