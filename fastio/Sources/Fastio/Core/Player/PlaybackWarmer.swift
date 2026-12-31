@@ -95,6 +95,19 @@ final class PlaybackWarmSlot {
     }
     typealias Completion = @MainActor @Sendable (Outcome) -> Void
 
+    // Home, Details, next episode and opening all use this admission point.
+    // Only an attached diagnostics HUD subscribes. It receives a pulse, never
+    // the URL, title, byte key, or account. Admission says nothing about bytes.
+    private static let admissions = PassthroughSubject<PlaybackSourceAttempt.Scope, Never>()
+
+    static func observeAdmissions(currentScope: @escaping @MainActor () -> PlaybackSourceAttempt.Scope = { .current },
+                                  _ accepted: @escaping @MainActor () -> Void) -> AnyCancellable {
+        admissions.sink { scope in
+            guard scope.profile != nil, scope == currentScope() else { return }
+            accepted()
+        }
+    }
+
     private struct Request {
         let target: PlaybackWarmTarget
         let owner: UUID
@@ -156,8 +169,10 @@ final class PlaybackWarmSlot {
             guard !Task.isCancelled else { return }
             let outcome = await send(target, owner)
             guard !Task.isCancelled, self?.request?.owner == owner else { return }
-            if outcome == .admitted { self?.request?.admitted = true }
-            else { self?.request = nil }
+            if outcome == .admitted {
+                self?.request?.admitted = true
+                Self.admissions.send(target.scope)
+            } else { self?.request = nil }
             completion?(outcome)
         }
         request = Request(target: target, owner: owner, task: task, completion: completion)

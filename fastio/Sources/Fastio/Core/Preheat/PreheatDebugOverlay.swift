@@ -13,8 +13,18 @@ enum PreheatPreferences {
 final class PreheatDebugOverlay: NSView {
     private(set) var targetRect: CGRect?
     private var stats = PreheatStats()
+    var acceptedWarmups = 0 {
+        didSet { if oldValue != acceptedWarmups { needsDisplay = true } }
+    }
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    var readout: String {
+        let count = stats.hits + stats.misses
+        let hits = count == 0 ? "—" : "\(stats.hits)/\(count) " + String(format: "(%.1f%%)", stats.accuracy * 100)
+        let lead = stats.hits == 0 ? "" : String(format: " · %.0f ms lead", stats.averageLeadMs)
+        return "Pointer hits \(hits)\(lead)  ·  Stream warmups accepted \(acceptedWarmups)"
+    }
 
     func show(_ windowRect: CGRect?, stats: PreheatStats) {
         let local = windowRect.map { convert($0, from: nil) }
@@ -32,10 +42,7 @@ final class PreheatDebugOverlay: NSView {
             path.lineWidth = 2.5
             path.stroke()
         }
-        let count = stats.hits + stats.misses
-        let ratio = count == 0 ? "—" : String(format: "%.1f%%", stats.accuracy * 100)
-        let lead = stats.hits == 0 ? "—" : String(format: "%.0f ms lead", stats.averageLeadMs)
-        let title = "Preheat · \(ratio) · \(stats.hits)/\(count) · \(lead)" as NSString
+        let title = readout as NSString
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
             .foregroundColor: NSColor.white
@@ -63,6 +70,16 @@ extension View {
                 .accessibilityHidden(true)
         }
     }
+
+    func preheatStreamButton(_ button: StreamButtonPreheat?) -> some View {
+        background {
+            if let button {
+                PreheatAnchor(id: button.id, destination: .playback(button.intent))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
 }
 
 private struct PreheatAnchor: NSViewRepresentable {
@@ -82,6 +99,7 @@ private struct PreheatAnchor: NSViewRepresentable {
         weak var coordinator: PreheatCoordinator?
         private var id = ""
         private var destination: PreheatDestination?
+        var isStreamButton: Bool { destination?.streamIntent != nil }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         func configure(_ next: PreheatCoordinator?, id: String, destination: PreheatDestination) {
@@ -126,6 +144,26 @@ struct PreheatSidebar: View {
     }
 }
 
+/// Desktop Sources is a modal over a retained Details page. Only the active
+/// manual picker can opt in, and even then only its stream buttons participate.
+struct PreheatSourcePickerKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        let next = nextValue()
+        value = value || next
+    }
+}
+
+enum PreheatTrackingMode {
+    case disabled, browse, streams
+
+    init(enabled: Bool, context: NuvioControllerContext, sourcePicker: Bool) {
+        guard enabled, context.intersection([.pin, .profile]).isEmpty else { self = .disabled; return }
+        if sourcePicker { self = .streams }
+        else { self = context.contains(.modal) ? .disabled : .browse }
+    }
+}
+
 /// The environment carries only the window's stable coordinator. No pointer
 /// position or changing probability is published into the SwiftUI view tree.
 @MainActor
@@ -134,18 +172,18 @@ struct PreheatShell: ViewModifier {
     let enabled: Bool
     let desktopScale: CGFloat?
     @StateObject private var coordinator = PreheatCoordinator()
-    @State private var obscured = false
+    @State private var context: NuvioControllerContext = []
+    @State private var sourcePicker = false
     @AppStorage(PreheatPreferences.debugKey) private var debug = PreheatPreferences.debugByDefault
 
     func body(content: Content) -> some View {
         content
             .environment(\.preheatCoordinator, coordinator)
-            .onPreferenceChange(NuvioControllerContextKey.self) { context in
-                obscured = !context.intersection([.modal, .pin, .profile]).isEmpty
-            }
+            .onPreferenceChange(NuvioControllerContextKey.self) { context = $0.intersection([.modal, .pin, .profile]) }
+            .onPreferenceChange(PreheatSourcePickerKey.self) { sourcePicker = $0 }
             .onChange(of: tab) { _, _ in coordinator.reset() }
             .overlay {
-                PreheatWindow(model: coordinator, enabled: enabled && !obscured,
+                PreheatWindow(model: coordinator, mode: .init(enabled: enabled, context: context, sourcePicker: sourcePicker),
                               desktopScale: desktopScale, debug: debug)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -155,13 +193,14 @@ struct PreheatShell: ViewModifier {
 
 private struct PreheatWindow: NSViewRepresentable {
     let model: PreheatCoordinator
-    let enabled: Bool
+    let mode: PreheatTrackingMode
     let desktopScale: CGFloat?
     let debug: Bool
 
     func makeNSView(context: Context) -> PreheatTrackingView { PreheatTrackingView(frame: .zero) }
     func updateNSView(_ view: PreheatTrackingView, context: Context) {
-        view.configure(model, enabled: enabled, desktopScale: desktopScale, debug: debug)
+        model.streamsOnly = mode == .streams
+        view.configure(model, enabled: mode != .disabled, desktopScale: desktopScale, debug: debug)
     }
     static func dismantleNSView(_ view: PreheatTrackingView, coordinator: ()) { view.disconnect() }
 }
@@ -175,6 +214,7 @@ final class PreheatTrackingView: NSView {
     private var monitor: Any?
     private var area: NSTrackingArea?
     private var scopeChanges: AnyCancellable?
+    private var warmups: AnyCancellable?
     private var enabled = false
     private var desktopScale: CGFloat?
     private(set) var hud: PreheatDebugOverlay?
@@ -194,6 +234,7 @@ final class PreheatTrackingView: NSView {
             model?.overlay = view
             view.show(nil, stats: next.stats)
         } else if !debug && hud != nil {
+            warmups = nil
             model?.overlay = nil
             hud?.removeFromSuperview()
             hud = nil
@@ -212,7 +253,11 @@ final class PreheatTrackingView: NSView {
     }
 
     private func install() {
-        guard monitor == nil, model != nil, let window, !ArtworkVisibility.shared.offscreenHost else { return }
+        guard model != nil, let window, !ArtworkVisibility.shared.offscreenHost else { return }
+        if let hud, warmups == nil {
+            warmups = PlaybackWarmSlot.observeAdmissions { [weak hud] in hud?.acceptedWarmups += 1 }
+        }
+        guard monitor == nil else { return }
         let tracking = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited,
             .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(tracking)
@@ -239,6 +284,7 @@ final class PreheatTrackingView: NSView {
         if let area { removeTrackingArea(area) }
         area = nil
         scopeChanges = nil
+        warmups = nil
         NotificationCenter.default.removeObserver(self)
         model?.reset(endingSession: true)
     }
@@ -257,13 +303,14 @@ final class PreheatTrackingView: NSView {
     private func receive(_ event: NSEvent) {
         guard let model, let window, event.window === window else { return }
         switch event.type {
-        case .scrollWheel, .beginGesture, .endGesture, .swipe, .magnify, .rotate, .smartMagnify:
+        case .beginGesture, .endGesture, .swipe, .magnify, .rotate, .smartMagnify:
             model.scroll(at: event.timestamp)
-        case .mouseMoved, .leftMouseDown:
+        case .mouseMoved, .leftMouseDown, .scrollWheel:
             guard enabled, window.isKeyWindow, window.attachedSheet == nil,
                   !ArtworkVisibility.shared.suspended, !event.modifierFlags.contains(.control),
                   bounds.contains(convert(event.locationInWindow, from: nil)) else {
-                model.reset()
+                if event.type == .scrollWheel { model.scroll(at: event.timestamp) }
+                else { model.reset() }
                 return
             }
             if event.type == .leftMouseDown {
@@ -271,7 +318,13 @@ final class PreheatTrackingView: NSView {
             } else {
                 let viewport = PreheatViewport(size: bounds.size, scale: window.backingScaleFactor,
                                                desktopScale: desktopScale)
-                model.move(to: event.locationInWindow, at: event.timestamp, in: window, viewport: viewport)
+                if event.type == .scrollWheel {
+                    let ended = (event.phase.isEmpty || event.phase.contains(.ended)) &&
+                        (event.momentumPhase.isEmpty || event.momentumPhase.contains(.ended))
+                    model.scroll(at: event.timestamp, resting: ended ? (event.locationInWindow, window, viewport) : nil)
+                } else {
+                    model.move(to: event.locationInWindow, at: event.timestamp, in: window, viewport: viewport)
+                }
             }
         default:
             model.reset()

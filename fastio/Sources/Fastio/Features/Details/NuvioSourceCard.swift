@@ -51,6 +51,8 @@ struct NuvioSourceCard<Actions: View>: View {
     let focus: FocusState<String?>.Binding
     let onMove: (MoveCommandDirection) -> Void
     let onInfo: () -> Void
+    var preheat: StreamButtonPreheat? = nil
+    var onWarm: ((Bool) -> Void)? = nil
     @ViewBuilder let actions: () -> Actions
     @State private var hovered = false
 
@@ -69,6 +71,8 @@ struct NuvioSourceCard<Actions: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .preheatStreamButton(preheat)
+            .onHomeHover { onWarm?($0) }
             .focused(focus, equals: scored.id).focusEffectDisabled()
             .onMoveCommand(perform: onMove)
             .onKeyPress(keys: [.return], phases: .down) { _ in

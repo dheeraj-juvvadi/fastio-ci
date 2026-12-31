@@ -3,6 +3,74 @@ import SwiftUI
 import AppKit
 import Combine
 
+struct StreamButtonPreheat {
+    let id: String
+    let intent: PreheatPlayback
+
+    static func permitsHover(explicit: Bool, picked: Bool, autoplay: StreamAutoplayMode?,
+                             replacing: Bool, inPlayer: Bool, playing: Bool, external: Bool) -> Bool {
+        !replacing && !inPlayer && !playing && !external && (explicit || picked || autoplay == .manual)
+    }
+
+    // ScoredStream.id can contain signed URLs. The predictor only needs an
+    // opaque, process-local identity that changes with the link or position.
+    static func id(for row: ScoredStream, target: DetailSourceTarget, startOver: Bool) -> String {
+        var hash = Hasher()
+        hash.combine(target)
+        hash.combine(row.id)
+        hash.combine(row.stream.url)
+        hash.combine(startOver)
+        return "stream/" + String(hash.finalize(), radix: 16)
+    }
+
+    static func allowsLink(_ stream: Stream) -> Bool {
+        stream.availability.canStartAutomatically && QuickStart.isLinkStream(stream) && TorrentSource.identity(stream) == nil
+    }
+}
+
+/// One owner for the existing hover/focus delay and a possible early prediction.
+/// A late exit from the previous row must not cancel the next row's task.
+@MainActor
+final class StreamHoverWarmup {
+    private var current: String?
+    private var claimed = false
+    private var scrolling = false
+    var task: Task<Void, Never>?
+
+    func setScrolling(_ moving: Bool) {
+        if moving { cancel() }
+        scrolling = moving
+    }
+
+    func update(_ id: String, hot: Bool) -> Bool {
+        guard !scrolling else { return false }
+        guard hot else {
+            if current == id { cancel() }
+            return false
+        }
+        guard id != current else { return false }
+        cancel()
+        current = id
+        return true
+    }
+
+    func claim(_ id: String, predicted: Bool) -> Bool {
+        guard current == id, !claimed else { return false }
+        claimed = true
+        if predicted { task?.cancel() }
+        task = nil
+        return true
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        current = nil
+        claimed = false
+        scrolling = false
+    }
+}
+
 struct StreamListView: View {
     let item: MediaItem
     var video: Video? = nil
@@ -51,8 +119,7 @@ struct StreamListView: View {
     }
 
     @State private var startingID: String?
-    @State private var warmTask: Task<Void, Never>?
-    @State private var warmingRow: String?
+    @State private var hoverWarmup = StreamHoverWarmup()
     @State private var autoPlayTask: Task<Void, Never>?
     @State private var discoveryTimer: Task<Void, Never>?
     @State private var discoveryElapsed = false
@@ -155,12 +222,13 @@ struct StreamListView: View {
             .onReceive(WatchHistory.shared.$entries) { entries in
                 if contentVisible { updateHistory(entries) }
             }
-            .onChange(of: settings.streamSelection) { _, _ in cancelAutoplay() }
+            .onChange(of: settings.streamSelection) { _, _ in hoverWarmup.cancel(); cancelAutoplay() }
+            .onChange(of: startFromBeginning) { _, _ in hoverWarmup.cancel() }
             .onChange(of: settings.playback.upNext) { _, _ in cancelAutoplay() }
             .onChange(of: contentVisible) { _, visible in if !visible { stopTasks() } }
             .onChange(of: acceptsPlayback) { _, active in
                 if !active {
-                    warmTask?.cancel()
+                    hoverWarmup.cancel()
                     suspendAutoplay()
                     focusRestored = false
                 } else if memoryReady && (discoveryElapsed || loader.settledTarget == target) {
@@ -245,7 +313,7 @@ struct StreamListView: View {
             self.pickerTimelineID = nil
         }
         if !sharesLoader { loader.cancelPending() }
-        warmTask?.cancel()
+        hoverWarmup.cancel()
         retryTask?.cancel()
         startingTask?.cancel()
         if startingID != nil { startingID = nil }
@@ -341,6 +409,7 @@ struct StreamListView: View {
         .padding(.horizontal, 20 * scale)
         .padding(.top, 18 * scale)
         .frame(width: containerWidth, height: sheetHeight, alignment: .topLeading)
+        .preference(key: PreheatSourcePickerKey.self, value: canPredictSource)
     }
 
     private func desktopSourceHeader(_ scale: CGFloat) -> some View {
@@ -413,6 +482,9 @@ struct StreamListView: View {
                 .nuvioStickScrollTarget()
             }
             .modifier(DetailSourceScroll(memory: detailVisit?.bookmark.scroll, active: acceptsPlayback))
+            .onScrollPhaseChange { _, phase in
+                hoverWarmup.setScrolling(phase == .interacting || phase == .decelerating)
+            }
             .onChange(of: focusedStream) { _, id in
                 if let id, id != restoringRow { reader.scrollTo(id) }
                 restoringRow = nil
@@ -424,7 +496,9 @@ struct StreamListView: View {
         let info = { cancelAutoplay(); infoStream = row }
         return NuvioSourceCard(scored: row, scale: scale, isStarting: startingID == row.id,
                                onSelect: { play(row) }, focus: $focusedStream,
-                               onMove: { moveFocus($0, from: row) }, onInfo: info) {
+                               onMove: { moveFocus($0, from: row) }, onInfo: info,
+                               preheat: inPlayer ? nil : sourcePreheat(for: row),
+                               onWarm: { hot in if !inPlayer { scheduleWarm(row, hot: hot) } }) {
             if inPlayer {
                 Button(action: info) {
                     Image(systemName: "info.circle").frame(width: 32 * scale, height: 32 * scale)
@@ -437,13 +511,6 @@ struct StreamListView: View {
         .contextMenu {
             if inPlayer { Button("Stream info", action: info) }
             else { streamActions(row, providers: allProviderGroups) }
-        }
-        .onHomeHover { hot in
-            // A stationary pointer on a newly mounted card must not cancel
-            // a pending automatic selection. The player panel never warms.
-            guard !inPlayer, !hot || explicitSelection || userPickedStream || pickerAutoplay.autoplayMode == .manual
-            else { return }
-            scheduleWarm(row, hot: hot)
         }
     }
 
@@ -778,6 +845,9 @@ struct StreamListView: View {
                 .padding(.bottom, 12)
             }
             .modifier(DetailSourceScroll(memory: detailVisit?.bookmark.scroll, active: acceptsPlayback))
+            .onScrollPhaseChange { _, phase in
+                hoverWarmup.setScrolling(phase == .interacting || phase == .decelerating)
+            }
             .onChange(of: focusedStream) { _, streamID in
                 if let streamID, streamID != restoringRow { proxy.scrollTo(streamID, anchor: .center) }
                 restoringRow = nil
@@ -831,8 +901,14 @@ struct StreamListView: View {
                 }
                 Spacer(minLength: 4)
                 streamMenu(scored, providers: providers)
+                let button = sourcePreheat(for: scored)
                 DetailPlayButton(title: "Play", height: 36, isLoading: startingID == scored.id, white: false) {
                     play(scored)
+                }
+                .preheatStreamButton(button)
+                .onHover { hot in
+                    // This button has no legacy dwell. Only arm the claim.
+                    if let button { _ = hoverWarmup.update(button.id, hot: hot) }
                 }
             }
             if pickerWidth < 400 {
@@ -1135,6 +1211,7 @@ struct StreamListView: View {
                       onSelect: { play(scored) }, onWarm: { hot in scheduleWarm(scored, hot: hot) },
                       focus: $focusedStream, onMove: { moveFocus($0, from: scored) },
                       onInfo: { cancelAutoplay(); infoStream = scored })
+                .preheatStreamButton(sourcePreheat(for: scored))
                 .contextMenu { streamActions(scored, providers: providers) }
             streamMenu(scored, providers: providers)
         }
@@ -1167,7 +1244,7 @@ struct StreamListView: View {
         if let media = castMedia(scored) {
             Button("Cast to TV…", systemImage: "tv") {
                 cancelAutoplay()
-                warmTask?.cancel()
+                hoverWarmup.cancel()
                 let oldSession = player.telemetry?.sessionID
                 CastController.shared.prepare(media) { [weak player] in
                     if let player, let oldSession, player.telemetry?.sessionID == oldSession { player.stop() }
@@ -1209,7 +1286,7 @@ struct StreamListView: View {
 
     private func selectProvider(_ providerID: String?) {
         cancelAutoplay()
-        warmTask?.cancel()
+        hoverWarmup.cancel()
         bookmark.provider = providerID
         if desktopSourceScale != nil { bookmark.focus = .provider(providerID) }
         bookmark.showAll = false
@@ -1235,7 +1312,7 @@ struct StreamListView: View {
     private func refresh() {
         guard !SnapshotHarness.isActive else { return }
         cancelAutoplay()
-        warmTask?.cancel()
+        hoverWarmup.cancel()
         if let reloadShared { reloadShared(); return }
         retryTask?.cancel()
         retryTask = Task { await loader.retry(item: item, video: video, settings: settings) }
@@ -1394,21 +1471,65 @@ struct StreamListView: View {
         .padding(.vertical, 40)
     }
 
-    /// A5: the same pick the click will use, minted 300 ms after hover/focus.
-    private func scheduleWarm(_ scored: ScoredStream, hot: Bool) {
-        guard hot || warmingRow == scored.id else { return }
-        warmTask?.cancel()
-        warmingRow = hot ? scored.id : nil
+    // A stationary pointer on a newly mounted card must not suppress autoplay,
+    // including selection from a remembered release group.
+    private var permitsHover: Bool {
+        guard !SnapshotHarness.isActive, acceptsPlayback, !showingSettings, infoStream == nil,
+              startingID == nil, !ArtworkVisibility.shared.suspended else { return false }
+        return StreamButtonPreheat.permitsHover(explicit: explicitSelection, picked: userPickedStream,
+            autoplay: memoryReady ? pickerAutoplay.autoplayMode : nil,
+            replacing: choosingReplacement || replacementPosition != nil || resumeRepair != nil,
+            inPlayer: playerPanel != nil, playing: isPlaying || player.isRunning, external: settings.playback.externalPlayerEnabled)
+    }
+
+    private var canPredictSource: Bool {
+        memoryReady && permitsHover && roomRelease == nil && detailVisit?.permitsPlayback(for: target, automatic: false) == true &&
+            projection.request == query
+    }
+
+    private func stillVisible(_ row: ScoredStream, scope: PlaybackSourceAttempt.Scope) -> Bool {
+        guard scope.profile != nil, scope == .current, permitsHover, projection.request == query,
+              settings.streamSelection.includes(row) else { return false }
+        // Classic shows its recommended row separately from the grouped list.
+        if let index = projection.indices[row.id] {
+            guard projection.visible[index] == row else { return false }
+        } else if projection.recommended != row { return false }
+        return !RejectedPlaybackSources.shared.excludes(row.stream, scope: scope)
+    }
+
+    private func sourcePreheat(for row: ScoredStream) -> StreamButtonPreheat? {
+        guard canPredictSource, StreamButtonPreheat.allowsLink(row.stream) else { return nil }
         let scope = PlaybackSourceAttempt.Scope.current
-        guard !SnapshotHarness.isActive, acceptsPlayback, hot, !choosingReplacement, playerPanel == nil,
-              !player.isRunning, !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
+        guard scope.profile != nil, !RejectedPlaybackSources.shared.excludes(row.stream, scope: scope) else { return nil }
+        let source = refreshSource(for: row) ?? PlayerBridge.PlaybackSource(
+            addonBase: nil, type: item.type.rawValue, id: item.id, season: video?.season, episode: video?.episode,
+            matchToken: nil, matchName: nil)
+        let startOver = startFromBeginning
+        let id = StreamButtonPreheat.id(for: row, target: target, startOver: startOver)
+        let intent = PreheatPlayback(item: item, action: .stream(row.stream, source: source, startFromBeginning: startOver),
+                                     scope: scope, claimStream: {
+            guard canPredictSource, startOver == startFromBeginning, stillVisible(row, scope: scope) else { return false }
+            return hoverWarmup.claim(id, predicted: true)
+        })
+        return StreamButtonPreheat(id: id, intent: intent)
+    }
+
+    /// Direct links retain their 600 ms fallback. Hash-only rows stay on the
+    /// original opt-in resolver path and never register a prediction target.
+    private func scheduleWarm(_ scored: ScoredStream, hot: Bool) {
+        let id = StreamButtonPreheat.id(for: scored, target: target, startOver: startFromBeginning)
+        guard !hot || permitsHover, hoverWarmup.update(id, hot: hot) else { return }
+        let scope = PlaybackSourceAttempt.Scope.current
+        guard !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
         cancelAutoplay()
         if settings.playback.torrent.enabled && TorrentSource.identity(scored.stream) != nil { return }
         if scored.stream.url != nil {
             // A link row: nvp warms the exact link the click will open.
-            warmTask = Task {
+            guard StreamButtonPreheat.allowsLink(scored.stream) else { return }
+            hoverWarmup.task = Task {
                 try? await Task.sleep(nanoseconds: 600_000_000)
-                guard !Task.isCancelled, acceptsPlayback, PlaybackSourceAttempt.Scope.current == scope else { return }
+                guard !Task.isCancelled, stillVisible(scored, scope: scope),
+                      hoverWarmup.claim(id, predicted: false) else { return }
                 warmLink(scored)
             }
             return
@@ -1420,11 +1541,9 @@ struct StreamListView: View {
               let selection = scored.stream.debridSelection(season: season, episode: episode),
               let provider = settings.makeDebridProvider() else { return }
         let playbackKey = WatchHistory.key(itemID: item.id, season: season, episode: episode)
-        warmTask = Task {
+        hoverWarmup.task = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            guard acceptsPlayback, PlaybackSourceAttempt.Scope.current == scope,
-                  !RejectedPlaybackSources.shared.excludes(scored.stream, scope: scope) else { return }
+            guard !Task.isCancelled, stillVisible(scored, scope: scope) else { return }
             await SpeculativeResolver.shared.prepare(selection: selection, title: item.name,
                 playbackKey: playbackKey, budgetKey: playbackKey, startFromBeginning: startFromBeginning,
                 durationSeconds: episodeRuntime ?? DetailFormatting.runtimeMinutes(item.runtime).map { Double($0) * 60 },
@@ -1497,6 +1616,7 @@ struct StreamListView: View {
                                                     profile: settings.activeProfileID)
         }
         if !userPickedStream { userPickedStream = true }
+        hoverWarmup.cancel()
         autoPlayTask?.cancel()
         autoplayCountdown = nil
         startingID = scored.id

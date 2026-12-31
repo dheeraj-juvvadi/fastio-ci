@@ -73,6 +73,17 @@ struct PreheatTarget: Equatable, Sendable {
         !rect.isEmpty && rect.width.isFinite && rect.height.isFinite &&
             rect.midX.isFinite && rect.midY.isFinite
     }
+
+    /// Registration order isn't z-order. Neither a dwell nor a click can
+    /// disambiguate two controls covering the same window point.
+    static func uniqueIndex(at point: CGPoint, in targets: [Self]) -> Int? {
+        var match: Int?
+        for i in targets.indices where targets[i].valid && targets[i].rect.contains(point) {
+            guard match == nil else { return nil }
+            match = i
+        }
+        return match
+    }
 }
 
 struct PreheatPrediction: Equatable, Sendable {
@@ -316,6 +327,7 @@ final class PreheatPredictor {
     private var lastScroll = -Double.infinity
     private var observation: Observation?
     private var pendingID: String?
+    private var countedMiss = false
     private var adjustment = PreheatHidden()
     private var head = PreheatHidden.initialHead
     private var rejectOffset: Float = 0
@@ -324,7 +336,8 @@ final class PreheatPredictor {
     private(set) var noClickProbability: Float = 1
 
     var adaptationNorm: Float { sqrt(adjustment.product(adjustment) + rejectOffset * rejectOffset) }
-    func isSuppressed(at time: TimeInterval) -> Bool { time < lastScroll + Self.scrollQuietPeriod }
+    var quietUntil: TimeInterval { lastScroll + Self.scrollQuietPeriod }
+    func isSuppressed(at time: TimeInterval) -> Bool { time < quietUntil }
 
     func scroll(at time: TimeInterval) {
         guard time.isFinite else { return }
@@ -342,6 +355,7 @@ final class PreheatPredictor {
     private func clearHistory() {
         samples = PreheatSamples()
         pendingID = nil
+        countedMiss = false
         observation = nil
         prediction = nil
         noClickProbability = 1
@@ -350,13 +364,17 @@ final class PreheatPredictor {
     /// nil is NO_CLICK. An existing warm can survive a momentary confidence
     /// dip, but can never be transferred to a neighbor below the entry gate.
     @discardableResult
-    func move(to point: CGPoint, at time: TimeInterval, targets: [PreheatTarget]) -> PreheatPrediction? {
+    func move(to point: CGPoint, at time: TimeInterval, targets: [PreheatTarget],
+              holdingPoster: String? = nil) -> PreheatPrediction? {
         guard time.isFinite, point.x.isFinite, point.y.isFinite else { reset(); return nil }
         guard !isSuppressed(at: time) else { return nil }
         if samples.count > 0 {
             let dt = time - samples.time(0)
             if dt <= 0 { return prediction }
-            if dt > Self.maxGap { reset() }
+            if dt > Self.maxGap {
+                if let holdingPoster, prediction?.id == holdingPoster { clearHistory() }
+                else { reset() }
+            }
         }
         samples.append(point, at: time)
         guard !targets.isEmpty else { reset(); return nil }
@@ -406,41 +424,67 @@ final class PreheatPredictor {
                 prediction = PreheatPrediction(id: old.id, confidence: retained, startedAt: old.startedAt)
                 return prediction
             }
-            // The new frame must not be used to train against the old target.
-            recordMiss(predictedID: old.id)
+            // Losing the braking signal on arrival isn't a negative example
+            // while the same poster still owns its read. The motion model
+            // can abstain without inventing a confidence for a stationary user.
+            if old.id == holdingPoster && !admit { prediction = nil }
+            else { recordMiss(predictedID: old.id) }
         }
         if motion.braking {
             observation = Observation(frame: frame, expected: expected, reject: noClickProbability)
-            if admit { prediction = PreheatPrediction(id: bestID, confidence: confidence, startedAt: time) }
+            if admit {
+                countedMiss = false
+                prediction = PreheatPrediction(id: bestID, confidence: confidence, startedAt: time)
+            }
         }
         return prediction
     }
 
-    /// The timestamp is optional for deterministic, clock-free replays. The
-    /// window always supplies the actual mouse-down time, including dwell.
+    /// A clock-free replay uses the model's admission as the start of work.
     func recordClick(at point: CGPoint, targets: [PreheatTarget], time: TimeInterval? = nil) {
-        defer { clearHistory() }
         guard samples.count > 0 else { return }
-        let clicked = targets.first { $0.valid && $0.rect.contains(point) }
-        guard prediction != nil || clicked != nil else { return }
-        if let prediction, clicked?.id == prediction.id {
+        let clicked = PreheatTarget.uniqueIndex(at: point, in: targets).map { targets[$0] }
+        let start = clicked?.id == prediction?.id ? prediction?.startedAt : nil
+        recordClick(on: clicked, time: time ?? samples.time(0), matchedReadAt: start, attempted: prediction != nil)
+    }
+
+    /// The live window supplies the actual start of the matching read. A
+    /// prediction alone (or a queued task) cannot earn a hit or lead time.
+    func recordClick(on clicked: PreheatTarget?, time: TimeInterval, matchedReadAt: TimeInterval?,
+                     attempted: Bool, awaitingDwell: Bool = false) {
+        defer { clearHistory() }
+        guard time.isFinite, attempted || ((samples.count > 0 || awaitingDwell) && clicked != nil) else { return }
+        if let start = matchedReadAt, clicked != nil, start <= time {
             stats.hits += 1
-            let lead = max(0, ((time ?? samples.time(0)) - prediction.startedAt) * 1000)
+            let lead = (time - start) * 1000
             stats.averageLeadMs += (lead - stats.averageLeadMs) / Double(stats.hits)
-        } else {
+        } else if attempted || !countedMiss {
+            // A veer already charged to this reach must not be counted again
+            // on mouse-down unless another target was actually admitted.
             stats.misses += 1
         }
         if let observation { learn(observation, actual: clicked) }
     }
 
+    /// A source prediction can pass the model gate before passing the stricter
+    /// button gate. Keep the samples, but don't charge a rejected admission.
+    func declinePrediction() {
+        prediction = nil
+    }
+
     func recordMiss(predictedID: String) {
         guard prediction?.id == predictedID, let observation else { return }
-        stats.misses += 1
-        stats.cancelledFalseStarts += 1
+        recordAbandonedRead()
         learn(observation, actual: nil)
         if pendingID == predictedID { pendingID = nil }
         prediction = nil
         self.observation = nil
+    }
+
+    func recordAbandonedRead() {
+        stats.misses += 1
+        stats.cancelledFalseStarts += 1
+        countedMiss = true
     }
 
     /// One projected, regularized gradient step on the linear head and reject

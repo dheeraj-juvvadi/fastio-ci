@@ -884,7 +884,12 @@ extension SnapshotHarness {
         case "advanced", "backup", "licenses": section = "about"
         default: section = suffix
         }
-        defaults.setVolatileDomain(["fastio.v3.settings.section": section], forName: UserDefaults.argumentDomain)
+        // Exercise the real HUD without registering pointer monitors, reading
+        // a live profile or changing the user's diagnostic preference.
+        let showPreheat = ProcessInfo.processInfo.environment["FASTIO_SNAPSHOT_PREHEAT"] == "1"
+        defaults.setVolatileDomain(["fastio.v3.settings.section": section,
+                                    PreheatPreferences.debugKey: showPreheat],
+                                   forName: UserDefaults.argumentDomain)
         // Selecting an already-selected Discover type avoids its preference write.
         var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
         arguments["fastio.discover.catalogKey.\(profile.id.uuidString)"] =

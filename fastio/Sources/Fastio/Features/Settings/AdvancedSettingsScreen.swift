@@ -44,8 +44,8 @@ struct AdvancedSettingsScreen: View {
             SettingsSection(title: "Developer") {
                 SettingsGroup {
                     SettingsSwitchRow(
-                        title: "Show Preheat predictions",
-                        subtitle: "Outline the predicted target and show accuracy and lead time for this window. Pointer data stays on this Mac.",
+                        title: "Show Preheat diagnostics",
+                        subtitle: "Show pointer hit rate, lead time and accepted stream warmups. Pointer data stays on this Mac.",
                         isOn: $preheatDebug
                     )
                 }
