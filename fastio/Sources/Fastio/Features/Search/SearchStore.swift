@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Dispatch
 
 @MainActor
 final class SearchHistoryStore: ObservableObject {
@@ -8,32 +9,67 @@ final class SearchHistoryStore: ObservableObject {
     @Published private(set) var recent: [String] = []
     @Published private(set) var canUndoClear = false
     @Published var enabled = true {
-        didSet { if !loading { UserDefaults.standard.set(enabled, forKey: enabledKey) } }
+        didSet { if !loading { defaults.set(enabled, forKey: enabledKey) } }
     }
+    private struct Snapshot: Sendable {
+        let generation: UInt64
+        let recent: [String]
+    }
+
+    private let directory: URL
+    private let defaults: UserDefaults
+    private let migrateLegacy: Bool
+    private let write: @Sendable (URL, [String]) throws -> Void
+    private let writeQueue = DispatchQueue(label: "com.fastio.search-history.save", qos: .utility)
+    private var generation: UInt64 = 0
+    private var pending: [URL: Snapshot] = [:]
+    private var saveTask: Task<Void, Never>?
     private var profileID: UUID?
     private var subscription: AnyCancellable?
     private var removed: [String] = []
     private var loading = false
     private var enabledKey: String { "fastio.searchHistory.enabled.\(profileID?.uuidString ?? "guest")" }
-    private var fileURL: URL { ProfileLibraryStorage.file("search-history", profileID: profileID) }
+    private var fileURL: URL { ProfileLibraryStorage.file("search-history", profileID: profileID, in: directory) }
     var visible: [String] { enabled ? recent : [] }
 
-    private init() {
-        syncProfile(Settings.shared.activeProfileID)
+    private convenience init() {
+        self.init(profileID: Settings.shared.activeProfileID, directory: StoreLocation.directory,
+                  defaults: .standard, migrateLegacy: true)
         subscription = Settings.shared.$activeProfileID.dropFirst().removeDuplicates().sink { [weak self] id in
             self?.syncProfile(id)
         }
     }
 
-    private func syncProfile(_ id: UUID?) {
+    init(profileID: UUID?, directory: URL, defaults: UserDefaults, migrateLegacy: Bool = false,
+         write: @escaping @Sendable (URL, [String]) throws -> Void = { url, values in
+             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+             try JSONEncoder().encode(values).write(to: url, options: .atomic)
+         }) {
+        self.directory = directory
+        self.defaults = defaults
+        self.migrateLegacy = migrateLegacy
+        self.write = write
+        syncProfile(profileID)
+    }
+
+    func syncProfile(_ id: UUID?) {
+        generation &+= 1
         profileID = id
         loading = true
-        enabled = UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+        enabled = defaults.object(forKey: enabledKey) as? Bool ?? true
         loading = false
         recent = []; removed = []; canUndoClear = false
-        ProfileLibraryStorage.prepare(fileURL, legacyName: "search-history",
-                                      migrateLegacy: ProfileLibraryStorage.mayMigrate(to: id))
-        if let data = try? Data(contentsOf: fileURL),
+        let url = fileURL
+        // A quick A → B → A switch must see even a pending clear, before the file catches up.
+        if let snapshot = pending[url] {
+            recent = snapshot.recent
+            return
+        }
+        if migrateLegacy {
+            ProfileLibraryStorage.prepare(url, legacyName: "search-history",
+                                          migrateLegacy: ProfileLibraryStorage.mayMigrate(to: id))
+        }
+        if let data = try? Data(contentsOf: url),
            let decoded = try? JSONDecoder().decode([String].self, from: data) {
             recent = normalized(decoded)
         }
@@ -74,11 +110,27 @@ final class SearchHistoryStore: ObservableObject {
     }
 
     private func save() {
-        do {
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(recent).write(to: fileURL, options: .atomic)
-        } catch {
-            print(LogRedaction.redact("[fastio] Search history could not be saved."))
+        generation &+= 1
+        pending[fileURL] = Snapshot(generation: generation, recent: recent)
+        guard saveTask == nil else { return }
+        // Coalesce edits in this actor turn, then keep only the latest per file during I/O.
+        saveTask = Task { await drainSaves() }
+    }
+
+    private func drainSaves() async {
+        defer { saveTask = nil }
+        while let (url, snapshot) = pending.first {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                writeQueue.async { [write] in
+                    defer { done.resume() }
+                    do { try write(url, snapshot.recent) }
+                    catch { print(LogRedaction.redact("[fastio] Search history could not be saved.")) }
+                }
+            }
+            // Only retire the exact snapshot written. A newer edit may now own the same URL.
+            if pending[url]?.generation == snapshot.generation { pending[url] = nil }
         }
     }
+
+    func flushForTests() async { await saveTask?.value }
 }

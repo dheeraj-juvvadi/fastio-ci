@@ -455,6 +455,7 @@ const DISK_HEAD_BYTES: u64 = 16 * BLOCK;
 const DEMAND_AHEAD_MAX: u64 = 256 * BLOCK;
 const ASSIST_AHEAD_S: u64 = 24;
 const ASSIST_RESERVE_S: f64 = 20.0;
+const THIRD_LANE_BPS: u64 = 64_000_000;
 /// A warm from the start needs no index. A resume waits for the exact cluster.
 const WARM_START_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const WARM_INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -4581,16 +4582,20 @@ impl Shared {
                 at_epoch == epoch && now.saturating_sub(at) <= 5_000)
     }
 
+    fn opening_playhead(&self, now: u64, epoch: u64) -> bool {
+        epoch == 0 && self.resume_byte.load(Ordering::Acquire) == 0
+            && self.read_started.load(Ordering::Acquire)
+            && self.owns_playhead(self.req_gen.load(Ordering::Acquire))
+            && self.last_seek.lock().expect("last seek").is_none()
+            && self.committed_seek.lock().expect("committed seek").is_none()
+            && now >= self.settle_until.load(Ordering::Acquire)
+    }
+
     /// mpv reports seeking while waiting for its first picture, even on
     /// Play from zero. A real seek, an unattended warm or a paused/stale
     /// client must never turn that exception into speculative demand.
     fn opening_demand(&self, report: Option<PlayerReserve>, now: u64, epoch: u64) -> bool {
-        if epoch != 0 || self.resume_byte.load(Ordering::Acquire) != 0
-            || !self.read_started.load(Ordering::Acquire)
-            || !self.owns_playhead(self.req_gen.load(Ordering::Acquire))
-            || self.last_seek.lock().expect("last seek").is_some()
-            || self.committed_seek.lock().expect("committed seek").is_some()
-            || now < self.settle_until.load(Ordering::Acquire) { return false; }
+        if !self.opening_playhead(now, epoch) { return false; }
         let frame = self.startup.frame_seen();
         if frame && self.duration_us.load(Ordering::Acquire) > 0 && (report.is_some()
             || self.media_position.lock().expect("media position").is_some()
@@ -4646,7 +4651,14 @@ impl Shared {
         let stride = assist_stride(bps);
         let stalled = short.rate == 0.0;
         let split = if stalled { position } else { position.saturating_add(short.tail_bytes.min(stride)) };
-        let end = split.saturating_add(short.helper_bytes(stride, setup)).min(self.assist_ceiling(cursor, bps));
+        // A sub-block trickle leaves the first helper feeding the decoder
+        // alone until its entire range joins the third lane. Leave about
+        // half a second of the usual two strides for decoder read-ahead.
+        let span = if known && bps >= THIRD_LANE_BPS && !stalled && short.tail_bytes < BLOCK
+            && !self.startup.frame_seen() {
+            stride + stride / 2
+        } else { short.helper_bytes(stride, setup) };
+        let end = split.saturating_add(span).min(self.assist_ceiling(cursor, bps));
         let kind = if stalled { AssistKind::Handoff } else { AssistKind::Opening };
         let probe = buffer::AssistProbe::new(short.rate as u64, bps / 8);
         let Some(end) = self.assign_assist(primary, file, split, end, epoch, kind, probe) else { return; };
@@ -4665,6 +4677,17 @@ impl Shared {
         // take the second lane away.
         let starved = self.decoder_starved(report, now, epoch);
         if !report.playing(now, epoch) && !starved {
+            // The first frame and the clearing of mpv's opening "seeking"
+            // flag arrive in separate reports. Keep a proven pair through
+            // that transition for at most one tick. Never admit a GET here.
+            if report.seeking && !report.paused && report.ahead.is_none() && report.epoch == epoch
+                && now.saturating_sub(report.observed_ms) < 500 && self.opening_playhead(now, epoch)
+                && !self.throttled() && now_secs() >= self.cool_until.load(Ordering::Acquire)
+                && self.media_position.lock().expect("media position").is_none_or(|(time, _)| time == 0.0)
+                && self.assist_partition.lock().expect("assist partition").as_ref()
+                    .is_some_and(|pair| pair.epoch == epoch && pair.independent.is_some()) {
+                return;
+            }
             self.reset_assist_sample();
             self.cancel_future_assists(report.idle_reason(now, epoch));
             return;
@@ -4810,7 +4833,7 @@ impl Shared {
     /// either working response or infer capacity from process-wide traffic.
     fn third_lane(&self, now: u64, epoch: u64, player_ahead: f64, starved: bool) -> Option<AssistJob> {
         let bps = self.bitrate.load(Ordering::Acquire);
-        if bps < 64_000_000 || self.throttled() || now_secs() < self.cool_until.load(Ordering::Relaxed) {
+        if bps < THIRD_LANE_BPS || self.throttled() || now_secs() < self.cool_until.load(Ordering::Relaxed) {
             return None;
         }
         let (first, second, rate) = {
@@ -5005,7 +5028,10 @@ impl Shared {
         if self.buffered_ahead_secs() + report.and_then(|r| r.ahead).unwrap_or_default() >= ASSIST_RESERVE_S {
             return Err("reserve-full");
         }
-        let generation = self.assist_generation(file, epoch, AssistKind::Playback)?;
+        // A refused GET must not orphan two already running responses when
+        // the completed primary retires. Check admission outside the locks,
+        // but let the survivors take ownership before returning a refusal.
+        let admission = self.assist_generation(file, epoch, AssistKind::Playback);
         let validated = self.validated_file().ok_or("unverified-file")?;
         if validated.revision != revision || validated.file != *file { return Err("changed-route"); }
         let cursor = self.cursor.load(Ordering::Acquire);
@@ -5058,17 +5084,19 @@ impl Shared {
             let rate = peer.speed(now).zip(peers[1].speed(now))
                 .filter(|&(a, b)| a > 0 && b > 0).map(|(a, b)| a.saturating_add(b))
                 .or_else(|| probe.pair_rate(now));
-            if bps < 64_000_000 || rate.is_none_or(|v| v as f64 >= required) {
+            if admission.is_err() || bps < THIRD_LANE_BPS || rate.is_none_or(|v| v as f64 >= required) {
                 // Both peers continue. If they prove a fresh shortfall the
                 // normal controller may add the third lane again.
                 probe.reset();
                 *slot = Some(AssistPartition { primary: peer, helper: peers[1].clone(), extra: None,
                     old_limit: peer_end, old_partition: peer_end, epoch, independent: Some(probe) });
-                return Err(if rate.is_some() { "pair-recovered" } else { "pair-unmeasured" });
+                let reason = if rate.is_some() { "pair-recovered" } else { "pair-unmeasured" };
+                return Err(admission.err().unwrap_or(reason));
             }
         } else if peer.speed(now) == Some(0) {
             return Err("stalled-peer");
         }
+        let generation = admission?;
         let split = self.resident_end(frontier, ceiling);
         let limit = split.saturating_add(2 * assist_stride(bps)).min(ceiling);
         let end = missing_assist_end(split, limit, file.total, |b| self.assist_block_present(b, split))
@@ -10713,6 +10741,140 @@ mod reserve_policy_tests {
                     assert!(jobs.try_recv().is_err());
                     assert_eq!(s.streams.regions.lock().unwrap().len(), CONN_CAP);
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn opening_trickle_keeps_both_fast_lanes_ahead_of_the_decoder_after_first_frame() {
+        offline_opening(|cache, primary, jobs| {
+            let s = &cache.shared;
+            s.resize_hot(64);
+            s.seed.store(MOVIE, Ordering::Release);
+            s.bitrate.store(MOVIE, Ordering::Release);
+            s.assist_ttfb_ms.store(125, Ordering::Release);
+            // Opening 206 at 0.64 Mbps, in 32 KiB bursts. Times are relative
+            // to a nonzero clock. Only the worker dispatch is intercepted.
+            let seeking = |now| PlayerReserve { seeking: true, ahead: None, ..playing_at(now, 0.0) };
+            primary.position.store(1_024, Ordering::Release);
+            s.note_first_payload(&primary, 10_141);
+            *s.player_reserve.lock().unwrap() = Some(seeking(12_113));
+            *s.decoder_need.lock().unwrap() = Some((0, 12_113));
+            primary.position.store(164_864, Ordering::Release);
+            s.cursor.store(164_864, Ordering::Release);
+            s.assist_fill_at(12_525);
+            let second = jobs.try_recv().expect("verified opening trickle");
+            let split = second.region.start;
+            assert_eq!(split, 336_676);
+            let rate = 45_000_000u64 / 8;
+            let mut probe = second.probe;
+            assert_eq!(probe.payload(12_651, 197_632, split, split + 1_024), buffer::AssistLink::Unknown);
+            let at = split + rate * 771 / 1_000;
+            primary.position.store(263_168, Ordering::Release);
+            second.region.position.store(at, Ordering::Release);
+            assert_eq!(probe.payload(13_422, 263_168, split, at), buffer::AssistLink::Independent);
+            s.confirm_independent(&second.region, 0, probe);
+            s.assist_fill_at(13_422);
+            let third = jobs.try_recv().expect("the additive pair still falls short of 80 Mbps");
+            assert_eq!(third.region.start, second.region.limit.load(Ordering::Acquire));
+
+            // At the first seam admission is busy. No new request is legal,
+            // but the two fast bodies must retain their existing ownership.
+            let policy = crate::origin::policy_for(s.scope);
+            let host = crate::origin::key(&s.inner.url_now().parse().unwrap());
+            let held: Vec<_> = (0..CONN_CAP).map(|_|
+                policy.acquire_connection(s.scope, host, 1, 1, || false).unwrap()).collect();
+            primary.position.store(split, Ordering::Release);
+            second.region.position.store(11_609_892, Ordering::Release);
+            third.region.position.store(third.region.start + 6_226_944, Ordering::Release);
+            s.cursor.store(split, Ordering::Release);
+            let revision = s.validated_file().unwrap().revision;
+            assert_eq!(s.next_partition(&primary, &second.file, revision, 14_646).err(), Some("busy-sockets"));
+            primary.cancel.cancel();
+            drop(held);
+            s.cursor.store(11_609_892, Ordering::Release);
+            *s.player_reserve.lock().unwrap() = Some(seeking(14_698));
+            *s.decoder_need.lock().unwrap() = None;
+            s.assist_fill_at(14_698);
+            cache.first_frame();
+            s.assist_fill_at(14_698);
+            assert!(active_lane(&second.region) && active_lane(&third.region));
+            *s.player_reserve.lock().unwrap() = Some(playing_at(14_699, 0.708));
+            cache.observe_media(0.0);
+            s.assist_fill_at(14_699);
+            assert!(jobs.try_recv().is_err(), "the restart must not split again");
+
+            // Charge the decoder 0.5 s of lookahead plus 80 Mbps since
+            // restart. The previous 20 MiB boundary missed this deadline.
+            let needed = |ms: u64| (ms - 14_698 + 500) * MOVIE / 8_000;
+            let finish = |start_ms: u64, bytes: u64| start_ms + (bytes * 1_000).div_ceil(rate);
+            let old_end = 20 * BLOCK;
+            assert!(needed(finish(12_651, old_end - split)) > old_end);
+            let (mut lane, mut peer) = (second.region, third.region);
+            let (mut started, mut other_started) = (12_651, 13_549);
+            for _ in 0..4 {
+                let end = lane.limit.load(Ordering::Acquire);
+                let now = finish(started, end - lane.start);
+                assert!(needed(now) < end, "decoder starved before {end} at {now} ms");
+                lane.position.store(end, Ordering::Release);
+                peer.position.store(peer.start + (now - other_started) * rate / 1_000, Ordering::Release);
+                s.cursor.store(end, Ordering::Release);
+                *s.player_reserve.lock().unwrap() = Some(playing_at(now, (end - needed(now)) as f64 / 10e6));
+                s.advance_partition(&lane, &second.file, revision, now);
+                let next = jobs.try_recv().expect("reuse the completed lane at the first unclaimed byte");
+                assert_eq!(next.region.start, peer.limit.load(Ordering::Acquire));
+                assert!(jobs.try_recv().is_err());
+                lane.cancel.cancel();
+                s.finish_assist(&lane);
+                (lane, peer) = (peer, next.region);
+                (started, other_started) = (other_started, now + 120);
+            }
+            assert_eq!(s.supply_assists.load(Ordering::Acquire), 2);
+        });
+    }
+
+    #[test]
+    fn opening_seek_grace_expires_and_yields_to_pause_seek_pressure_and_shared_bandwidth() {
+        for case in ["timeout", "pause", "seek", "pressure", "shared"] {
+            offline_opening(|cache, primary, jobs| {
+                let s = &cache.shared;
+                primary.position.store(16_384, Ordering::Release);
+                s.note_first_payload(&primary, 10_000);
+                opening_tick(s, &primary, 2_000, 80_000, true);
+                let second = jobs.try_recv().unwrap();
+                let split = second.region.start;
+                let front = primary.position.load(Ordering::Acquire);
+                let mut probe = second.probe;
+                assert_eq!(probe.payload(12_000, front, split, split + 1), buffer::AssistLink::Unknown);
+                let (main, extra) = if case == "shared" { (80_000, 80_000) } else { (160_000, 11_250_000) };
+                primary.position.store(front + main, Ordering::Release);
+                second.region.position.store(split + 1 + extra, Ordering::Release);
+                let link = probe.payload(14_000, front + main, split, split + 1 + extra);
+                if case == "shared" {
+                    assert_eq!(link, buffer::AssistLink::Shared);
+                    let host = crate::origin::key(&s.inner.url_now().parse().unwrap());
+                    let revision = s.validated_file().unwrap().revision;
+                    assert!(s.cancel_shared_assist(&second.region, 0, host, revision, crate::origin::now_ms(), None));
+                    assert_eq!(primary.limit.load(Ordering::Acquire), s.real_end());
+                } else {
+                    assert_eq!(link, buffer::AssistLink::Independent);
+                    s.confirm_independent(&second.region, 0, probe);
+                    cache.first_frame();
+                    *s.decoder_need.lock().unwrap() = None;
+                    *s.player_reserve.lock().unwrap() = Some(PlayerReserve {
+                        seeking: true, paused: case == "pause", ahead: None, ..playing_at(14_000, 0.0)
+                    });
+                    if case == "seek" { cache.commit_seek(crate::origin::new_seek_fence(), Some(15.0), None); }
+                    if case == "pressure" { s.stop_optional_transfers(); }
+                }
+                s.assist_fill_at(14_000);
+                if case == "timeout" {
+                    assert!(!second.region.cancel.cancelled());
+                    s.assist_fill_at(14_500);
+                }
+                assert!(second.region.cancel.cancelled(), "{case}");
+                assert!(!primary.cancel.cancelled() && jobs.try_recv().is_err(), "{case}");
+                assert_eq!(s.supply_assists.load(Ordering::Acquire), 1, "{case}");
             });
         }
     }

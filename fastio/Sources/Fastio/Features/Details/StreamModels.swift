@@ -21,17 +21,42 @@ struct ScoredStream: Identifiable, Hashable, Sendable {
 
     var providerID: String { addonID?.uuidString ?? addonBase ?? addonName }
     var id: String {
-        let identity: [String]
+        let provider = providerID
+        let source: String
+        let includeFile: Bool
+        var filename: String?
         if let hash = stream.infoHash, !hash.isEmpty {
-            identity = [providerID, hash.lowercased(), stream.debridFileIdx.map(String.init) ?? "-",
-                        stream.sizeBytes.map(String.init) ?? "-"]
+            // The usual lowercase ASCII hash can be appended straight from the stream.
+            let needsFolding = hash.utf8.contains { $0 >= 128 || (65...90).contains($0) }
+            source = needsFolding ? hash.lowercased() : hash
+            includeFile = true
         } else if let url = stream.url ?? stream.externalUrl {
-            identity = [providerID, url]
+            source = url
+            includeFile = false
         } else {
-            identity = [providerID, stream.id, stream.debridFileIdx.map(String.init) ?? "-",
-                        stream.sizeBytes.map(String.init) ?? "-", stream.behaviorHints?.filename ?? ""]
+            source = stream.id
+            includeFile = true
+            filename = stream.behaviorHints?.filename ?? ""
         }
-        return identity.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+
+        // Lengths count bytes, so a separator inside a provider or filename is unambiguous.
+        var result = ""
+        let textBytes = provider.utf8.count + source.utf8.count + (filename?.utf8.count ?? 0)
+        result.reserveCapacity(textBytes + (includeFile ? 72 : 24))
+        func appendPart(_ part: String) {
+            if !result.isEmpty { result.append("|") }
+            result.append(String(part.utf8.count))
+            result.append(":")
+            result.append(part)
+        }
+        appendPart(provider)
+        appendPart(source)
+        if includeFile {
+            if let index = stream.debridFileIdx { appendPart(String(index)) } else { appendPart("-") }
+            if let size = stream.sizeBytes { appendPart(String(size)) } else { appendPart("-") }
+            if let filename { appendPart(filename) }
+        }
+        return result
     }
 
     /// The upstream `instantServiceLabel`: cached debrid streams are labelled
@@ -63,15 +88,16 @@ enum StreamOrdering {
     }
 
     static func sorted(_ items: [ScoredStream]) -> [ScoredStream] {
+        guard items.count > 1 else { return items }
         let preferCached = Settings.shared.debrid.useCachedStreams
         let preferred = Settings.shared.playback.preferQuality
         let preferredRank = qualityRank(preferred)
         // Parse quality/size once per stream, not on every comparison.
-        let keyed = items.map { item in
-            (item: item, cached: item.stream.isCached, quality: qualityRank(item.stream.quality),
+        var keyed = items.map { item in
+            (item: item, cached: preferCached && item.stream.isCached, quality: qualityRank(item.stream.quality),
              size: item.stream.sizeBytes ?? 0, name: item.stream.name ?? item.stream.title ?? "")
         }
-        return keyed.sorted { lhs, rhs in
+        keyed.sort { lhs, rhs in
             if preferCached, lhs.cached != rhs.cached { return lhs.cached }
             let lq = lhs.quality, rq = rhs.quality
             if preferredRank > 0, (lq == preferredRank) != (rq == preferredRank) {
@@ -80,6 +106,7 @@ enum StreamOrdering {
             if lq != rq { return lq > rq }
             if lhs.size != rhs.size { return lhs.size > rhs.size }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }.map(\.item)
+        }
+        return keyed.map(\.item)
     }
 }

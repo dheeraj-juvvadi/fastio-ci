@@ -27,12 +27,20 @@ const DEADLINE: Duration = Duration::from_millis(2800);
 // covers the whole range, including the keyframe itself.
 const WARM_SECONDS: f64 = 2.0;
 const WARM_LIMIT: u64 = 4 * BLOCK;
+const WARM_REMUX_BPS: u64 = 50_000_000;
+const WARM_REMUX_START: f64 = 10.0;
 const WARM_START: f64 = 8.0;
 const WARM_STOP: f64 = 5.0;
 // Counted from the reply. The thumbnail never waits for any of it.
 const WARM_TIME: Duration = Duration::from_millis(2500);
 // A click keeps all but the last unfinished step of a trailing read.
 const WARM_STEP: u64 = BLOCK / 4;
+
+// At 80 Mbps the decoder can read about 5 MB before restarting. Keep
+// the keyframe and that lead in one range, within the chapter allowance.
+fn warm_limit(bps: u64, reserve_s: f64) -> u64 {
+    if bps >= WARM_REMUX_BPS && reserve_s >= WARM_REMUX_START { PREHEAT_BYTES } else { WARM_LIMIT }
+}
 
 // Track the high-water mark over a short rolling window, separately per
 // rendition. One unusually large packet ages out after eight more reads.
@@ -1119,7 +1127,14 @@ impl Shared {
         // Only the playing file can warm its own cache. A small rendition has
         // different bytes, and a background request is not a dwell.
         let mut warm = original.as_ref().filter(|_| dwell && network == "interactive").and_then(|file| {
-            let (start, end) = index.keyframe_span_bytes(plan.from, WARM_SECONDS, WARM_LIMIT)?;
+            let bps = self.bitrate.load(Ordering::Relaxed);
+            let player = (*self.player_reserve.lock().ok()?)?.ahead?;
+            // The demuxer's byte cap can keep its own reserve below ten
+            // seconds. Contiguous cache lead also counts, never their sum.
+            let reserve = if bps >= WARM_REMUX_BPS && player < WARM_REMUX_START {
+                player.max(self.buffered_ahead_secs())
+            } else { player };
+            let (start, end) = index.keyframe_span_bytes(plan.from, WARM_SECONDS, warm_limit(bps, reserve))?;
             let uri = file.url.parse().ok()?;
             Some(Arc::new(Warm { start, end, file: file.clone(), uri, epoch, generation }))
         });
@@ -1426,14 +1441,15 @@ impl Shared {
         pressure.source == source && pressure.reserve().is_some_and(|seconds| seconds >= minimum)
     }
 
-    /// Leave one of the three sockets free for the click itself. Only a
-    /// paused player needs the cache scan, once per request and never per poll.
+    /// Leave one of the three sockets free for the click itself. Recheck
+    /// the selected tier after any wait for preview admission.
     fn warm_admits(&self, warm: &Warm) -> bool {
+        let minimum = if warm.end - warm.start > WARM_LIMIT { WARM_REMUX_START } else { WARM_START };
         if crate::origin::policy_for(self.scope).busy_connections() + 1 >= crate::transport::SOCKET_CAP
-            || !self.warm_ready(warm, WARM_START) { return false; }
+            || !self.warm_ready(warm, minimum) { return false; }
         let report = *self.player_reserve.lock().expect("player reserve");
         report.is_some_and(|report| !report.paused
-            || report.ahead.is_some_and(|ahead| ahead.max(self.buffered_ahead_secs()) >= WARM_START))
+            || report.ahead.is_some_and(|ahead| ahead.max(self.buffered_ahead_secs()) >= minimum))
     }
 
     /// The longer range must join what is already local, and must bring in
@@ -2545,6 +2561,33 @@ mod tests {
             assert!(body.ends_with(&[0x42; 64]));
             assert_eq!(origin.ranges(), [(start, start + 4 * BLOCK)]);
             assert_eq!(s.resident_end(start, TITLE), start + 4 * BLOCK);
+        });
+    }
+
+    #[test]
+    fn a_remux_dwell_needs_fifty_mbps_and_ten_seconds_for_six_mebibytes() {
+        for (bps, reserve, blocks) in [
+            (8_388_608, 12.0, 4), (49_999_999, 12.0, 4), (80_000_000, 9.999, 4),
+            (50_000_000, 10.0, 6), (80_000_000, 12.0, 6),
+        ] {
+            assert_eq!(warm_limit(bps, reserve), blocks * BLOCK, "{bps} bps, {reserve} s");
+        }
+    }
+
+    #[test]
+    fn a_remux_dwell_covers_the_restart_in_one_range_including_the_keyframe() {
+        let origin = RangeOrigin::matroska(8 * BLOCK, KEYFRAME);
+        let start = 16 * BLOCK + 17;
+        warm_fixture(&origin, MKV_HEAD, |cache| {
+            let s = &cache.shared;
+            spread_cues(s);
+            s.bitrate.store(80_000_000, Ordering::Release);
+            let (headers, body) = ask(s, DWELL);
+            assert_eq!(warm_bytes(&headers), 6 * BLOCK - 1_000_000);
+            assert!(body.ends_with(&[0x42; 64]));
+            assert_eq!(origin.ranges(), [(start, start + 6 * BLOCK)]);
+            assert_eq!(s.resident_end(start, TITLE), start + 6 * BLOCK);
+            assert!(s.read_cached_span(start, 5_010_000).is_some());
         });
     }
 
