@@ -14,7 +14,7 @@ import AppKit
 //
 //   AppData
 //   ├─ schemaVersion
-//   ├─ profiles: [Profile]            (max 6, optional PIN, avatar emoji + colour)
+//   ├─ profiles: [Profile]            (local and restored account profiles)
 //   ├─ activeProfileID
 //   └─ perProfile: [UUID: ProfileData]
 //        ├─ addons:   [InstalledAddon]   (name, manifest URL, cached manifest, order, enabled)
@@ -93,6 +93,7 @@ public enum StoreLocation {
 }
 
 public struct Profile: Codable, Identifiable, Hashable, Sendable {
+    /// Creation limit. Restoring an account can extend an existing local list.
     public static let maxProfiles = 6
     public static let emojiChoices = ["🍿", "🎬", "🌙", "🔥", "🚀", "🐙", "🦊", "🎧"]
     /// Source `PROFILE_COLORS`, verbatim and in order.
@@ -879,6 +880,15 @@ public struct AppData: Codable, Sendable {
     /// Document-root appearance block; absent in pre-appearance files.
     public var appearance: AppearanceSettings
 
+    /// Only a saved profile row can identify the selection. A data key alone
+    /// can belong to a profile that is no longer present.
+    var restoredProfileID: UUID? {
+        if let activeProfileID, profiles.contains(where: { $0.id == activeProfileID }) {
+            return activeProfileID
+        }
+        return profiles.first?.id
+    }
+
     public init(
         schemaVersion: Int = AppData.currentSchemaVersion,
         profiles: [Profile] = [],
@@ -1122,57 +1132,45 @@ public final class Settings: ObservableObject {
     /// on the profile row so it outlives the process.
     private var pinFailures: [UUID: Int] = [:]
 
+    /// Account restore appends to local profiles. Keep every saved UUID in
+    /// order so the next restore can match the same account rows.
+    static func startupDocument(_ document: AppData) -> AppData {
+        var loaded = document
+        // Imported keys can be lowercase. Readers use UUID.uuidString.
+        loaded.perProfile = [:]
+        for (key, value) in document.perProfile {
+            loaded.perProfile[key.uppercased()] = value
+        }
+        if loaded.profiles.isEmpty {
+            let first = Profile(name: "You")
+            loaded.profiles = [first]
+            loaded.perProfile[first.id.uuidString] = ProfileData()
+        }
+        loaded.activeProfileID = loaded.appearance.rememberLastProfile
+            ? loaded.restoredProfileID : loaded.profiles.first?.id
+        loaded.appearance.appearanceProfileID = loaded.activeProfileID
+        return loaded
+    }
+
     private init() {
         let document = Self.readDocument(at: StoreLocation.settingsFile)
         settingsAvailable = document != nil
-        let loaded = document ?? AppData()
-        var profiles = loaded.profiles
-        var perProfile = loaded.perProfile
+        var loaded = document ?? AppData()
 
-        // Keys are written as UUID.uuidString (uppercase) but an imported or
-        // hand-written file can use lowercase ids — normalise so a migrated
-        // config is never silently read as "no addons, no debrid key".
-        // Watch history used to live inside settings.json. Pull any embedded
-        // snapshot out into `history/<uuid>.json` and strip it from the
-        // in-memory document so profile switches read one authoritative copy
-        // (audit A1/A2). Old documents still decode because the field is
-        // optional.
-        var normalised: [String: ProfileData] = [:]
+        // Extract legacy snapshots before normalizing the per-profile keys.
         var migratedHistory: [String: [WatchHistoryEntry]] = [:]
-        for (key, value) in perProfile {
-            var data = value
-            if let rows = data.watchHistory {
+        for (key, value) in loaded.perProfile {
+            if let rows = value.watchHistory {
                 migratedHistory[key.uppercased()] = rows
-                data.watchHistory = nil
+                loaded.perProfile[key]?.watchHistory = nil
             }
-            normalised[key.uppercased()] = data
         }
-        perProfile = normalised
-
-        // First launch: guarantee one profile so `activeProfileID` is always
-        // usable by the UI.
-        if profiles.isEmpty {
-            let first = Profile(name: "You")
-            profiles = [first]
-            perProfile[first.id.uuidString] = ProfileData()
-        }
-
-        let loadedProfiles = Array(profiles.prefix(Profile.maxProfiles))
-        self.profiles = loadedProfiles
-        // `remember_last_profile_enabled=false` means launch does not reopen
-        // the profile that was active at quit; start on the first profile.
-        if loaded.appearance.rememberLastProfile,
-           let active = loaded.activeProfileID,
-           loadedProfiles.contains(where: { $0.id == active }) {
-            self.activeProfileID = active
-        } else {
-            self.activeProfileID = loadedProfiles.first?.id
-        }
-        self.perProfile = perProfile
-        var initialAppearance = loaded.appearance
-        initialAppearance.appearanceProfileID = activeProfileID
-        AppearanceStore.shared.replace(initialAppearance)
-        Self.applyAppearance(initialAppearance)
+        let startup = Self.startupDocument(loaded)
+        self.profiles = startup.profiles
+        self.activeProfileID = startup.activeProfileID
+        self.perProfile = startup.perProfile
+        AppearanceStore.shared.replace(startup.appearance)
+        Self.applyAppearance(startup.appearance)
         #if canImport(AppKit)
         Task { @MainActor in AppIconRestoration.shared.prepareForLaunch() }
         #endif

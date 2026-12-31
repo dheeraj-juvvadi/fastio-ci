@@ -116,9 +116,12 @@ struct BackupSettingsScreen: View {
                 .appendingPathExtension("pre-restore-\(Int(Date().timeIntervalSince1970))")
             try? FileManager.default.copyItem(at: StoreLocation.settingsFile, to: backup)
 
-            settings.profiles = Array(document.profiles.prefix(Profile.maxProfiles))
-            settings.activeProfileID = document.activeProfileID ?? document.profiles.first?.id
-            settings.perProfile = document.perProfile
+            // Normalize imported data keys before switching the active stores.
+            // Explicit restore keeps the selection saved in the backup.
+            let restored = Settings.startupDocument(document)
+            settings.profiles = restored.profiles
+            settings.perProfile = restored.perProfile
+            settings.activeProfileID = document.restoredProfileID
             settings.appearance = document.appearance
             settings.restoreActiveWatchHistory()
             settings.saveNow()
