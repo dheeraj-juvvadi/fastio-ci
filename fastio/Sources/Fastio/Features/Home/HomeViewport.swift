@@ -51,6 +51,37 @@ struct HomeViewportBand: Equatable {
         var retention: CGFloat = 0
         var changed: ((Bool) -> Void)?
         private(set) var isVisible: Bool?
+        private weak var page: HomeViewport?
+        private var disappeared = false
+
+        // SwiftUI can retain the marker across a navigation push. Its
+        // document frame may be identical on return, so there needn't
+        // be another geometry callback to restore the registration.
+        func appear(_ shelf: HomeShelfMarker, in viewport: HomeViewport?) {
+            disappeared = false
+            update(shelf, in: viewport)
+        }
+
+        func update(_ shelf: HomeShelfMarker, in viewport: HomeViewport?, frame: CGRect? = nil) {
+            if page !== viewport {
+                page?.remove(self)
+                page = nil
+            }
+            let next = frame ?? rect
+            guard !disappeared, let viewport else {
+                rect = next
+                return
+            }
+            page = viewport
+            viewport.place(self, id: shelf.id, rect: next, threshold: shelf.threshold,
+                           lead: shelf.lead, retention: shelf.retention, changed: shelf.changed)
+        }
+
+        func disappear() {
+            disappeared = true
+            page?.remove(self)
+            page = nil
+        }
 
         func check(_ viewport: CGRect) -> ClosedRange<CGFloat>? {
             guard changed != nil, viewport.height > 0, rect.height > 0 else { return nil }
@@ -80,7 +111,11 @@ struct HomeViewportBand: Equatable {
 
     func place(_ marker: Marker, id: String, rect: CGRect, threshold: CGFloat, lead: CGFloat, retention: CGFloat = 0,
                changed: ((Bool) -> Void)?) {
-        guard rect.minY.isFinite, rect.maxY.isFinite, rect.height > 0 else { remove(marker); return }
+        guard rect.minY.isFinite, rect.maxY.isFinite, rect.width.isFinite, !rect.isEmpty else {
+            remove(marker)
+            marker.rect = .zero
+            return
+        }
         let key = ObjectIdentifier(marker)
         let retention = retention.isFinite ? max(0, retention) : 0
         if markers[key] != nil, marker.id == id, marker.rect == rect, marker.threshold == threshold,
@@ -114,7 +149,7 @@ struct HomeViewportBand: Equatable {
     }
 
     func move(to next: CGRect) {
-        guard next.height > 0, next.minY.isFinite else { return }
+        guard !next.isEmpty, next.width.isFinite, next.minY.isFinite, next.maxY.isFinite else { return }
         let sameHeight = viewport.height == next.height
         viewport = next
         if sameHeight, valid?.contains(next.minY) == true { return }
@@ -145,10 +180,12 @@ struct HomeShelfMarker: View {
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .named("home-document"))
             } action: { rect in
-                activity?.viewport.place(marker, id: id, rect: rect, threshold: threshold, lead: lead,
-                                         retention: retention, changed: changed)
+                marker.update(self, in: activity?.viewport, frame: rect)
             }
-            .onDisappear { activity?.viewport.remove(marker) }
+            .onAppear { marker.appear(self, in: activity?.viewport) }
+            .onChange(of: activity.map { ObjectIdentifier($0) }) { marker.update(self, in: activity?.viewport) }
+            .onChange(of: id) { marker.update(self, in: activity?.viewport) }
+            .onDisappear { marker.disappear() }
     }
 }
 

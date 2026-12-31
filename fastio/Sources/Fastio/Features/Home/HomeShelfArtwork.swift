@@ -138,6 +138,15 @@ struct HomeShelfArtwork: NSViewRepresentable {
 
         override func layout() {
             super.layout()
+            refreshGeometry()
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            refreshGeometry()
+        }
+
+        func refreshGeometry() {
             connect()
             synchronize()
         }
@@ -200,7 +209,12 @@ struct HomeShelfArtwork: NSViewRepresentable {
         /// Keep already painted cells in the outer retention band. Only
         /// unfinished reads pause, so a short reversal reuses the same layers.
         func setPageProximity(_ near: Bool) {
-            guard pageProximity != near else { return }
+            guard pageProximity != near else {
+                // Re-activation can keep the same proximity after the first
+                // attempt ran with no window, clip or usable frame.
+                if near && range.isEmpty { refreshGeometry() }
+                return
+            }
             pageProximity = near
             if near, source?.covered == false {
                 synchronize()
@@ -212,7 +226,7 @@ struct HomeShelfArtwork: NSViewRepresentable {
 
         private func synchronize() {
             guard pageProximity != false, window != nil, let source, !source.covered, let revision = source.revision,
-                  let layer, bounds.width > 0, let clip else { return }
+                  let layer, !bounds.isEmpty, let clip, !clip.bounds.isEmpty else { return }
             if let pageClip {
                 let viewport = convert(pageClip.bounds, from: pageClip)
                 let band = HomeShelfWindow.artwork

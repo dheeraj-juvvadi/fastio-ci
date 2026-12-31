@@ -74,9 +74,18 @@ struct HomePosterLane: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override var wantsUpdateLayer: Bool { true }
         override func updateLayer() {}
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            if activeView == nil, model?.controller.nearby == true { needsLayout = true }
+        }
         override func layout() {
             super.layout()
-            if let activeView, activeView.frame != bounds { activeView.frame = bounds }
+            guard !bounds.isEmpty else { return }
+            if let activeView {
+                if activeView.frame != bounds { activeView.frame = bounds }
+            } else if model?.controller.nearby == true {
+                refresh()
+            }
         }
         func refresh() {
             guard let model, model.mounted, model.controller.nearby else {
@@ -88,7 +97,9 @@ struct HomePosterLane: NSViewRepresentable {
             }
             if let activeView {
                 activeView.update(model)
-            } else {
+            } else if !bounds.isEmpty {
+                // A marker can arrive before AppKit sizes the slot. Consume
+                // the horizontal restore only once the row has real bounds.
                 let next = Scroller(frame: bounds)
                 activeView = next
                 addSubview(next)
@@ -273,7 +284,7 @@ struct HomePosterLane: NSViewRepresentable {
             place()
         }
         private func place() {
-            guard let model, contentSize.width > 0 else { return }
+            guard let model, contentSize.width > 0, contentSize.height > 0 else { return }
             guard needsPlacement || lastPlacement != contentSize else { return }
             lastPlacement = contentSize
             let width = contentSize.width
@@ -290,6 +301,9 @@ struct HomePosterLane: NSViewRepresentable {
                 reflectScrolledClipView(contentView)
             }
             panned()
+            // The clip can notify before the strip has its final frame.
+            // Resolve the buffered cells at the restored horizontal offset.
+            artwork.refreshGeometry()
             render(artwork.range)
         }
         func prepareArtwork(_ value: Bool) { artwork.setPageProximity(value) }
