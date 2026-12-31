@@ -56,6 +56,44 @@ const SEEK_WINDOW: u64 = 8 << 20;
 /// Give mpv's seek interrupt time to close the old loopback reader. This
 /// bounds the lifetime of that socket only, below a 250 ms scrub interval.
 const OBSOLETE_RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+/// A serial-only event can trail its still-empty GET by less than one scrub interval.
+const UNTARGETED_SEEK_MS: u64 = 200;
+
+/// The reconnect guard allows for alignment reads on either side of the
+/// destination. That tolerance is too wide to identify two nearby gestures.
+#[derive(Clone, Copy)]
+struct SeekTarget {
+    window: (u64, u64),
+    landing: (u64, u64),
+}
+
+impl SeekTarget {
+    fn matches(self, start: u64) -> bool {
+        (self.landing.0..=self.landing.1).contains(&start)
+    }
+}
+
+/// The media GET and the player's seek event can arrive in either order.
+/// Keep the original offset for snap coalescing even after pairing the event.
+#[derive(Clone, Copy)]
+struct SeekGet {
+    start: u64,
+    at_ms: u64,
+    awaiting_commit: Option<u64>,
+}
+
+impl SeekGet {
+    fn matches(self, now: u64, generation: u64, cursor: u64, target: Option<SeekTarget>) -> bool {
+        if self.awaiting_commit != Some(generation) { return false; }
+        let age = now.saturating_sub(self.at_ms);
+        match target {
+            Some(target) => age < SEEK_SETTLE_MS && target.matches(self.start),
+            // A serial-only event gives us no position to compare. Admit
+            // just the immediate race before the first byte moves the cursor.
+            None => age < UNTARGETED_SEEK_MS && cursor == self.start,
+        }
+    }
+}
 
 /// Bridge the short interval between a committed player command and the
 /// replacement media GET. FFmpeg may reconnect to its previous, withdrawn
@@ -65,15 +103,15 @@ struct CommittedSeek {
     at_ms: u64,
     generation: u64,
     previous: u64,
-    window: Option<(u64, u64)>,
+    target: Option<SeekTarget>,
 }
 
 impl CommittedSeek {
     fn obsolete(self, now: u64, generation: u64, withdrawn: u64, start: u64) -> bool {
         if self.generation == 0 || self.generation != generation
-            || now.saturating_sub(self.at_ms) >= 3_000
+            || now.saturating_sub(self.at_ms) >= SEEK_SETTLE_MS
             || start.abs_diff(self.previous) > SEEK_WINDOW { return false; }
-        match self.window {
+        match self.target.map(|t| t.window) {
             Some((low, high)) => !(low..=high).contains(&start),
             // Older clients sent only a serial. Limit the fallback to one
             // exact retry of a known cancelled-before-send request.
@@ -2134,7 +2172,7 @@ pub struct Shared {
     parallel_scope: u64,
     /// The last accepted seek (target, when), so a follow-up request under a
     /// second later joins that stream instead of cancelling it.
-    last_seek: Mutex<Option<(u64, std::time::Instant)>>,
+    last_seek: Mutex<Option<SeekGet>>,
     /// Largest range the current client request asked for. A single large range
     /// must be read to its end even before the first frame; ordinary 1 MiB
     /// seeks keep the smaller startup ceiling.
@@ -5931,26 +5969,37 @@ impl Shared {
         self.begin_ranged(start, conn, None)
     }
 
-    fn seek_window(&self, seconds: Option<f64>, offset: Option<u64>) -> Option<(u64, u64)> {
+    fn seek_target(&self, seconds: Option<f64>, offset: Option<u64>) -> Option<SeekTarget> {
         let last = self.real_end().checked_sub(1)?;
         let window = |at: u64, radius: u64|
             (at.saturating_sub(radius), at.saturating_add(radius).min(last));
-        if let Some(at) = offset.filter(|&at| at <= last) { return Some(window(at, SEEK_WINDOW)); }
+        if let Some(at) = offset.filter(|&at| at <= last) {
+            return Some(SeekTarget { window: window(at, SEEK_WINDOW), landing: (at, at) });
+        }
         let seconds = seconds.filter(|t| t.is_finite() && *t >= 0.0)?;
         let index = self.index.lock().expect("index").clone();
-        if let Some(index) = index.filter(|i| i.len() >= 2 && i.total == self.real_end()) {
+        if let Some(index) = index.filter(|i| i.len() >= 2 && i.len() == i.bytes.len()
+            && i.total == self.real_end()) {
             // Include the keyframe before the target, adjacent VBR clusters
             // and small demuxer alignment reads around both endpoints.
-            let low = index.byte_at((seconds - 2.0).max(0.0));
+            let preroll = (seconds - 2.0).max(0.0);
+            let low = index.byte_at(preroll);
             let high = index.byte_after(seconds + 2.0);
-            return Some((low.saturating_sub(SEEK_WINDOW), high.saturating_add(SEEK_WINDOW).min(last)));
+            // A sparse cue before the preroll interval can be a whole
+            // chapter away. Include it only if it is the target keyframe.
+            let first = index.byte_after(preroll).min(index.byte_at(seconds));
+            return Some(SeekTarget {
+                window: (low.saturating_sub(SEEK_WINDOW), high.saturating_add(SEEK_WINDOW).min(last)),
+                landing: (first, index.byte_at(seconds + 2.0)),
+            });
         }
         let duration = self.duration_us.load(Ordering::Acquire) as f64 / 1e6;
         if duration <= 0.0 { return None; }
         let at = ((seconds / duration).min(1.0) * last as f64) as u64;
         // Without cues the estimate is less precise. Only reject a retry
         // near the previous cursor, never a new jump based on the estimate.
-        Some(window(at, bytes_for_seconds(self.seed.load(Ordering::Relaxed), 4).max(SEEK_WINDOW)))
+        let tolerance = bytes_for_seconds(self.seed.load(Ordering::Relaxed), 4);
+        Some(SeekTarget { window: window(at, tolerance.max(SEEK_WINDOW)), landing: window(at, tolerance) })
     }
 
     // Called with request_gate held before the proxy claims a generation.
@@ -5966,10 +6015,12 @@ impl Shared {
         let generation = self.req_gen.load(Ordering::Acquire);
         let reject = commit.obsolete(now, generation, self.withdrawn_gen.load(Ordering::Acquire), start)
             && start.abs_diff(self.cursor.load(Ordering::Acquire)) <= SEEK_WINDOW;
-        if !reject || commit.window.is_none() { *pending = None; }
+        // An accepted GET consumes the command only when it takes the
+        // playhead in begin_ranged. A parallel read cannot claim it.
+        if reject && commit.target.is_none() { *pending = None; }
         if reject {
             eprintln!("nvp: client-obsolete-reconnect gen={generation} start={start} age_ms={} window={:?}",
-                now.saturating_sub(commit.at_ms), commit.window);
+                now.saturating_sub(commit.at_ms), commit.target.map(|t| t.window));
         }
         reject
     }
@@ -6047,8 +6098,8 @@ impl Shared {
         let coalesced = intent == SeekAction::Seek
             && (bounded_ahead.is_none() || joins_stream) && {
             let previous = *self.last_seek.lock().expect("last seek");
-            previous.is_some_and(|(previous, at)| seek_coalesces(
-                at.elapsed().as_millis() as u64, previous, start,
+            previous.is_some_and(|get| seek_coalesces(
+                crate::origin::now_ms().saturating_sub(get.at_ms), get.start, start,
                 seek_join_ahead(self.reuse_ahead())))
         };
         // F2: a player with several range workers sends small closed ranges
@@ -6081,14 +6132,26 @@ impl Shared {
         let action = if intent == SeekAction::Seek && (coalesced || joins_owner || startup_range) {
             SeekAction::Near
         } else { intent };
+        // Consume a pre-GET command here, after excluding probes and parallel
+        // reads. Its fence and first-start reservation are already in effect.
+        let committed = bounded.is_none() && self.committed_seek.lock().expect("committed seek")
+            .take().is_some_and(|commit| commit.generation == gen - 1
+                && crate::origin::now_ms().saturating_sub(commit.at_ms) < SEEK_SETTLE_MS
+                && commit.target.is_none_or(|target| target.matches(start)));
         if action == SeekAction::Seek {
             self.cancel_preheats();
-            *self.last_seek.lock().expect("last seek") = Some((start, std::time::Instant::now()));
+            let playing = self.startup.frame_seen();
+            *self.last_seek.lock().expect("last seek") = Some(SeekGet {
+                start, at_ms: crate::origin::now_ms(),
+                awaiting_commit: (bounded.is_none() && playing && !committed).then_some(gen),
+            });
             // Even a completely resident click must wake the old budget
             // waiter. There may be no new GET to publish this generation.
             let policy = crate::origin::policy_for(self.scope);
             policy.supersede(self.scope, gen);
-            policy.note_seek();
+            if !committed {
+                if playing { policy.note_seek(); } else { policy.note_startup_reposition(); }
+            }
             self.note_foreground();
         }
         match action {
@@ -8760,12 +8823,27 @@ impl Cache {
         let s = &self.shared;
         let _request = s.request_gate.lock().expect("request gate");
         s.cancel_preheats();
-        let window = s.seek_window(seconds, offset);
-        *s.committed_seek.lock().expect("committed seek") = Some(CommittedSeek {
-            at_ms: crate::origin::now_ms(), generation: s.req_gen.load(Ordering::Acquire),
-            previous: s.cursor.load(Ordering::Acquire), window,
-        });
-        crate::origin::policy_for(s.scope).commit_seek(s.scope, fence);
+        let target = s.seek_target(seconds, offset);
+        let now = crate::origin::now_ms();
+        let generation = s.req_gen.load(Ordering::Acquire);
+        let previous = s.cursor.load(Ordering::Acquire);
+        // The proxy may already have published this seek and parked its
+        // origin request. A second fence would withdraw that very request
+        // and arm reconnect rejection against the new playhead.
+        let paired = s.last_seek.lock().expect("last seek")
+            .is_some_and(|get| get.matches(now, generation, previous, target))
+            && s.owner_conn.load(Ordering::Acquire) != 0 && s.owns_playhead(generation);
+        if !paired {
+            // A queued mpv event can already be older than the GET's fence.
+            // Leave both the live GET and any newer pending command intact.
+            if !crate::origin::policy_for(s.scope).commit_seek(s.scope, fence) { return; }
+            *s.committed_seek.lock().expect("committed seek") = Some(CommittedSeek {
+                at_ms: now, generation, previous, target,
+            });
+        }
+        // A genuine new command also ends the pairing opportunity, even
+        // before its own replacement GET takes the playhead.
+        if let Some(get) = s.last_seek.lock().expect("last seek").as_mut() { get.awaiting_commit = None; }
     }
 
     pub fn player_reserve(&self, ahead: Option<f64>, paused: bool, seeking: bool, progressing: bool,
@@ -9550,7 +9628,7 @@ mod playback_regressions {
         });
     }
 
-    fn offline_owned(url: &str, total: u64, budget: u64, check: impl FnOnce(Cache)) {
+    pub(super) fn offline_owned(url: &str, total: u64, budget: u64, check: impl FnOnce(Cache)) {
         let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("nvp-offline-{}-{id}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -9663,6 +9741,34 @@ mod playback_regressions {
     }
 
     #[test]
+    fn opening_demuxer_jumps_retire_reads_without_delaying_another_title() {
+        offline_sized("offline://media/opening.mkv", 107_000_000_000, 32, |cache| {
+            let s = &cache.shared;
+            let policy = crate::origin::real_test_policy();
+            crate::origin::install_test_policy(s.scope, policy.clone());
+            let other = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
+            let warm = || policy.pace(other, 7, 9, crate::origin::Start::TryDial { request: true },
+                true, true, 0, false, || false).unwrap();
+            let (initial, _) = s.begin_request(0, 1);
+            let mut jumps = 0;
+            for step in 1..=4 {
+                let (gen, action) = s.begin_request(step * 15_000_000, 1);
+                if action == SeekAction::Seek { jumps += 1; }
+                assert!(policy.is_superseded(s.scope, initial));
+                assert!(s.owns_playhead(gen));
+                assert!(!policy.background_paused());
+            }
+            assert!(jumps >= 2);
+            assert!(warm(), "startup probes paused an unrelated warm");
+            cache.first_frame();
+            assert_eq!(s.begin_request(500_000_000, 2).1, SeekAction::Seek);
+            assert!(policy.background_paused());
+            assert!(!warm(), "a genuine playback seek must still pause background admission");
+            crate::origin::remove_test_policy(s.scope);
+        });
+    }
+
+    #[test]
     fn short_tail_moov_keeps_its_duration_and_only_publishes_a_preview_grid() {
         let movie = crate::index::preview_movie_fixture(0, false);
         let mut head = b"\0\0\0\x0cftypisom".to_vec();
@@ -9746,13 +9852,57 @@ mod playback_regressions {
         assert_eq!(index.runs.len(), 1);
     }
 
-    fn loopback_media_get(start: u64) -> (std::net::TcpStream, std::net::TcpStream) {
+    pub(super) fn loopback_media_get(start: u64) -> (std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
         let (server, _) = listener.accept().unwrap();
         write!(client, "GET /stream HTTP/1.1\r\nRange: bytes={start}-\r\nConnection: close\r\n\r\n").unwrap();
         (client, server)
+    }
+
+    #[test]
+    fn a_late_seek_event_belongs_to_one_live_get_at_its_original_offset() {
+        offline(|cache| {
+            let s = &cache.shared;
+            cache.first_frame();
+            let queued = crate::origin::new_seek_fence();
+            let start = 40 * BLOCK;
+            let (gen, action) = s.begin_request(start, 1);
+            assert_eq!(action, SeekAction::Seek);
+            let get = s.last_seek.lock().unwrap().unwrap();
+            let at = get.at_ms;
+            let target = s.seek_target(None, Some(start));
+            assert!(get.matches(at + 12, gen, start, None));
+            assert!(!get.matches(at + 12, gen, start + 1, None));
+            assert!(!get.matches(at + UNTARGETED_SEEK_MS, gen, start, None));
+            assert!(get.matches(at + 1_500, gen, start + 12 * BLOCK, target));
+            assert!(!get.matches(at + SEEK_SETTLE_MS, gen, start, target));
+            assert!(!get.matches(at + 12, gen + 1, start, target));
+            assert!(get.matches(at + 12, gen, start, s.seek_target(Some(40.), None)));
+            assert!(!get.matches(at + 12, gen, start, s.seek_target(Some(47.), None)));
+
+            // A sparse VBR index can put separate scenes inside one
+            // reconnect window. Only the requested cue matches this GET.
+            *s.index.lock().unwrap() = Some(Arc::new(SeekIndex {
+                times: vec![0., 40., 80., 120.], bytes: vec![0, start, start + BLOCK, 120 * BLOCK],
+                total: s.real_end(), duration_s: Some(128.),
+            }));
+            assert!(!get.matches(at + 12, gen, start, s.seek_target(Some(80.), None)));
+            assert_eq!(s.begin_request(s.real_end() - 1024, 2), (PARALLEL_GEN, SeekAction::Tail));
+            assert_eq!(s.begin_ranged(start + BLOCK, 3, Some(65536)), (PARALLEL_GEN, SeekAction::Near));
+            cache.commit_seek(queued, Some(80.), None);
+            assert!(s.committed_seek.lock().unwrap().is_none(), "older event armed reconnect rejection");
+
+            let cursor = start + 12 * BLOCK;
+            s.cursor.store(cursor, Ordering::Release);
+            cache.commit_seek(crate::origin::new_seek_fence(), Some(40.), None);
+            assert!(s.committed_seek.lock().unwrap().is_none());
+            // Returning to the same byte after pairing is a new command.
+            cache.commit_seek(crate::origin::new_seek_fence(), None, Some(start));
+            assert!(s.reject_reconnect(cursor, None, crate::origin::now_ms()));
+            assert!(s.reject_reconnect(cursor, None, crate::origin::now_ms()));
+        });
     }
 
     #[test]
@@ -9793,10 +9943,15 @@ mod playback_regressions {
             assert!(s.streams.regions.lock().unwrap().is_empty());
             assert_eq!(s.socket_budget.peak(), 0);
             assert_eq!(origin.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-            assert!(!s.reject_reconnect(160 * BLOCK, None, commit.at_ms + 1_100));
+            let previous = 160 * BLOCK;
+            assert!(!s.reject_reconnect(previous, None, commit.at_ms + 1_100));
+            let (current, action) = s.begin_request(previous, owner);
+            assert_eq!((current, action), (generation + 1, SeekAction::Seek));
             assert!(s.committed_seek.lock().unwrap().is_none());
+            assert!(s.last_seek.lock().unwrap().unwrap().awaiting_commit.is_none());
             cache.commit_seek(crate::origin::new_seek_fence(), None, Some(previous + BLOCK));
             assert!(!s.reject_reconnect(previous, None, crate::origin::now_ms()));
+            s.withdrawn_gen.store(current, Ordering::Release);
             cache.commit_seek(crate::origin::new_seek_fence(), None, None);
             assert!(s.reject_reconnect(previous, None, crate::origin::now_ms()));
             assert!(!s.reject_reconnect(previous, None, crate::origin::now_ms()));
@@ -9955,7 +10110,10 @@ mod playback_regressions {
     #[test]
     fn seek_commit_or_cancel_during_admission_never_retries_the_obsolete_offset() {
         use std::time::{Duration, Instant};
-        for commit in [true, false] {
+        let offset = 99_904_047;
+        // Even when two reconnect windows overlap, distinct explicit byte
+        // destinations must supersede one another before the next GET.
+        for target in [Some(8 * BLOCK), Some(offset - BLOCK), None] {
             offline(|cache| {
                 let s = &cache.shared;
                 let policy = crate::origin::real_test_policy();
@@ -9965,8 +10123,9 @@ mod playback_regressions {
                 let url = "http://127.0.0.1:9/media";
                 let host = crate::origin::key(&url.parse().unwrap());
                 s.inner.routes.replace(url);
-                let offset = 99_904_047;
-                let (generation, _) = s.begin_request(offset, 1);
+                s.startup.frame();
+                let (generation, action) = s.begin_request(offset, 1);
+                assert_eq!(action, SeekAction::Seek);
                 let region = s.register_stream(offset, s.real_end(), false, false).unwrap();
                 policy.throttle(host, Some(120));
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -9981,7 +10140,7 @@ mod playback_regressions {
                     assert!(Instant::now() < deadline, "pump never reached admission");
                     std::thread::yield_now();
                 }
-                if commit {
+                if let Some(target) = target {
                     let waiting = s.clone();
                     let (tx, rx) = std::sync::mpsc::channel();
                     let client = std::thread::spawn(move || {
@@ -9991,7 +10150,7 @@ mod playback_regressions {
                         assert!(Instant::now() < deadline, "client never joined the pending region");
                         std::thread::yield_now();
                     }
-                    policy.commit_seek(s.scope, crate::origin::new_seek_fence());
+                    cache.commit_seek(crate::origin::new_seek_fence(), None, Some(target));
                     assert!(rx.recv_timeout(Duration::from_secs(2)).expect("client did not wake"));
                     client.join().unwrap();
                 } else {
@@ -10007,6 +10166,7 @@ mod playback_regressions {
                 assert_eq!(s.fetch_fail.load(Ordering::Relaxed), 0);
                 assert!(s.origin_reason.lock().unwrap().is_none());
                 assert_eq!(policy.wait_remaining(s.scope, None), (None, None));
+                assert_eq!(policy.wait_remaining(s.scope, Some(host)), (None, Some(120)));
                 assert_eq!(policy.charged_connections(host), 0);
                 assert_eq!(s.socket_budget.peak(), 0);
                 // The proxy has not even received the next GET yet.
@@ -10015,7 +10175,7 @@ mod playback_regressions {
                 assert!(s.superseded(generation));
                 assert!(s.read_live(offset, &mut [0], false, true, generation, None).is_err());
                 assert!(s.read_live(offset, &mut [0], false, false, generation, None).is_err());
-                let (fresh, _) = s.begin_request(8 * BLOCK, 1);
+                let (fresh, _) = s.begin_request(target.unwrap_or(8 * BLOCK), 1);
                 assert!(s.owns_playhead(fresh));
                 crate::origin::remove_test_policy(s.scope);
             });
@@ -11599,6 +11759,122 @@ mod reserve_policy_tests {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn a_seek_get_and_its_player_commit_share_one_admission_in_either_order() {
+        check_seek_admission(false);
+    }
+
+    #[test]
+    fn seek_commit_while_waiting_for_a_shared_transfer_slot() {
+        // The transfer directory and admission counters are process-wide.
+        // Isolate the real kernel locks from every other test in this binary.
+        if std::env::var_os("NVP_SEEK_SLOT_TEST_CHILD").is_some() {
+            return check_seek_admission(true);
+        }
+        let root = std::env::temp_dir().join(format!("nvp-seek-slots-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cache::tests::seek_commit_while_waiting_for_a_shared_transfer_slot", "--nocapture"])
+            .env("NVP_SEEK_SLOT_TEST_CHILD", "1").env("NVP_TRANSFER_SLOT_DIR", &root)
+            .env_remove("NVP_ORIGIN_PROXY").output().unwrap();
+        let ran = root.join("playback-waiting").is_file();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(ran && output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    fn check_seek_admission(shared_slots: bool) {
+        use super::playback_regressions::{loopback_media_get, offline_owned};
+        use std::time::{Duration, Instant};
+        // The 92-second reproduction and a VBR cue over a GiB from
+        // the proportional estimate in the long playback trace.
+        let (total, duration, target, start) = if shared_slots {
+            (920_000_000, 92.0, 76.0_f64, 760_000_000)
+        } else {
+            (100 * 1024 * BLOCK, 10_606.944, 2145.429, 20_615_193_075)
+        };
+        let cue = target.floor();
+        for commit_first in [false, true] {
+            let origin = VirtualOrigin::start(total, Duration::ZERO, 8 * BLOCK);
+            let url = format!("http://127.0.0.1:{}/media.mkv", origin.port);
+            offline_owned(&url, total, 32, |cache| {
+                let s = &cache.shared;
+                let policy = crate::origin::real_test_policy();
+                crate::origin::install_test_policy(s.scope, policy.clone());
+                cache.seed_rate(duration);
+                *s.index.lock().unwrap() = Some(Arc::new(SeekIndex {
+                    times: vec![0., 6., 12., cue - 3., cue, cue + 4., duration - 8., duration - 4.],
+                    bytes: vec![0, 60 * BLOCK, 120 * BLOCK, start - 24 * BLOCK, start,
+                        start + 40 * BLOCK, total - 72 * BLOCK, total - 36 * BLOCK],
+                    total, duration_s: Some(duration),
+                }));
+                let owner = s.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
+                assert_eq!(s.begin_request(0, owner).0, 1);
+                assert_eq!(s.begin_request(BLOCK, owner).0, 2);
+                s.cursor.store(120 * BLOCK, Ordering::Release);
+                s.read_pos.store(120 * BLOCK, Ordering::Release);
+                cache.first_frame();
+
+                // Park the real pump after its fence snapshot and before a dial.
+                let host = crate::origin::key(&url.parse().unwrap());
+                let mut leases = Vec::new();
+                let mut permits = Vec::new();
+                for _ in 0..4 {
+                    if shared_slots {
+                        leases.push(crate::transfer_slots::acquire(crate::transport::Priority::PLAYBACK,
+                            || false).unwrap().unwrap());
+                    } else {
+                        permits.push(policy.acquire_connection(s.scope, host, 2, 2, || false).unwrap());
+                    }
+                }
+                let before = crate::origin::seek_fence();
+                let commit = || cache.commit_seek(crate::origin::new_seek_fence(), Some(target), None);
+                if commit_first { commit(); }
+                let (client, server) = loopback_media_get(start);
+                let proxy = s.clone();
+                let worker = std::thread::spawn(move || proxy.serve(server));
+                let mut reply = BufReader::new(client);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reply.read_line(&mut headers).unwrap() > 0);
+                }
+                assert!(headers.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+                // A shared-slot waiter holds the exclusive playback-waiting
+                // marker. The marker replaces a timing guess after the 206.
+                let waiting = || if shared_slots { !crate::transfer_slots::room_with_idle(true) }
+                    else { policy.foreground_waiting(s.scope, 2) };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while s.socket_budget.live() == 0 || !waiting() {
+                    assert!(Instant::now() < deadline, "generation 3 never reached slot admission");
+                    std::thread::yield_now();
+                }
+                assert_eq!(s.req_gen.load(Ordering::Acquire), 3);
+                assert_eq!(policy.charged_connections(host), 0);
+                assert_eq!(policy.held_connections_for(host), if shared_slots { 1 } else { 4 });
+                // Only the isolated process can assert a global fence delta.
+                if shared_slots { assert_eq!(crate::origin::seek_fence(), before + 1); }
+                if !commit_first { commit(); }
+                if shared_slots { drop(leases.pop()); } else { drop(permits.pop()); }
+                let mut body = [0; 65536];
+                reply.read_exact(&mut body).expect("premature EOF on the only live seek GET");
+                assert!(body.iter().enumerate().all(|(i, b)| *b == ((start + i as u64) % 251) as u8));
+                assert!(s.owns_playhead(3));
+                assert!(s.committed_seek.lock().unwrap().is_none());
+                if shared_slots { assert_eq!(cache.stats_json()["origin_cancelled_before_send"], 0); }
+                assert_eq!(policy.charged_connections(host), 1);
+                assert_eq!(origin.fetches().iter().map(|f| f.1).collect::<Vec<_>>(), [start]);
+
+                // Only a subsequent real seek should end the open response.
+                {
+                    let _gate = s.request_gate.lock().unwrap();
+                    assert_eq!(s.begin_request(total / 2, 3), (4, SeekAction::Seek));
+                }
+                std::io::copy(&mut reply, &mut std::io::sink()).unwrap();
+                worker.join().unwrap().unwrap();
+                crate::origin::remove_test_policy(s.scope);
+            });
+        }
+    }
 
     #[test]
     fn preheated_unaligned_chapter_serves_two_local_requests_without_a_second_get() {
@@ -13643,7 +13919,9 @@ mod tests {
             s.startup.frame();
             let from = region.start;
             let target = from + 12 * BLOCK;
-            *s.last_seek.lock().unwrap() = Some((from, std::time::Instant::now()));
+            *s.last_seek.lock().unwrap() = Some(SeekGet {
+                start: from, at_ms: crate::origin::now_ms(), awaiting_commit: None,
+            });
             assert_eq!(s.begin_request(target, 2), (PARALLEL_GEN, SeekAction::Near),
                 "the first reply has no body yet");
             assert!(!region.cancel.cancelled());
@@ -13671,7 +13949,9 @@ mod tests {
             s.cursor.store(progress, Ordering::Relaxed);
             region.position.store(progress, Ordering::Release);
             s.fetch_rate.store(12 * BLOCK, Ordering::Relaxed);
-            *s.last_seek.lock().unwrap() = Some((from, std::time::Instant::now()));
+            *s.last_seek.lock().unwrap() = Some(SeekGet {
+                start: from, at_ms: crate::origin::now_ms(), awaiting_commit: None,
+            });
             assert_eq!(s.begin_request(from + 12 * BLOCK, 2), (PARALLEL_GEN, SeekAction::Near));
             assert!(!region.cancel.cancelled());
         });

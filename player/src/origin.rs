@@ -645,18 +645,31 @@ impl Policy {
     /// An explicit player command can precede the proxy's next Range. Fence
     /// only pre-command demand in the active scope. Never invent a cache
     /// generation, touch the parallel scope or refund an admitted start.
-    pub(crate) fn commit_seek(&self, scope: u64, fence: u64) {
-        if scope == 0 { return; }
+    /// Return false for a queued event that a newer fence already covers.
+    pub(crate) fn commit_seek(&self, scope: u64, fence: u64) -> bool {
+        self.fence_playhead(scope, fence, true)
+    }
+
+    /// Opening demuxer jumps still need a scoped fence: a growing head
+    /// and the first GET can both carry generation 1. Keep their media
+    /// pacing local and leave any existing process-wide seek pause alone.
+    pub(crate) fn note_startup_reposition(&self) {
+        self.fence_playhead(self.scope, new_seek_fence(), false);
+    }
+
+    fn fence_playhead(&self, scope: u64, fence: u64, pause_background: bool) -> bool {
+        if scope == 0 { return false; }
         let mut demand = self.demand.lock().expect("origin demand");
         let latest = demand.entry(scope).or_default();
-        if fence <= latest.seek_fence { return; }
+        if fence <= latest.seek_fence { return false; }
         latest.seek_fence = fence;
         let now = self.now();
         latest.seek_until = now.saturating_add(MEDIA_WINDOW);
         latest.seek_dial_started = false;
         latest.seek_request_started = false;
-        self.seek_at.store(now.max(1), Ordering::Release);
+        if pause_background { self.seek_at.store(now.max(1), Ordering::Release); }
         self.changed.notify_all();
+        true
     }
 
     pub fn is_superseded(&self, scope: u64, generation: u64) -> bool {
@@ -1698,6 +1711,34 @@ mod tests {
         waiter.join().unwrap();
         assert!(policy.nodes.lock().unwrap().is_empty());
         assert!(policy.background_paused());
+    }
+
+    #[test]
+    fn a_startup_reposition_fences_the_opening_generation_without_extending_a_user_pause() {
+        let policy = real_test_policy();
+        let opening = policy.for_scope(42);
+        let old = policy.wait_begin(42, 1);
+        let metadata = policy.wait_begin(42, 0);
+        let other = policy.wait_begin(43, 1);
+        opening.note_startup_reposition();
+        let current = policy.wait_begin(42, 1);
+        {
+            let demand = policy.demand.lock().unwrap();
+            assert!(old.check(&demand, false, &|| false).is_err());
+            for waiter in [&metadata, &other, &current] {
+                waiter.check(&demand, false, &|| false).unwrap();
+            }
+        }
+        assert!(!policy.background_paused());
+        set_clock(&policy, 1_000);
+        policy.for_scope(43).note_seek();
+        policy.throttle(7, Some(120));
+        set_clock(&policy, 30_000);
+        opening.note_startup_reposition();
+        assert!(policy.background_paused());
+        set_clock(&policy, 31_000);
+        assert!(!policy.background_paused());
+        assert_eq!(policy.wait_remaining(42, Some(7)), (None, Some(90)));
     }
 
     #[test]
