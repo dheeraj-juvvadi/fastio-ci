@@ -3062,6 +3062,30 @@ impl Shared {
         });
     }
 
+    // The parser alone never advances demand_end. Once a client joins its
+    // large EOF range, avoid extending the grace for another slow half MiB.
+    // This only releases the existing reader to ordinary metadata admission.
+    fn can_overlap_opening_footer(&self, footer: &crate::streaming::Region,
+        remaining: u64, head_seconds_left: f64) -> bool {
+        let total = self.real_end();
+        if remaining < BLOCK / 2 || head_seconds_left <= 0.2
+            || footer.limit.load(Ordering::Acquire) != total
+            || !(2 * BLOCK..=TAIL_PROBE).contains(&total.saturating_sub(footer.start))
+            || footer.demand_end.load(Ordering::Acquire) <= footer.start
+            || !self.read_started.load(Ordering::Acquire) || self.startup.frame_seen()
+            || footer.cancel.cancelled() { return false; }
+        let Some(file) = self.validated_file() else { return false; };
+        let Ok(uri) = file.url.parse::<ureq::http::Uri>() else { return false; };
+        let policy = crate::origin::policy_for(self.scope);
+        // Metadata uses ordinary pacing even on verified media hosts. Leave
+        // a foreground slot and check both request and dial budgets.
+        policy.busy_connections() < CONN_CAP - 1
+            && policy.can_replace_reader(self.scope, crate::origin::key(&uri),
+                crate::origin::file_identity(&file.url))
+            && self.assist_generation(&file.file, self.epoch.load(Ordering::Acquire),
+                AssistKind::Opening).is_ok()
+    }
+
     /// A footer can usually reuse the header's socket. Allow a short grace
     /// period, extending it only if the measured header rate predicts it will
     /// finish within one second of the footer request.
@@ -3072,6 +3096,7 @@ impl Shared {
         let Some(head) = head else { return true; };
         let initial = head.position.load(Ordering::Acquire);
         let began = Instant::now();
+        let mut overlap = None;
         while self.opening_head_gate.try_lock().is_err() {
             if footer.cancel.cancelled() || self.inner.stop.load(Ordering::Acquire) { return false; }
             if self.metadata_covers(footer.start, footer.limit.load(Ordering::Acquire).min(self.real_end())) {
@@ -3082,10 +3107,21 @@ impl Shared {
                 let position = head.position.load(Ordering::Acquire);
                 let gained = position.saturating_sub(initial);
                 let remaining = head.limit.load(Ordering::Acquire).saturating_sub(position);
-                if elapsed >= Duration::from_secs(1) || gained == 0 ||
-                    elapsed.as_secs_f64() * (1.0 + remaining as f64 / gained as f64) > 1.0 { break; }
+                if elapsed >= Duration::from_secs(1) || gained == 0 { break; }
+                let left = elapsed.as_secs_f64() * remaining as f64 / gained as f64;
+                if elapsed.as_secs_f64() + left > 1.0 { break; }
+                // Check shared capacity once, never on every body wakeup.
+                if overlap.is_none() && footer.demand_end.load(Ordering::Acquire) > footer.start {
+                    overlap = Some(self.can_overlap_opening_footer(footer, remaining, left));
+                    if overlap == Some(true) { break; }
+                }
             }
             if !self.wait(Duration::from_millis(10)) { return false; }
+        }
+        if began.elapsed() >= Duration::from_millis(200) {
+            eprintln!("nvp: origin-header-reuse offset={} wait_ms={} head_pos={} demanded={} overlap={}",
+                footer.start, began.elapsed().as_millis(), head.position.load(Ordering::Acquire),
+                footer.demand_end.load(Ordering::Acquire) > footer.start, overlap == Some(true));
         }
         true
     }
@@ -10254,6 +10290,54 @@ mod playback_regressions {
                 }
             });
         }
+    }
+
+    #[test]
+    fn only_a_demanded_large_opening_footer_can_cut_short_extended_socket_reuse() {
+        let total = 107_000_000_000;
+        offline_sized("offline://127.0.0.1/open.mkv", total, 32, |cache| {
+            let s = &cache.shared;
+            crate::origin::install_test_policy(s.scope, crate::origin::real_test_policy());
+            let policy = crate::origin::policy_for(s.scope);
+            let host = crate::origin::key(&s.inner.url_now().parse().unwrap());
+            s.assist_loopback.store(true, Ordering::Release);
+            s.read_started.store(true, Ordering::Release);
+            let head = s.register_stream(0, 2 * BLOCK, true, true).unwrap();
+            let off = total - 2_512_092;
+            let cues = s.register_stream(off, total, true, true).unwrap();
+            // A bursty head has delivered 1.25 MiB in 594 ms. The original
+            // estimate (950 ms total) would still extend the reuse wait.
+            head.position.store(5 * BLOCK / 4, Ordering::Release);
+            let gained = head.position.load(Ordering::Acquire);
+            let left = head.limit.load(Ordering::Acquire) - gained;
+            let eta = 0.594 * left as f64 / gained as f64;
+            assert!(!s.can_overlap_opening_footer(&cues, left, eta));
+            let client = s.stream_at(off, true, PARALLEL_GEN).unwrap();
+            assert!(Arc::ptr_eq(&client, &cues));
+            s.demand_stream(&client, off, 65_536);
+            assert!(s.can_overlap_opening_footer(&cues, left, eta));
+            assert!(!s.can_overlap_opening_footer(&cues, left, 0.1));
+            assert!(!s.can_overlap_opening_footer(&cues, 64 * 1024, eta));
+            let small = Region::new(total - 16_384, total, true);
+            s.demand_stream(&small, small.start, 16_384);
+            assert!(!s.can_overlap_opening_footer(&small, left, eta));
+            s.assist_loopback.store(false, Ordering::Release);
+            assert!(!s.can_overlap_opening_footer(&cues, left, eta));
+            s.assist_loopback.store(true, Ordering::Release);
+            let held: Vec<_> = (0..CONN_CAP - 1).map(|_|
+                policy.acquire_connection(s.scope, host, 1, 1, || false).unwrap()).collect();
+            assert!(!s.can_overlap_opening_footer(&cues, left, eta));
+            drop(held);
+            assert!(s.can_overlap_opening_footer(&cues, left, eta));
+            policy.note_pressure(host);
+            assert!(!s.can_overlap_opening_footer(&cues, left, eta));
+            let _gate = s.opening_head_gate.lock().unwrap();
+            cues.cancel.cancel();
+            assert!(!s.wait_for_header_reuse(&cues));
+            assert_eq!(s.socket_budget.peak(), 0);
+            assert_eq!(s.streams.regions.lock().unwrap().len(), 2);
+            crate::origin::remove_test_policy(s.scope);
+        });
     }
 
     fn resume_index(total: u64) -> SeekIndex {
