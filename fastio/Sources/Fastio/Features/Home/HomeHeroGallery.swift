@@ -17,6 +17,22 @@ import SwiftUI
 // selected one, and ← → / Return / Space work when the track has focus. No
 // timers: nothing advances on its own, and a hidden Home does no work.
 
+extension ControlPreheat {
+    /// Gallery and Discover both navigate to Details with autoPlay enabled.
+    /// Resume bypasses manual source selection, but a fresh Play does not.
+    static func hero(_ item: MediaItem, history: [WatchHistoryEntry], shelf: [WatchHistoryEntry],
+                     enabled: Bool, shuffle: Bool, autoplay: StreamAutoplayMode,
+                     on surface: String, scope: PlaybackSourceAttempt.Scope) -> Self? {
+        guard enabled, !shuffle else { return nil }
+        let control = surface + "/" + HomeHeroEntry.id(for: item)
+        let candidate = home(item, history: history, shelf: shelf, on: control, scope: scope)
+        if autoplay == .manual, case let .playback(intent) = candidate.destination, case .play = intent.action {
+            return details(item, on: control)
+        }
+        return candidate
+    }
+}
+
 struct HomeHeroGallery: View {
     let entries: [HomeHeroEntry]
     var height: CGFloat
@@ -138,6 +154,7 @@ struct HomeHeroGallery: View {
                     accessibilityTitle: "\(label.title) \(item.name)",
                     action: { play(item) }
                 )
+                .preheatTarget(playPreheat(for: item))
                 Droplet(icon: "info.circle", size: 48, accessibilityTitle: "Details for \(item.name)") {
                     onOpenDetails(item)
                 }
@@ -148,6 +165,14 @@ struct HomeHeroGallery: View {
     }
 
     // MARK: Actions
+
+    private func playPreheat(for item: MediaItem) -> ControlPreheat? {
+        let shelf = Settings.shared.home.showContinueWatching ? history.continueWatching : []
+        // Home mounts Gallery only outside the desktop layout that supports shuffle.
+        return ControlPreheat.hero(item, history: history.entries, shelf: shelf, enabled: playPendingItemID == nil,
+            shuffle: false, autoplay: Settings.shared.streamSelection.preheatAutoplayMode,
+            on: "home-gallery", scope: .current)
+    }
 
     private func restoreSelection() {
         let index = selection.index(in: ids) ?? 0

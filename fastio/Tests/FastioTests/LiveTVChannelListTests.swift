@@ -19,6 +19,48 @@ import Testing
         #expect(LiveTVChannelList.visibleSlots(in: .zero, count: 0).isEmpty)
     }
 
+    @Test func firstMountBuildsNoRowsThenPreparesOneRowAlone() async throws {
+        let fixture = Fixture()
+        fixture.resize(height: 132)
+        let view = fixture.view
+        let document = try #require(view.documentView)
+        // Record the actual batch at its first schedule lookup. A later
+        // layout may already have run by the time the test resumes.
+        let firstBatch = DeadlineBox<Range<Int>>()
+        defer { firstBatch.finish(nil); view.clear() }
+        let probe = LiveTVRenderProbe(evaluated: { _ in }, refreshed: { [weak view] in
+            firstBatch.finish(view?.slots)
+        })
+        let key = LiveTVFilters.Request(lineup: fixture.index.id, group: "", query: "", favorites: nil)
+        view.update(LiveTVChannelList(
+            rows: fixture.index.channels(in: ""), guide: fixture.guide, favorites: [], playingID: nil,
+            now: fixture.now, column: 248, timeline: 672, window: LiveTVGuideWindow(start: fixture.start),
+            hasGuide: true, probe: probe, rowLimit: .max, resetKey: key, play: { _ in }, toggleFavorite: { _ in }
+        ))
+        #expect(document.frame.height == CGFloat(fixture.index.channels.count) * 44)
+        #expect(view.slots.isEmpty)
+        #expect(document.subviews.isEmpty)
+        let slots = await bounded { await firstBatch.wait() ?? (0..<0) }
+        #expect(slots == 0..<1)
+        #expect(fixture.action("Play Channel 0") != nil)
+    }
+
+    @Test func moveBeforeFirstBatchBuildsAndSelectsTheTargetRow() throws {
+        let fixture = Fixture()
+        fixture.resize(height: 132)
+        let view = fixture.view
+        defer { view.clear() }
+        fixture.update()
+        #expect(view.slots.isEmpty)
+        #expect(fixture.refreshes == 0)
+        view.move(to: 5)
+        #expect(view.selectedSlot == 5)
+        #expect(view.slots.contains(5))
+        #expect(fixture.action("Play Channel 5") != nil)
+        try fixture.key(36, text: "\r")
+        #expect(fixture.played == ["5"])
+    }
+
     @Test func stageChangesAndScrollingDoNotRefreshUntouchedRows() throws {
         let fixture = Fixture(count: 30_000)
         let view = fixture.view

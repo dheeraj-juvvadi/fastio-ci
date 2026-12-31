@@ -282,6 +282,7 @@ struct IPTVGuideFreshness {
     private var archive: LiveTVArchive?
     // A small archive can serve subsequent departures without re-encoding
     // 30,000 channels. It belongs to one exact index and guide revision.
+    private static let reusableArchiveLimit = 2 * 1024 * 1024
     private var reusableArchive: LiveTVArchive?
     var selected: IPTVSource? { document.sources.first { $0.id == document.selected } }
     var favoriteIDs: Set<String> { document.selected.flatMap { document.favorites[$0] } ?? [] }
@@ -428,10 +429,13 @@ struct IPTVGuideFreshness {
         }
     }
 
-    /// A quick return cancels the grace period without compressing anything.
-    /// Only drop the interactive index after a successful archive.
+    typealias ArchivePacker = @Sendable (IPTVChannelIndex, IPTVGuide) async throws -> LiveTVArchive
+
+    /// Pack during the grace period. The live index remains authoritative
+    /// until both the archive is ready and the return window has elapsed.
     @discardableResult
     func retireLargeLineup(after delay: Duration? = nil,
+                           pack: @escaping ArchivePacker = { try LiveTVArchive.pack(index: $0, guide: $1) },
                            releaseRows: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
         // An unavailable guide must not pin the entire lineup in memory.
         // Its retry state survives packing and is checked on restoration.
@@ -442,32 +446,31 @@ struct IPTVGuideFreshness {
         let identity = channelIndex.id
         packing = Task(priority: .utility) { [weak self] in
             defer { if !Task.isCancelled { self?.packing = nil } }
+            guard self?.valid(run) == true, self?.loaded == source, self?.channelIndex.id == identity,
+                  let result = await self?.archiveForDeparture(using: pack), self?.valid(run) == true else { return }
+            if result.byteCount <= Self.reusableArchiveLimit { self?.reusableArchive = result }
             if ContinuousClock.now < deadline {
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             }
-            guard self?.valid(run) == true, self?.loaded == source, self?.channelIndex.id == identity,
-                  let result = await self?.archiveForDeparture(),
-                  let self, self.valid(run), self.loaded == source, self.channelIndex.id == identity,
+            guard let self, self.valid(run), self.loaded == source, self.channelIndex.id == identity,
                   !self.loading, !self.guideLoading else { return }
             self.archive = result
             self.reusableArchive = nil
             releaseRows()
             self.channelIndex = .empty
             if !self.guide.schedules.isEmpty { self.guide = .init() }
+            // The index and guide release their buffers on the utility queue.
+            // A process-wide allocator sweep cannot be cancelled on return.
             await IPTVRetirement.drain()
-            guard self.valid(run), self.archive != nil else { return }
-            await Task.detached(priority: .utility) {
-                _ = malloc_zone_pressure_relief(nil, 0)
-            }.value
         }
         return packing
     }
 
-    private func archiveForDeparture() async -> LiveTVArchive? {
+    private func archiveForDeparture(using pack: @escaping ArchivePacker) async -> LiveTVArchive? {
         if let reusableArchive { return reusableArchive }
         guard !Task.isCancelled, !loading, !guideLoading else { return nil }
         let job = Task.detached(priority: .utility) { [index = channelIndex, guide] in
-            try LiveTVArchive.pack(index: index, guide: guide)
+            try await pack(index, guide)
         }
         return await withTaskCancellationHandler { try? await job.value } onCancel: { job.cancel() }
     }
@@ -488,7 +491,7 @@ struct IPTVGuideFreshness {
         guard valid(run), document.selected == source, loaded == source else { return false }
         archive = nil
         if let result {
-            if value.byteCount <= 2 * 1024 * 1024 { reusableArchive = value }
+            if value.byteCount <= Self.reusableArchiveLimit { reusableArchive = value }
             channelIndex = result.index
             if !result.guide.schedules.isEmpty { guide = result.guide }
         } else {
@@ -581,6 +584,8 @@ struct IPTVGuideFreshness {
 
     private func discardExpiredGuide(at now: Date) {
         guard guideFreshness.expired(at: now) else { return }
+        // An in-flight conversion may still contain the expired schedules.
+        cancelPacking()
         reusableArchive = nil
         guide = IPTVGuide()
         guideReady = false

@@ -101,6 +101,7 @@ final class PlaybackWarmSlot {
         let task: Task<Void, Never>
         let completion: Completion?
         var admitted = false
+        var afterDiscard: (@MainActor @Sendable () -> Void)?
     }
     private var request: Request?
     private let send: @MainActor @Sendable (PlaybackWarmTarget, UUID) async -> Outcome
@@ -169,7 +170,18 @@ final class PlaybackWarmSlot {
         old.task.cancel()
         if !old.admitted { old.completion?(.skipped(.cancelled)) }
         if let handoff, old.target.matches(handoff) { return }
-        Task { [discard] in await discard(old.target.key, old.owner) }
+        Task { [discard] in
+            await discard(old.target.key, old.owner)
+            old.afterDiscard?()
+        }
+    }
+
+    var activeKey: String? { request?.target.key }
+
+    /// Only a real discard frees a daemon title. A click hands the request
+    /// to open and must not trigger a competing Home prefetch.
+    func afterDiscard(_ action: @escaping @MainActor @Sendable () -> Void) {
+        request?.afterDiscard = action
     }
 
     func handOff() {
@@ -191,6 +203,17 @@ final class PlaybackWarmSlot {
         request?.admitted == true && request?.target.sameRequest(as: target) == true
     }
 
+    /// A title owns its exact history key or a canonical episode key. IDs
+    /// themselves can contain colons, so a string prefix alone isn't enough.
+    func holdsTitle(_ item: MediaItem, scope: PlaybackSourceAttempt.Scope) -> Bool {
+        guard let target = request?.target, target.scope == scope,
+              let key = target.playbackKey, !item.id.isEmpty else { return false }
+        if key == item.id { return true }
+        guard item.type == .series || item.type == .tv else { return false }
+        let (season, episode) = Video.parseID(key)
+        return key == WatchHistory.key(itemID: item.id, season: season, episode: episode)
+    }
+
     func keepOnly(_ playbackKey: String) {
         if request?.target.playbackKey != playbackKey { cancel() }
     }
@@ -200,7 +223,7 @@ final class PlaybackWarmSlot {
 /// link and offset for ten minutes. Attempts still have a three/minute cap.
 /// Hash-only autoplay uses the existing opt-in and speculative provider budget.
 @MainActor
-final class PlaybackWarmer {
+final class PlaybackWarmer: ObservableObject {
     static let shared = PlaybackWarmer()
 
     struct Metrics {
@@ -213,28 +236,49 @@ final class PlaybackWarmer {
     private var admittedAt: Date?
     private var recent: [Date] = []
     private var dwell: Task<Void, Never>?
-    private var details: (id: String, name: String, type: MediaType, scope: PlaybackSourceAttempt.Scope)?
+    @Published private var details: (item: MediaItem, scope: PlaybackSourceAttempt.Scope)?
+    /// The header, scroll bar and episode cards have no title argument.
+    var activeDetailsItem: MediaItem? {
+        guard let details, details.scope == .current else { return nil }
+        return details.item
+    }
     private let slot: PlaybackWarmSlot
+    private let home: ContinueWatchingPrefetcher
     private let now: @MainActor () -> Date
     private var hover: (key: String, id: UUID)?
 
-    init(slot: PlaybackWarmSlot? = nil, now: @escaping @MainActor () -> Date = { Date() }) {
-        self.slot = slot ?? PlaybackWarmSlot()
+    convenience init(slot: PlaybackWarmSlot? = nil, now: @escaping @MainActor () -> Date = { Date() }) {
+        self.init(slot: slot ?? PlaybackWarmSlot(), home: .shared, now: now)
+    }
+
+    init(slot: PlaybackWarmSlot, home: ContinueWatchingPrefetcher,
+         now: @escaping @MainActor () -> Date = { Date() }) {
+        self.slot = slot
+        self.home = home
         self.now = now
     }
 
     func detailsOpened(_ item: MediaItem) {
         let scope = PlaybackSourceAttempt.Scope.current
-        guard details?.id != item.id || details?.type != item.type || details?.scope != scope else { return }
-        detailsClosed()
-        ContinueWatchingPrefetcher.shared.cancel()
-        details = (item.id, item.name, item.type, scope)
+        guard details?.item.id != item.id || details?.item.type != item.type || details?.scope != scope else { return }
+        let retained = !PlayerBridge.shared.isRunning && slot.holdsTitle(item, scope: scope)
+        if retained {
+            // Keep the same owner, including a send still awaiting admission.
+            // A handoff would detach it before Play can verify the actual file.
+            cancelIntent()
+            Task { await SpeculativeResolver.shared.cancelPending() }
+        } else {
+            detailsClosed()
+        }
+        home.cancel()
+        details = (item, scope)
+        guard !retained else { return }
         dwell = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
             guard !Task.isCancelled, !PlayerBridge.shared.isRunning,
                   PlaybackSourceAttempt.Scope.current == scope,
                   let (stream, source) = await ResumePlaybackCoordinator.cachedSource(for: item),
-                  !Task.isCancelled, self?.details?.id == item.id, self?.details?.scope == scope else { return }
+                  !Task.isCancelled, self?.details?.item.id == item.id, self?.details?.scope == scope else { return }
             self?.dwell = nil
             self?.warm(stream: stream, source: source, itemID: item.id,
                        mediaType: item.type, season: source.season, episode: source.episode)
@@ -242,7 +286,7 @@ final class PlaybackWarmer {
     }
 
     func detailsClosed() {
-        details = nil
+        if details != nil { details = nil }
         let player = PlayerBridge.shared
         if player.isRunning, let playing = player.nowPlaying {
             // A hash click closes the picker before its asynchronous lookup
@@ -254,17 +298,19 @@ final class PlaybackWarmer {
         Task { await SpeculativeResolver.shared.cancelPending() }
     }
 
-    func stopBrowsing(keeping handoff: PlaybackWarmTarget? = nil) {
+    private func cancelIntent() {
         dwell?.cancel()
         dwell = nil
         hover = nil
+    }
+
+    func stopBrowsing(keeping handoff: PlaybackWarmTarget? = nil) {
+        cancelIntent()
         slot.cancel(keeping: handoff)
     }
 
     func selecting(_ key: String) {
-        dwell?.cancel()
-        dwell = nil
-        hover = nil
+        cancelIntent()
         slot.keepOnly(key)
     }
 
@@ -273,7 +319,7 @@ final class PlaybackWarmer {
     func beginHover(key: String, playbackKey: String?, season: Int?, episode: Int?, account: String?) -> UUID? {
         guard let details, !PlayerBridge.shared.isRunning, details.scope == .current,
               account == details.scope.resolverAccount,
-              playbackKey == WatchHistory.key(itemID: details.id, season: season, episode: episode) else { return nil }
+              playbackKey == WatchHistory.key(itemID: details.item.id, season: season, episode: episode) else { return nil }
         if let hover, hover.key == key { return hover.id }
         stopBrowsing()
         let id = UUID()
@@ -287,11 +333,11 @@ final class PlaybackWarmer {
                        keys: ResolvedPlaybackFile.KeySpace = DebridLinkCache.shared.byteKeys) {
         guard hover?.id == id, let details, details.scope == .current,
               !PlayerBridge.shared.isRunning, Settings.shared.debrid.instantPlaybackLimit > 0 else { return }
-        let at = PlayerBridge.shared.resumeSeconds(itemID: details.id, season: season, episode: episode,
+        let at = PlayerBridge.shared.resumeSeconds(itemID: details.item.id, season: season, episode: episode,
             startFromBeginning: startFromBeginning, resumeOverride: !startFromBeginning)
         guard let target = PlaybackWarmTarget.resolved(kind: .details, scope: details.scope, entry: entry,
                   hash: hash, fileIdx: fileIdx, season: season, episode: episode, sizeBytes: sizeBytes,
-                  playbackKey: WatchHistory.key(itemID: details.id, season: season, episode: episode),
+                  playbackKey: WatchHistory.key(itemID: details.item.id, season: season, episode: episode),
                   at: at, durationSeconds: durationSeconds, keys: keys)
         else { return }
         submit(target)
@@ -305,7 +351,7 @@ final class PlaybackWarmer {
         guard !PlayerBridge.shared.isRunning else { return }
         if stream.url == nil, stream.availability.canStartAutomatically,
            let selection = stream.debridSelection(season: season, episode: episode),
-           let details, details.id == itemID, details.scope == .current,
+           let details, details.item.id == itemID, details.scope == .current,
            Settings.shared.debrid.instantPlaybackLimit > 0, !Settings.shared.playback.externalPlayerEnabled,
            !(Settings.shared.playback.torrent.enabled && TorrentSource.identity(stream) != nil),
            !RejectedPlaybackSources.shared.excludes(stream, scope: details.scope),
@@ -315,7 +361,7 @@ final class PlaybackWarmer {
             let key = WatchHistory.key(itemID: itemID, season: season, episode: episode)
             dwell = Task {
                 guard !Task.isCancelled, details.scope == .current else { return }
-                await SpeculativeResolver.shared.prepare(selection: selection, title: details.name, playbackKey: key,
+                await SpeculativeResolver.shared.prepare(selection: selection, title: details.item.name, playbackKey: key,
                     budgetKey: key, startFromBeginning: startFromBeginning, durationSeconds: source?.durationSeconds,
                     provider: provider)
             }
@@ -356,6 +402,7 @@ final class PlaybackWarmer {
             case .admitted:
                 self.metrics.admitted += 1
                 self.admittedAt = self.now()
+                if self.details == nil { self.home.notifyExternalWarm(target, in: self.slot) }
             case .skipped(let reason): self.metrics.skipped[reason, default: 0] += 1
             case .rejected(let reason): self.metrics.rejected[reason, default: 0] += 1
             }

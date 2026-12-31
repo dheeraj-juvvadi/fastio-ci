@@ -4,12 +4,17 @@ import os
 
 // MARK: - Streams loader
 //
-// Mirrors StreamsRepository/StreamFetchSupport: every enabled addon that serves
-// the `stream` resource for this type/id is queried concurrently, results are
-// merged, and an empty state is distinguished from a fetch failure.
+// Discover sources concurrently and distinguish empty results from failures.
+// Health only affects dispatch. The user's addon order still breaks score ties.
 
 @MainActor
 final class StreamsLoader: ObservableObject {
+    private let health: AddonHealthTracker
+
+    init(health: AddonHealthTracker = .shared) {
+        self.health = health
+    }
+
     @Published private(set) var streams: [ScoredStream] = [] { didSet { streamsVersion &+= 1 } }
     @Published private(set) var isLoading = false
     private(set) var streamsVersion = 0
@@ -100,7 +105,7 @@ final class StreamsLoader: ObservableObject {
         // Leaving and returning at once: the old request still holds this key
         // and is about to clear it, so nobody would ask again.
         if running?.cancelled == true { cancelPending() }
-        guard loadedKey != Self.key(item: item, video: video, settings: settings) else { return }
+        guard forceRefresh || loadedKey != Self.key(item: item, video: video, settings: settings) else { return }
         let token = LoadToken()
         running = token
         await withTaskCancellationHandler {
@@ -113,7 +118,7 @@ final class StreamsLoader: ObservableObject {
         let type = item.type.rawValue
         let requestID = video?.id ?? item.id
         let key = Self.key(item: item, video: video, settings: settings)
-        guard loadedKey != key else { return }
+        guard forceRefresh || loadedKey != key else { return }
         loadedKey = key
         if settledTarget != nil { settledTarget = nil }
         let requestGeneration = UUID()
@@ -183,18 +188,30 @@ final class StreamsLoader: ObservableObject {
             return
         }
 
+        let health = self.health
+        let plan = Self.discoveryPlan(candidates, health: health, forceRefresh: forceRefresh)
+        if !plan.skipped.isEmpty {
+            addonOutcomes = plan.skipped
+            failedAddons = plan.skipped.map(\.name)
+            completedAddons = plan.skipped.count
+        }
         var collected: [ScoredStream] = []
-        var failed = false
+        var failed = !plan.skipped.isEmpty
 
-        // Plugins start alongside the addon fan-out: each plugin has its own
-        // 12 s cap and its hits are published the moment that plugin lands, so
-        // a slow scraper no longer holds the sheet open.
+        // Plugins run alongside the HTTP requests. Autoplay can stop waiting
+        // on the first eligible plugin hit, even if another plugin stalls.
+        let pluginReady = autoplayOnly && hasPlugins
+            ? AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1)) : nil
         let pluginTask: Task<[String], Never>? = hasPlugins ? Task { [weak self] in
-            await PluginStreamSources.load(item: item, video: video, allowedRepositories: allowedPlugins) { [weak self] pluginStreams in
+            defer { pluginReady?.continuation.finish() }
+            return await PluginStreamSources.load(item: item, video: video, allowedRepositories: allowedPlugins) { [weak self] pluginStreams in
                 guard let self, self.generation == requestGeneration, settings.activeProfileID == key.profile,
                       !Task.isCancelled else { return }
                 collected.append(contentsOf: pluginStreams)
                 self.publish(collected)
+                if let pluginReady, pluginStreams.contains(where: { $0.canRecommendForPlayback && selection.includes($0) }) {
+                    pluginReady.continuation.yield(())
+                }
             } onPluginFinished: { [weak self] in
                 guard let self, self.generation == requestGeneration, settings.activeProfileID == key.profile,
                       !Task.isCancelled, self.pendingPlugins > 0 else { return }
@@ -207,8 +224,11 @@ final class StreamsLoader: ObservableObject {
         if hasServers {
             servers = { await MediaServerStreamSources.load(item: item, video: video) }
         } else { servers = nil }
-        await Self.discover(addons: candidates, servers: servers, fetchAddon: { addon in
-            await Self.fetch(addon, type: type, id: requestID, forceRefresh: forceRefresh)
+        let playable = await Self.discover(addons: plan.ordered, servers: servers, autoplayOnly: autoplayOnly,
+                                           selection: selection, pluginReady: pluginReady?.stream, onWaitingForPlugins: {
+            if generation == requestGeneration { isLoading = false }
+        }, fetchAddon: { addon in
+            await Self.fetch(addon, type: type, id: requestID, forceRefresh: forceRefresh, health: health)
         }) { batch in
             guard generation == requestGeneration, settings.activeProfileID == key.profile,
                   !Task.isCancelled else { return false }
@@ -227,12 +247,7 @@ final class StreamsLoader: ObservableObject {
                     failed = true
                     failedAddons.append(result.name)
                 }
-                let addonIndex = candidates.firstIndex { $0.id == result.addonID } ?? 0
-                collected.append(contentsOf: result.streams.enumerated().map { index, stream in
-                    ScoredStream(stream: stream, addonName: result.name, addonLogo: result.logo,
-                                 addonBase: result.addonBase, addonID: result.addonID,
-                                 sourceOrder: addonIndex * 100_000 + index)
-                })
+                collected.append(contentsOf: result.scoredStreams(originalIndexByID: plan.originalIndexByID))
             }
             publish(collected)
             return true
@@ -242,8 +257,11 @@ final class StreamsLoader: ObservableObject {
 
         // Addons (and media servers) are done: stop the main spinner and let
         // plugins trickle in behind a small "still loading" row.
-        isLoading = false
-        if let pluginTask {
+        if isLoading { isLoading = false }
+        if autoplayOnly && playable {
+            pluginTask?.cancel()
+            if pendingPlugins != 0 { pendingPlugins = 0 }
+        } else if let pluginTask {
             let pluginFailures = await withTaskCancellationHandler { await pluginTask.value } onCancel: { pluginTask.cancel() }
             guard generation == requestGeneration, settings.activeProfileID == key.profile, !Task.isCancelled else { return }
             if !pluginFailures.isEmpty { failedAddons += pluginFailures }
@@ -271,7 +289,11 @@ final class StreamsLoader: ObservableObject {
             EpisodeAutomation.observe(target: key, rows: streams, verified: proof.verified, settings: settings)
         }
         if isLoading { isLoading = false }
-        if failed { errorMessage = "Some addons could not be reached." }
+        if failed {
+            let allFailed = !candidates.isEmpty && addonOutcomes.count == candidates.count
+                && addonOutcomes.allSatisfy { $0.count == nil }
+            errorMessage = allFailed ? "No addons could be reached." : "Some addons could not be reached."
+        }
         if streams.isEmpty {
             emptyMessage = failed ? "Could not reach: \(failedAddons.joined(separator: ", ")). Check your connection."
                 : "No streams found for this title."
@@ -281,40 +303,113 @@ final class StreamsLoader: ObservableObject {
     // HTTP only. PluginStreamSources separately limits WebKit to two runs.
     private static let maxConcurrent = 8
 
+    static func discoveryPlan(_ candidates: [InstalledAddon], health: AddonHealthTracker, forceRefresh: Bool)
+        -> (ordered: [InstalledAddon], skipped: [AddonOutcome], originalIndexByID: [UUID: Int]) {
+        if forceRefresh { health.clearCooldowns(for: candidates.map(\.id)) }
+        let now = health.now()
+        var originalIndexByID: [UUID: Int] = [:]
+        var ready: [InstalledAddon] = []
+        var skipped: [AddonOutcome] = []
+        for (index, addon) in candidates.enumerated() {
+            if originalIndexByID[addon.id] == nil { originalIndexByID[addon.id] = index }
+            if forceRefresh || health.snapshot(for: addon.id).canRequest(at: now) {
+                ready.append(addon)
+            } else {
+                skipped.append(AddonOutcome(id: addon.id, name: addon.name, count: nil))
+            }
+        }
+        return (health.prioritize(ready, now: now), skipped, originalIndexByID)
+    }
+
     typealias ServerLookup = @MainActor @Sendable () async -> (streams: [ScoredStream], failures: [String])
     enum DiscoveryBatch: Sendable {
         case addon(FetchResult)
         case servers([ScoredStream], [String])
+
+        func hasPlayableSource(for selection: StreamSelectionSettings) -> Bool {
+            switch self {
+            case .servers(let rows, _):
+                return rows.contains { $0.canRecommendForPlayback && selection.includes($0) }
+            case .addon(let result):
+                return result.streams.indices.contains { index in
+                    let row = result.scoredStream(at: index, addonIndex: 0)
+                    return row.canRecommendForPlayback && selection.includes(row)
+                }
+            }
+        }
+    }
+
+    private enum DiscoveryEvent: Sendable {
+        case batch(DiscoveryBatch)
+        case pluginsReady(playable: Bool)
+        case graceElapsed
     }
 
     /// The server lookup runs beside all eight addon slots. Only an addon
-    /// completion frees an addon slot. Both task types inherit cancellation
-    /// and publish through the same generation check on the main actor.
+    /// completion frees an addon slot. Autoplay returns true once an eligible
+    /// result has arrived, allowing the caller to stop waiting for plugins.
+    @discardableResult
     static func discover(addons: [InstalledAddon], servers: ServerLookup?,
+                         autoplayOnly: Bool = false, selection: StreamSelectionSettings = .init(),
+                         autoplaySoftGrace: Duration = .milliseconds(800), pluginReady: AsyncStream<Void>? = nil,
+                         onWaitingForPlugins: @MainActor () -> Void = {},
                          fetchAddon: @escaping @Sendable (InstalledAddon) async -> FetchResult,
-                         receive: @MainActor (DiscoveryBatch) -> Bool) async {
-        guard !Task.isCancelled else { return }
-        await withTaskGroup(of: DiscoveryBatch.self) { group in
+                         receive: @MainActor (DiscoveryBatch) -> Bool) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        return await withTaskGroup(of: DiscoveryEvent.self) { group in
+            defer { group.cancelAll() }
+            var remaining = addons.count + (servers == nil ? 0 : 1)
+            var waitingForPlugin = autoplayOnly && pluginReady != nil
+            var playable = false
             var iterator = addons.makeIterator()
             for _ in 0..<maxConcurrent {
                 guard let addon = iterator.next() else { break }
-                group.addTask { .addon(await fetchAddon(addon)) }
+                group.addTask { .batch(.addon(await fetchAddon(addon))) }
             }
             if let servers {
                 group.addTask {
                     let result = await servers()
-                    return .servers(result.streams, result.failures)
+                    return .batch(.servers(result.streams, result.failures))
                 }
             }
-            for await batch in group {
-                guard !Task.isCancelled, receive(batch) else {
-                    group.cancelAll()
-                    break
-                }
-                if case .addon = batch, let addon = iterator.next() {
-                    group.addTask { .addon(await fetchAddon(addon)) }
+            if autoplayOnly, let pluginReady {
+                group.addTask {
+                    for await _ in pluginReady { return .pluginsReady(playable: true) }
+                    return .pluginsReady(playable: false)
                 }
             }
+            while remaining > 0 || (waitingForPlugin && !playable) {
+                if remaining == 0 { onWaitingForPlugins() }
+                guard let event = await group.next(), !Task.isCancelled else { return false }
+                let firstHit: Bool
+                switch event {
+                case .batch(let batch):
+                    guard receive(batch) else { return false }
+                    remaining -= 1
+                    if case .addon = batch, let addon = iterator.next() {
+                        group.addTask { .batch(.addon(await fetchAddon(addon))) }
+                    }
+                    firstHit = autoplayOnly && !playable && batch.hasPlayableSource(for: selection)
+                case .pluginsReady(let hit):
+                    waitingForPlugin = false
+                    firstHit = !playable && hit
+                case .graceElapsed:
+                    return true
+                }
+                if firstHit {
+                    playable = true
+                    // Race the deadline even if none of the remaining addons
+                    // ever publishes again. Later hits never restart the timer.
+                    if remaining > 0 {
+                        let deadline = ContinuousClock.now.advanced(by: autoplaySoftGrace)
+                        group.addTask {
+                            try? await Task.sleep(until: deadline, clock: .continuous)
+                            return .graceElapsed
+                        }
+                    }
+                }
+            }
+            return playable
         }
     }
 
@@ -375,19 +470,25 @@ final class StreamsLoader: ObservableObject {
         _ addon: InstalledAddon,
         type: String,
         id: String,
-        forceRefresh: Bool
+        forceRefresh: Bool,
+        health: AddonHealthTracker
     ) async -> FetchResult {
         let name = addon.name
         let logo = addon.manifest?.logo
-        guard let client = AddonClient(urlString: addon.manifestURL) else {
+        guard !Task.isCancelled, let client = AddonClient(urlString: addon.manifestURL),
+              let request = health.beginRequest(for: addon.id, forceRefresh: forceRefresh) else {
             return FetchResult(addonID: addon.id, name: name, logo: logo, addonBase: nil, streams: [], failed: true)
         }
         let base = client.baseURL.absoluteString
         if forceRefresh, let host = client.baseURL.host { await RateLimiter.shared.allowManualRetry(host: host) }
+        let start = ContinuousClock.now
         do {
             let response = try await client.streams(type: type, id: id, forceRefresh: forceRefresh)
+            let elapsedMS = (ContinuousClock.now - start) / Duration.milliseconds(1)
+            health.record(.success(latencyMS: elapsedMS), for: request)
             return FetchResult(addonID: addon.id, name: name, logo: logo, addonBase: base, streams: response.streams ?? [], failed: false)
         } catch {
+            health.record(.failure(error), for: request)
             return FetchResult(addonID: addon.id, name: name, logo: logo, addonBase: base, streams: [], failed: true)
         }
     }
@@ -420,5 +521,15 @@ final class StreamsLoader: ObservableObject {
         let addonBase: String?
         let streams: [Stream]
         let failed: Bool
+
+        fileprivate func scoredStream(at index: Int, addonIndex: Int) -> ScoredStream {
+            ScoredStream(stream: streams[index], addonName: name, addonLogo: logo,
+                         addonBase: addonBase, addonID: addonID, sourceOrder: addonIndex * 100_000 + index)
+        }
+
+        func scoredStreams(originalIndexByID: [UUID: Int]) -> [ScoredStream] {
+            let addonIndex = originalIndexByID[addonID] ?? 0
+            return streams.indices.map { scoredStream(at: $0, addonIndex: addonIndex) }
+        }
     }
 }

@@ -1,6 +1,24 @@
 import AppKit
 import SwiftUI
 
+extension StreamSelectionSettings {
+    /// An invalid match rule leaves the picker waiting for manual selection.
+    var preheatAutoplayMode: StreamAutoplayMode {
+        autoplayMode == .regexMatch && !regexIsValid ? .manual : autoplayMode
+    }
+}
+
+extension ControlPreheat {
+    static func splitButton(_ item: MediaItem?, resumes: Bool, enabled: Bool, shuffle: Bool,
+                            autoplay: StreamAutoplayMode, bar: Bool, scope: PlaybackSourceAttempt.Scope) -> Self? {
+        // Primary Play resumes directly. Otherwise it opens the source list,
+        // which only starts playback automatically outside manual mode.
+        guard let item, enabled, !shuffle, resumes || autoplay != .manual else { return nil }
+        let control = (bar ? "details-bar/" : "details-split/") + HomeHeroEntry.id(for: item)
+        return title(item, resumes: resumes, on: control, scope: scope)
+    }
+}
+
 struct DetailSplitButton: View, Equatable {
     let title: String
     let timestamp: String?
@@ -26,6 +44,9 @@ struct DetailSplitButton: View, Equatable {
 
     @Environment(\.detailFocus) private var pageFocus
     @Environment(\.detailBar) private var bar
+    @Environment(\.detailRestoring) private var restoring
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @ObservedObject private var warmer = PlaybackWarmer.shared
     @FocusState private var localFocus: DetailFocus?
     private var focus: FocusState<DetailFocus?>.Binding { pageFocus ?? $localFocus }
     private var playControl: DetailFocus { bar ? .barPlay : .play }
@@ -53,6 +74,13 @@ struct DetailSplitButton: View, Equatable {
     private var enabled: Bool { source.canPlay(hasTarget: hasTarget, isStarting: isStarting) }
     private var showsFormatRow: Bool { source.isChecking || !source.marks.isEmpty }
 
+    private var playPreheat: ControlPreheat? {
+        guard let item = warmer.activeDetailsItem else { return nil }
+        let shuffle = desktopScale != nil && Settings.shared.metaScreen.shuffle(for: item.id, type: item.type).enabled
+        return ControlPreheat.splitButton(item, resumes: timestamp != nil, enabled: enabled && !restoring,
+            shuffle: shuffle, autoplay: Settings.shared.streamSelection.preheatAutoplayMode, bar: bar, scope: .current)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             Button(action: onPlay) { primaryLabel }
@@ -62,6 +90,7 @@ struct DetailSplitButton: View, Equatable {
                 .keyboardShortcut(acceptsReturn && focused != .sources ? KeyboardShortcut(.return, modifiers: []) : nil)
                 .accessibilityLabel(title)
                 .accessibilityValue(playbackDetails)
+                .preheatTarget(playPreheat)
                 .disabled(!enabled)
 
             Button(action: onSources) {

@@ -57,6 +57,24 @@ struct EpisodeStillPlaceholder: View {
     }
 }
 
+extension ControlPreheat {
+    static func episodeCard(_ video: Video, showID: String, progress: Double, watched: Bool,
+                            autoplay: StreamAutoplayMode, history: [WatchHistoryEntry],
+                            scope: PlaybackSourceAttempt.Scope) -> Self? {
+        // An ordinary card opens the picker in manual mode. For autoplay,
+        // cachedSource still verifies the remembered file and its fresh link.
+        // Stop at this show's first episode, even when it's already finished.
+        // Addons can reuse video identifiers across different series.
+        guard autoplay != .manual, progress.isFinite, progress > 0, !watched,
+              let saved = history.prefix(recentRows).first(where: {
+                  $0.itemID == showID && $0.isEpisode && ($0.mediaType == "series" || $0.mediaType == "tv")
+              }), !saved.isEffectivelyCompleted, saved.positionSeconds > 0,
+              saved.season == video.season, saved.episode == video.episode,
+              (saved.sourceVideoID ?? saved.id) == video.id else { return nil }
+        return .resume(saved.mediaItem, on: "episode-card/" + saved.id, scope: scope)
+    }
+}
+
 struct EpisodeCard: View {
     let video: Video
     let fallbackImage: String?
@@ -76,11 +94,21 @@ struct EpisodeCard: View {
     var seasonWatched = false
     var ratings: NuvioEpisodeRatings = .hide
     @Environment(\.nuvioDesktopScale) private var desktopScale
+    @Environment(\.detailRestoring) private var restoring
+    @ObservedObject private var warmer = PlaybackWarmer.shared
     @State private var hovering = false
     @State private var visible = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var imageURL: String? { video.thumbnail ?? fallbackImage }
+
+    private var playPreheat: ControlPreheat? {
+        guard !restoring, !isWatched, progress > 0, let item = warmer.activeDetailsItem,
+              item.type == .series || item.type == .tv else { return nil }
+        return ControlPreheat.episodeCard(video, showID: item.id, progress: progress, watched: isWatched,
+            autoplay: Settings.shared.streamSelection.preheatAutoplayMode,
+            history: WatchHistory.shared.entries, scope: .current)
+    }
 
     private var accessibleTitle: String {
         let code = DetailFormatting.episodeCode(season: video.season, episode: video.episode)
@@ -100,6 +128,7 @@ struct EpisodeCard: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .preheatTarget(playPreheat)
         .onHomeHover { if hovering != $0 { hovering = $0 } }
         .onScrollVisibilityChange(threshold: 0.1) { if visible != $0 { visible = $0 } }
     }

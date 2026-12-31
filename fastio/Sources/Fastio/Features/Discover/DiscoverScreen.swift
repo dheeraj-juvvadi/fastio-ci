@@ -260,8 +260,8 @@ struct DiscoverScreen: View {
     private var discoverBrowse: some View {
         VStack(alignment: .leading, spacing: 18) {
             if initialType != nil, let lead = discover.items.first(where: { $0.background != nil }) {
-                DiscoverLead(item: lead, width: width - padding - trailingPadding, onOpen: { open(lead) },
-                             onPlay: { playItem = lead })
+                DiscoverLead(item: lead, width: width - padding - trailingPadding, playPending: playItem != nil,
+                             onOpen: { open(lead) }, onPlay: { playItem = lead })
                     .padding(.horizontal, padding)
                     .id(lead.id)
                     .transition(.opacity)
@@ -452,11 +452,21 @@ extension DiscoverScreen {
 private struct DiscoverLead: View {
     let item: MediaItem
     let width: CGFloat
+    let playPending: Bool
     let onOpen: () -> Void
     let onPlay: () -> Void
+    @Environment(\.nuvioDesktopScale) private var desktopScale
+    @ObservedObject private var history = WatchHistory.shared
     @State private var hovering = false
 
     private var height: CGFloat { min(340, max(220, width * 0.27)) }
+
+    private var playPreheat: ControlPreheat? {
+        let shuffle = desktopScale != nil && Settings.shared.metaScreen.shuffle(for: item.id, type: item.type).enabled
+        // Home withdraws both prefetched rows when Discover becomes active.
+        return ControlPreheat.hero(item, history: history.entries, shelf: [], enabled: !playPending, shuffle: shuffle,
+            autoplay: Settings.shared.streamSelection.preheatAutoplayMode, on: "discover-hero", scope: .current)
+    }
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -472,6 +482,7 @@ private struct DiscoverLead: View {
                 HeroFacts(item: item)
                 HStack(spacing: 10) {
                     PlayCapsule(title: "Play", accessibilityTitle: "Play \(item.name)", action: onPlay)
+                        .preheatTarget(playPreheat)
                     PillButton(title: "Details", icon: "info.circle", height: 48, action: onOpen)
                 }
             }

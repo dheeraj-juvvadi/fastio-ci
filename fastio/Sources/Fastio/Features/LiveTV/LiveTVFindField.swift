@@ -3,45 +3,7 @@ import SwiftUI
 
 /// Let AppKit own normal editing, completion, responder-chain shortcuts and
 /// selection. A guide refresh must not replace the editor's working string.
-struct LiveTVFindField: NSViewRepresentable {
-    enum Phase { case slot, prepare, mounted }
-    @Binding var query: String
-    var phase: Phase = .mounted
-
-    func makeNSView(context: Context) -> Host { Host(frame: .zero) }
-    func updateNSView(_ host: Host, context: Context) { host.update($query, phase: phase) }
-    static func dismantleNSView(_ host: Host, coordinator: ()) { host.disconnect() }
-
-    // Keep the search slot independent of the placeholder, the current
-    // query and the field editor's changing intrinsic width.
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Host, context: Context) -> CGSize? {
-        CGSize(width: 220, height: 26)
-    }
-
-    /// Reserve the final frame first. Create the native editor off the
-    /// window hierarchy, then attach it on the next layout for first paint.
-    final class Host: NSView {
-        private var field: Field?
-
-        func update(_ query: Binding<String>, phase: Phase) {
-            guard phase != .slot else { return }
-            if field == nil { field = Field(frame: bounds) }
-            guard phase == .mounted, let field else { return }
-            field.connect(query)
-            if field.superview == nil {
-                field.frame = bounds
-                field.autoresizingMask = [.width, .height]
-                addSubview(field)
-            }
-        }
-
-        func disconnect() {
-            field?.disconnect()
-            field?.removeFromSuperview()
-            field = nil
-        }
-    }
-
+enum LiveTVFindField {
     final class Field: NSTextField, NSTextFieldDelegate {
         private var query: Binding<String>?
         private var lastQuery: String?
