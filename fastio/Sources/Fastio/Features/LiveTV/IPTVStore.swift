@@ -32,17 +32,31 @@ enum IPTVRetirement {
     }
 }
 
-/// Lowercased printable-ASCII channel names in one contiguous buffer.
-/// A name that is not printable ASCII has `start == -1` and keeps the
-/// locale-aware comparison.
+/// Lowercased printable ASCII, with one shared boundary between names.
+/// A bit per row marks names that need the locale-aware matcher even
+/// when a search of the entire block of folded bytes finds nothing.
 private struct IPTVNameTable: Sendable {
+    static let blockSize = UInt64.bitWidth
     private(set) var bytes: [UInt8] = []
-    private(set) var starts: [Int32] = []
-    private(set) var ends: [Int32] = []
+    private(set) var offsets: [Int32] = [0]
+    private(set) var fallback: [UInt64]
+    private let englishLocale: Locale?
 
     init(count: Int) {
-        starts.reserveCapacity(count)
-        ends.reserveCapacity(count)
+        // Resolve the language on the indexing worker, before the first
+        // keystroke. Don't initialize locale data for the empty placeholder.
+        let locale = count > 0 ? Locale.current : nil
+        englishLocale = locale?.language.languageCode?.identifier == "en" ? locale : nil
+        fallback = Array(repeating: 0, count: (count + Self.blockSize - 1) / Self.blockSize)
+        offsets.reserveCapacity(count + 1)
+    }
+
+    func foldedQuery(_ query: String, locale: Locale) -> String {
+        // Keep the original matcher for other languages and non-printable
+        // or Unicode queries, including after a change of system locale.
+        guard !query.isEmpty, englishLocale == locale || locale.language.languageCode?.identifier == "en",
+              query.utf8.allSatisfy({ (32..<127).contains($0) }) else { return "" }
+        return query.lowercased()
     }
 
     mutating func append(_ name: String) {
@@ -52,14 +66,13 @@ private struct IPTVNameTable: Sendable {
         for byte in name.utf8 {
             guard byte >= 32, byte < 127 else {
                 bytes.removeLast(bytes.count - start)
-                starts.append(-1)
-                ends.append(-1)
-                return
+                let row = offsets.count - 1
+                fallback[row / Self.blockSize] |= 1 << (row % Self.blockSize)
+                break
             }
             bytes.append(byte >= 65 && byte <= 90 ? byte + 32 : byte)
         }
-        starts.append(Int32(start))
-        ends.append(Int32(bytes.count))
+        offsets.append(Int32(bytes.count))
     }
 }
 
@@ -133,33 +146,50 @@ final class IPTVChannelIndex: Sendable {
     func matches(group: String, query: String, favorites: Set<String>?) async throws -> IPTVChannelRows {
         if favorites?.isEmpty == true { return IPTVChannelRows(index: self, positions: []) }
         let candidates = channels(in: group)
-        guard !query.isEmpty || favorites != nil else { return candidates }
+        guard !candidates.isEmpty, !query.isEmpty || favorites != nil else { return candidates }
+        let count = candidates.count
+        let contiguous = group.isEmpty
         let locale = Locale.current
-        // Printable ASCII needs no locale-aware comparison in English. All
-        // other names and locales keep the original search behavior.
-        let asciiQuery: [UInt8]? = locale.language.languageCode?.identifier == "en"
-            && query.utf8.allSatisfy({ (32..<127).contains($0) })
-            ? Array(query.lowercased().utf8) : nil
+        var folded = names.foldedQuery(query, locale: locale)
         var found: [Int32] = []
+        found.reserveCapacity(min(count, query.isEmpty ? favorites?.count ?? 0 : 16))
         try names.bytes.withUnsafeBufferPointer { haystack in
-            try (asciiQuery ?? []).withUnsafeBufferPointer { needle in
-                for slot in candidates.indices {
-                    if slot & 1023 == 0 { try Task.checkCancellation() }
-                    let position = candidates.position(at: slot)
-                    // Plain ASCII queries need only the compact name table.
-                    // Avoid copying every channel and retaining its URL.
-                    if let favorites, !favorites.contains(channels[position].id) { continue }
-                    if !query.isEmpty {
-                        let start = Int(names.starts[position])
-                        if asciiQuery != nil, start >= 0 {
-                            let length = Int(names.ends[position]) - start
-                            guard length >= needle.count, let base = haystack.baseAddress, let key = needle.baseAddress,
-                                  memmem(base + start, length, key, needle.count) != nil else { continue }
-                        } else if channels[position].name.range(of: query, options: .caseInsensitive, locale: locale) == nil {
-                            continue
-                        }
+            try folded.withUTF8 { needle in
+                func contains(_ start: Int, _ end: Int) -> Bool {
+                    guard end - start >= needle.count, let base = haystack.baseAddress,
+                          let key = needle.baseAddress else { return false }
+                    return memmem(base + start, end - start, key, needle.count) != nil
+                }
+
+                let size = IPTVNameTable.blockSize
+                for lower in stride(from: 0, to: count, by: size) {
+                    try Task.checkCancellation()
+                    let upper = min(lower + size, count)
+                    // Group positions can be disjoint. Only the whole lineup
+                    // has contiguous blocks that can be rejected in one call.
+                    var mask = UInt64.max
+                    if contiguous, !needle.isEmpty,
+                       !contains(Int(names.offsets[lower]), Int(names.offsets[upper])) {
+                        mask = names.fallback[lower / size]
                     }
-                    found.append(Int32(position))
+                    while mask != 0 {
+                        let slot = lower + mask.trailingZeroBitCount
+                        guard slot < upper else { break }
+                        mask &= mask - 1 // Remove the lowest set bit, preserving lineup order.
+                        let position = contiguous ? slot : candidates.position(at: slot)
+                        if let favorites, !favorites.contains(channels[position].id) { continue }
+                        if !query.isEmpty {
+                            let start = Int(names.offsets[position])
+                            let end = Int(names.offsets[position + 1])
+                            if !needle.isEmpty, start < end {
+                                // A block hit can straddle two names.
+                                guard contains(start, end) else { continue }
+                            } else if channels[position].name.range(of: query, options: .caseInsensitive, locale: locale) == nil {
+                                continue
+                            }
+                        }
+                        found.append(Int32(position))
+                    }
                 }
             }
         }
@@ -280,6 +310,7 @@ struct IPTVGuideFreshness {
     var usesGuideClock: Bool { !guide.schedules.isEmpty || (guideURL != nil && loaded != nil) }
     private var packing: Task<Void, Never>?
     private var archive: LiveTVArchive?
+    var hasArchivedLineup: Bool { archive != nil }
     // A small archive can serve subsequent departures without re-encoding
     // 30,000 channels. It belongs to one exact index and guide revision.
     private static let reusableArchiveLimit = 2 * 1024 * 1024
@@ -289,7 +320,7 @@ struct IPTVGuideFreshness {
     /// Selecting a source clears the old index before SwiftUI starts its
     /// load task. An empty result is only meaningful after the task succeeds.
     var awaitingLineup: Bool {
-        channels.isEmpty && (loading || archive != nil || (loaded == nil && selected != nil && error == nil))
+        channels.isEmpty && (loading || hasArchivedLineup || (loaded == nil && selected != nil && error == nil))
     }
 
     init(profile: UUID, file: URL? = nil, client: IPTVProvider = .init(),

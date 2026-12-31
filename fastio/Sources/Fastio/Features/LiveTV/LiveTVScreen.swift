@@ -286,7 +286,7 @@ private enum LiveTVStage: Int, CaseIterable, Comparable {
     // Each stage mounts one more small view type on its own run-loop turn,
     // so first-mount type and AppKit setup never lands in a single turn.
     // The render probe reports these raw values.
-    case canvas = -1, title, metadata, header, controls, search
+    case canvas = -1, title, metadata, header, archiveStatus, controls, search
     case editor, bezel, bezelLayout, field
     case strip, grid, rows
 
@@ -314,6 +314,11 @@ private struct VisibleLiveTV: View {
         // work until the first listings mount.
         let interval = stage >= .grid
             ? clock.activeInterval(hasGuide: store.usesGuideClock, cadence: probe?.guideInterval ?? 60) : nil
+        // Let the menus and loading indicator finish their first layouts
+        // before a large archive starts decoding. Fresh loads and quick
+        // returns still start immediately, including cancellation of packing.
+        let request = stage < .controls && store.hasArchivedLineup
+            ? nil : Request(selected: store.document.selected, revision: revision)
         // Keep the lifecycle modifiers on one concrete view, independent of
         // the layout types for the source controls, status and listings.
         page
@@ -322,6 +327,7 @@ private struct VisibleLiveTV: View {
             // before attaching the first AppKit view, even on a warm return.
             async let heading = LiveTVPageTitle.prepare()
             for next in LiveTVStage.allCases.dropFirst() {
+                if next == .archiveStatus, !store.hasArchivedLineup { continue }
                 await BrowseMount.afterLayout()
                 guard !Task.isCancelled else { return }
                 if next == .title {
@@ -341,10 +347,10 @@ private struct VisibleLiveTV: View {
                 }
             }
         }
-        .task(id: Request(selected: store.document.selected, revision: revision)) {
-            guard !SnapshotHarness.isActive else { return }
-            let force = loadedRevision != revision
-            if force { loadedRevision = revision }
+        .task(id: request) {
+            guard let request, !SnapshotHarness.isActive else { return }
+            let force = loadedRevision != request.revision
+            if force { loadedRevision = request.revision }
             await store.load(force: force)
         }
         .onChange(of: store.document.selected) { _, _ in
@@ -377,7 +383,7 @@ private struct VisibleLiveTV: View {
     private var page: LiveTVPage {
         guard stage >= .metadata else { return LiveTVPage(title: title) }
         let source = store.selected
-        let loading = store.loading
+        let loading = store.loading || store.hasArchivedLineup
         let awaitingLineup = store.awaitingLineup
         let label = source.map { source in
             guard !awaitingLineup, let summary = store.summary else { return source.kind.rawValue }
@@ -393,7 +399,8 @@ private struct VisibleLiveTV: View {
                                             refresh: { revision = UUID() },
                                             saved: { playback.stop(); revision = UUID() })
         let status: LiveTVSourceStatus?
-        if source != nil, loading || awaitingLineup || store.error != nil || store.guideLoading || store.guideError != nil {
+        if source != nil, stage >= .archiveStatus || !store.hasArchivedLineup,
+           loading || awaitingLineup || store.error != nil || store.guideLoading || store.guideError != nil {
             status = LiveTVSourceStatus(loading: loading || awaitingLineup, error: store.error,
                                         guideLoading: store.guideLoading, guideError: store.guideError,
                                         retry: { revision = UUID() },
@@ -981,7 +988,7 @@ private struct LiveTVFilteredGuide: View {
                 .clipped()
         }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-            .task(id: scan) {
+            .task(id: scan, priority: .userInitiated) {
                 if let scan { await filters.filter(scan, in: index) }
             }
     }
