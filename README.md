@@ -10,6 +10,10 @@ The workflow runs on a standard macOS runner when changes reach main or a mainta
 
 The snapshot contains Swift, Rust, C, Objective-C and Lua source, required test helpers and third-party notices. Local accounts, app state, signing material, deployment scripts, built libraries, bundled artwork and fonts, historical benchmarks and design captures are excluded. The public backend discovery fallback is empty in CI. Testing does not require a personal service account.
 
+## Local packaging inputs
+
+Maintainers can run **Fastio native binaries** manually on `main` to compile the three optimized Swift executables and App Intents constants. Submit a short-lived public PEM encryption certificate as `recipient_pem`. Keep its private key on the destination Mac. The runner uploads only a CMS-encrypted archive for one day. The archive includes the source commit for comparison with the checks and playback helper. Packaging, local assets and signing remain separate.
+
 ## Local checks
 
 Use a Mac with Xcode, Homebrew and Rust installed. Run from the repository root.

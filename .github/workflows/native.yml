@@ -1,0 +1,75 @@
+name: Fastio native binaries
+
+# Only a maintainer can request an optimized build. Keep the app resources,
+# signing and installation on the destination Mac.
+on:
+  workflow_dispatch:
+    inputs:
+      recipient_pem:
+        type: string
+        required: true
+        description: 'Public PEM certificate for the encrypted archive. Never enter a private key.'
+
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    if: github.repository == 'dheeraj-juvvadi/fastio-ci' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check recipient and macOS toolchain
+        env:
+          RECIPIENT: ${{ inputs.recipient_pem }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew install pkgconf libarchive mpv ffmpeg openssl@3
+          ssl=$(brew --prefix openssl@3)/bin/openssl
+          printf '%s\n' "$RECIPIENT" | "$ssl" x509 -out "$RUNNER_TEMP/recipient.pem"
+          "$ssl" x509 -in "$RUNNER_TEMP/recipient.pem" -noout -checkend 1800
+          echo "SSL=$ssl" >> "$GITHUB_ENV"
+          for formula in mpv libarchive ffmpeg; do
+            export PKG_CONFIG_PATH="$(brew --prefix "$formula")/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          done
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          pkg-config --modversion libarchive mpv libavformat libavcodec libswscale
+          swift --version
+      - name: Build the Swift binaries
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/output"
+          export FASTIO_APPINTENTS_CONSTVALS="$RUNNER_TEMP/output/Fastio.swiftconstvalues"
+          export FASTIO_APPINTENTS_PROTOCOLS="$RUNNER_TEMP/protocols.json"
+          echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable"]' > "$FASTIO_APPINTENTS_PROTOCOLS"
+          swift build --package-path fastio -c release -j 3 \
+            -Xcc "-I$(brew --prefix mpv)/include" -Xlinker "-L$(brew --prefix mpv)/lib" \
+            -Xcc "-I$(brew --prefix ffmpeg)/include" -Xlinker "-L$(brew --prefix ffmpeg)/lib"
+          test -s "$FASTIO_APPINTENTS_CONSTVALS"
+          for name in fastio fastioctl fastio-recs-worker; do
+            lipo "fastio/.build/release/$name" -verify_arch arm64
+            cp "fastio/.build/release/$name" "$RUNNER_TEMP/output/"
+          done
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/output/commit.txt"
+      - name: Seal the binaries for the destination Mac
+        run: |
+          set -euo pipefail
+          tar -C "$RUNNER_TEMP/output" -czf "$RUNNER_TEMP/binaries.tgz" \
+            commit.txt Fastio.swiftconstvalues fastio fastioctl fastio-recs-worker
+          "$SSL" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in "$RUNNER_TEMP/binaries.tgz" -out "$RUNNER_TEMP/binaries.cms" "$RUNNER_TEMP/recipient.pem"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastio-arm64-encrypted
+          path: ${{ runner.temp }}/binaries.cms
+          retention-days: 1
+          if-no-files-found: error
